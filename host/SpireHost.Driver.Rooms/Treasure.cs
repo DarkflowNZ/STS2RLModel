@@ -70,7 +70,7 @@ internal sealed class TreasureState
 internal sealed class TreasureLifecycle : IRunLifecycle
 {
     private RunContext? _ctx;
-    private Action<List<RelicPickingResult>, bool>? _awarded;
+    private Action<List<RelicPickingResult>>? _awarded;
     private TreasureRoomRelicSynchronizer? _sync;
 
     public string Name => RoomsNames.TreasureLifecycle;
@@ -104,7 +104,7 @@ internal sealed class TreasureLifecycle : IRunLifecycle
     /// fault aborts the episode instead of being logged and swallowed. Seat-agnostic: on a real host this UI code
     /// awards every player's relic (it is the only run-state mutation that lives in UI code).
     /// </summary>
-    private void OnRelicsAwarded(List<RelicPickingResult> results, bool isFinished)
+    private void OnRelicsAwarded(List<RelicPickingResult> results)
     {
         RunContext? ctx = _ctx;
         if (ctx == null)
@@ -137,7 +137,7 @@ internal sealed class TreasureLifecycle : IRunLifecycle
                     }
                 }
             }
-            if (isFinished && state != null)
+            if (state != null) // v0.111.1 RelicsAwarded has no isFinished flag.
             {
                 state.AwardFinished = true;
             }
@@ -264,7 +264,7 @@ internal sealed class TreasureHandler : IRoomHandler
                 if (client != null)
                 {
                     RoomsProbe.RemoteTreasurePicks++;
-                    client.SendAction(new PickRelicAction(client.Player, a.Source.Index, sync._currentRound));
+                    client.SendAction(new PickRelicAction(client.Player, a.Source.Index));
                 }
                 else
                 {

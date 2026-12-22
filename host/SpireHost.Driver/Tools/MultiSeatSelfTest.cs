@@ -86,11 +86,7 @@ public static class MultiSeatSelfTest
                 "TOOL ONLY (--selftest-mp). Read-only: records (power type, amount in, amount out) of " + t.Name + ".GetScaledAmountForMultiplayer (the multiplayer scaling of an enemy power, " +
                 "Commands/PowerCmd.cs:88-91); the self-test compares them with the decompiled formula for the seat count and act it chose. Arguments and result untouched.");
         }
-        PatchRegistry.Postfix("mp-test-scale-block", AccessTools.Method(typeof(MultiplayerScalingModel), nameof(MultiplayerScalingModel.ModifyBlockMultiplicative)),
-            PatchRegistry.M(typeof(MultiSeatSelfTest), nameof(BlockScalePostfix)), PatchCategory.Instrumentation,
-            "TOOL ONLY (--selftest-mp). Read-only: records (target is a primary / secondary enemy, powered card or monster-move block, multiplier out) of " +
-            "MultiplayerScalingModel.ModifyBlockMultiplicative (Models/MultiplayerScalingModel.cs:11-27); the self-test compares the multiplier with the decompiled formula. " +
-            "Arguments and result untouched.");
+        // v0.111.1 has no MultiplayerScalingModel.
     }
 
     public static void PowerScalePostfix(PowerModel __instance, decimal amount, decimal __result)
@@ -345,9 +341,10 @@ public static class MultiSeatSelfTest
                 {
                     UndoOffered++;
                     // NEndTurnButton.cs:299-318 / CombatManager.CanUnEndTurn (:751-773)
-                    if (!ended || allReady || !cm.CanUnEndTurn(p))
+                    bool canUnEnd = cm.IsPlayerReadyToEndTurn(p) && !cm.AllPlayersReadyToEndTurn();
+                    if (!ended || allReady || !canUnEnd)
                     {
-                        Error($"combat: UNDO_END_TURN offered to seat {a.Seat} (ended {ended}, everybody ready {allReady}, can un-end {cm.CanUnEndTurn(p)})");
+                        Error($"combat: UNDO_END_TURN offered to seat {a.Seat} (ended {ended}, everybody ready {allReady}, can un-end {canUnEnd})");
                     }
                     continue;
                 }

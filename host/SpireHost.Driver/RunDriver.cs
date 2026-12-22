@@ -404,11 +404,10 @@ internal sealed class RunDriver
                 player.Creature.SetCurrentHpInternal(_opt.DebugForcedHp);
             }
             long tSetup = Stopwatch.GetTimestamp();
-            GameMode gameMode = spec.Dread ? GameMode.Dread : GameMode.Standard;
-            run = RunState.CreateForNewRun(new[] { player }, acts.Select(a => a.ToMutable()).ToList(), Array.Empty<ModifierModel>(), gameMode, false, ascension, seed);
-            // D.5 / fidelity R3: the value of the real predicate (RunManager.ShouldApplyTutorialModifications :644-663: Standard and not
-            // custom), so that the real discovery-order branch runs exactly when the real client runs it (a no-op for the veteran profile).
-            rm.ForceDiscoveryOrderModifications = run.GameMode == GameMode.Standard && !run.IsCustomGame;
+            GameMode gameMode = GameMode.Standard; // v0.111.1 has no GameMode.Dread.
+            run = RunState.CreateForNewRun(new[] { player }, acts.Select(a => a.ToMutable()).ToList(), Array.Empty<ModifierModel>(), gameMode, ascension, seed);
+            // D.5 / fidelity R3: the value of the real predicate (Standard, non-custom; v0.111.1 has no IsCustomGame).
+            rm.ForceDiscoveryOrderModifications = run.GameMode == GameMode.Standard;
             rm.SetUpNewSingleplayer(run, shouldSave: false);                                // includes InitializeNewRun + GenerateRooms
             result.RunSetUpMs = (Stopwatch.GetTimestamp() - tSetup) * 1000.0 / Stopwatch.Frequency;
             players = new[] { player };
@@ -532,9 +531,9 @@ internal sealed class RunDriver
             throw new EpisodeAbortException(AbortReason.StartFailed, "bad_save", $"Shadow save expects 1 player, got {run.Players.Count}.");
         }
         result.Ascension = run.AscensionLevel;
-        result.Dread = run.GameMode == GameMode.Dread;
+        result.Dread = false; // v0.111.1 has no GameMode.Dread.
         result.Character = run.Players[0].Character.Id.Entry;
-        rm.ForceDiscoveryOrderModifications = run.GameMode == GameMode.Standard && !run.IsCustomGame;
+        rm.ForceDiscoveryOrderModifications = run.GameMode == GameMode.Standard;
         DriveStartTask(rm.SetUpSavedSingleplayer(run, save), "SetUpSavedSingleplayer");
         rm.ShouldSave = false;
         result.RunSetUpMs = (Stopwatch.GetTimestamp() - tSetup) * 1000.0 / Stopwatch.Frequency;
@@ -701,9 +700,9 @@ internal sealed class RunDriver
             players[s] = player;
         }
         long tSetup = Stopwatch.GetTimestamp();
-        GameMode gameMode = spec.Dread ? GameMode.Dread : GameMode.Standard;
-        RunState run = RunState.CreateForNewRun(players, acts.Select(a => a.ToMutable()).ToList(), Array.Empty<ModifierModel>(), gameMode, false, ascension, seed);
-        rm.ForceDiscoveryOrderModifications = run.GameMode == GameMode.Standard && !run.IsCustomGame;
+        GameMode gameMode = GameMode.Standard; // v0.111.1 has no GameMode.Dread.
+        RunState run = RunState.CreateForNewRun(players, acts.Select(a => a.ToMutable()).ToList(), Array.Empty<ModifierModel>(), gameMode, ascension, seed);
+        rm.ForceDiscoveryOrderModifications = run.GameMode == GameMode.Standard;
         hostService = new HeadlessHostNetService(players[0].NetId);                     // a fresh service per run: RunManager.CleanUp does not dispose every synchronizer
         hostService.WireRoundTrip = _opt.WireRoundTrip;
         hostService.SetBufferMessages(true);                                            // StartRunLobby.BeginRunLocally (:526); RunManager.Launch releases (:597)
@@ -1628,7 +1627,7 @@ internal sealed class RunDriver
         {
             RunContext ctx = _ctx!;
             MapCoord? at = ctx.Run.CurrentMapCoord;
-            bool arrived = at.HasValue && _pendingTravel.Contains(at.Value) && !RunManager.Instance.IsChangingRooms;
+            bool arrived = at.HasValue && _pendingTravel.Contains(at.Value); // v0.111.1 has no IsChangingRooms.
             // (multi-seat: a reward set that the room entry opened for a remote seat suspends the move like a frame does)
             bool suspended = _stack.Count > 0 || (ctx.SeatCount > 1 && _session.Registry.RemoteOverlay?.AnyOpen(ctx) == true);
             if (arrived || ctx.Run.IsGameOver || suspended)
@@ -1644,7 +1643,7 @@ internal sealed class RunDriver
             {
                 string want = string.Join(" / ", _pendingTravel);
                 _pendingTravel.Clear();
-                throw new EpisodeAbortException(AbortReason.Stall, "travel_incomplete", $"Voted for map coord {want} but the run is at {(at.HasValue ? at.Value.ToString() : "null")} (IsChangingRooms={RunManager.Instance.IsChangingRooms}). " + Diagnose());
+                throw new EpisodeAbortException(AbortReason.Stall, "travel_incomplete", $"Voted for map coord {want} but the run is at {(at.HasValue ? at.Value.ToString() : "null")}. " + Diagnose());
             }
         }
     }
@@ -1923,10 +1922,7 @@ internal sealed class RunDriver
 
     private void RecordActDomain(RunState run)
     {
-        if (run.GameMode != GameMode.Dread)
-        {
-            return;
-        }
+        return; // v0.111.1 has no GameMode.Dread or RunState.Dominion.
         int actIdx = run.CurrentActIndex;
         if (actIdx < 0)
         {
@@ -1936,10 +1932,7 @@ internal sealed class RunDriver
         {
             _actDomains.Add(null);
         }
-        if (_actDomains[actIdx] == null && run.Dominion != null)
-        {
-            _actDomains[actIdx] = run.Dominion.Id.Entry;
-        }
+        // v0.111.1 has no RunState.Dominion.
     }
 
     private void OnRoomEntered()
@@ -2006,7 +1999,7 @@ internal sealed class RunDriver
             if (ctx != null)
             {
                 RunState run = ctx.Run;
-                result.Dread = run.GameMode == GameMode.Dread;
+                result.Dread = false; // v0.111.1 has no GameMode.Dread.
                 result.ActIndex = run.CurrentActIndex;
                 result.ActFloor = run.ActFloor;
                 result.TotalFloor = run.TotalFloor;
@@ -2326,7 +2319,7 @@ internal sealed class RunDriver
         if (rm.IsInProgress)
         {
             MegaCrit.Sts2.Core.GameActions.ActionExecutor? ex = rm.ActionExecutor;
-            sb.Append(" changingRooms=").Append(rm.IsChangingRooms);
+            // v0.111.1 has no RunManager.IsChangingRooms.
             sb.Append(" executor{running=").Append(ex?.IsRunning).Append(" paused=").Append(ex?.IsPaused).Append(" current=").Append(ex?.CurrentlyRunningAction?.GetType().Name ?? "-").Append('}');
         }
         sb.Append(" stack=").Append(_stack.Count);

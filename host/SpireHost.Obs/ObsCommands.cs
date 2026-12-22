@@ -358,7 +358,7 @@ public static class ObsCommands
         Dictionary<string, int> outcomes = new Dictionary<string, int>();
         for (int i = 0; i < runs; i++)
         {
-            string ch = DriverCommands.AllCharacters[i % 6];
+            string ch = DriverCommands.AllCharacters[i % DriverCommands.AllCharacters.Length];
             // --seats N / --lineup A+B (H5): the encoder cost of multi-seat frames; without them one seat as before
             EpisodeSpec spec = new EpisodeSpec { Seed = HostSession.SeedFromLabel(a.Get("seed-base", "BENCH") + ":" + i), Characters = DriverCommands.LineupFor(a, DriverCommands.AllCharacters, i) };
             EpisodeResult r = session.RunEpisode(spec, new RandomLegalPolicy((ulong)(77 + i)), DriverCommands.EpisodeOptionsFrom(a), dump);

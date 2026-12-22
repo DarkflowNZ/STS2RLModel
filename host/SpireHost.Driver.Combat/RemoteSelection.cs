@@ -50,8 +50,7 @@ public static class RemoteCandidates
                 return p.GivenCards == null ? null : p.GivenCards.ToList();
             case CardSelectEntry.CombatPileFiltered:
             {
-                // :250-260 candidates = filter == null ? pile.Cards : pile.Cards.Where(filter).ToList();
-                // :273-278 / :286-291 a draw pile is shown "orderby x.Rarity, x" (its real order is hidden)
+                // v0.111.1: a draw pile is shown "orderby x.Rarity, x.Id" (its real order is hidden)
                 CardPile? pile = p.Pile;
                 if (pile == null)
                 {
@@ -62,7 +61,7 @@ public static class RemoteCandidates
                 if (pile.Type == PileType.Draw)
                 {
                     enumerable = from x in enumerable
-                                 orderby x.Rarity, x
+                                 orderby x.Rarity, x.Id
                                  select x;
                 }
                 return enumerable.ToList();

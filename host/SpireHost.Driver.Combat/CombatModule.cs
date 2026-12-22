@@ -143,7 +143,7 @@ public sealed class CombatLifecycle : IRunLifecycle
         Selectors[localSeat] = local;
         // Seat 0 = the local player: the local-selector path. Seats 1..3 (phase H5) answer through the remote path
         // (the game's WaitForRemoteChoice, answered by the seat's PlayerChoiceMessage), never through a selector.
-        _selectorScope = rm.CardSelectorStack.UseLocalSelector(local);
+        _selectorScope = MegaCrit.Sts2.Core.Commands.CardSelectCmd.UseSelector(local, localOnly: true);
         ctx.CardSelector = local;
         for (int s = 0; s < Selectors.Length; s++)
         {

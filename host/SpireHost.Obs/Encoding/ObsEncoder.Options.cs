@@ -522,7 +522,7 @@ public sealed partial class ObsEncoder
         ResetOptionMap();
         _w.Global[Gl.ShopFlags] = sc.FakeMerchant ? 1 : 0;
         MerchantInventory inv = sc.Inventory;
-        List<MerchantEntry> entries = inv.AllEntries;
+        List<MerchantEntry> entries = new List<MerchantEntry>(inv.AllEntries);
         for (int i = 0; i < entries.Count; i++)
         {
             MerchantEntry e = entries[i];

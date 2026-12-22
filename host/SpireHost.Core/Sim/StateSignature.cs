@@ -131,7 +131,7 @@ public static class StateSignature
             AddRng(ref h, pl.PlayerRng.Rewards);
             AddRng(ref h, pl.PlayerRng.Shops);
             AddRng(ref h, pl.PlayerRng.Transformations);
-            AddRng(ref h, pl.PlayerRng.NonCombatGeneration);
+            // v0.111.1 has no PlayerRngSet.NonCombatGeneration.
         }
 
         h.Add(run.Rng.StringSeed);

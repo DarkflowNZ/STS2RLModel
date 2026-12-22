@@ -69,7 +69,7 @@ public sealed partial class ObsEncoder
             Permafrost pf => _inCombat && !pf._activatedThisCombat,
             VenerableTeaSet vts => vts.GainEnergyInNextCombat,
             FakeVenerableTeaSet fvts => fvts.GainEnergyInNextCombat,
-            ConductorsBaton cb => _inCombat && !cb._triggeredThisTurn,
+            // v0.111.1 has no ConductorsBaton.
             LavaLamp ll => Options.Calc4Truth && _inCombat && !ll.TookDamageThisCombat,
             MusicBox mb => Options.Calc4Truth && _inCombat && !mb._wasUsedThisTurn,
             CentennialPuzzle cp => Options.Calc4Truth && _inCombat && !cp.UsedThisCombat,
@@ -91,7 +91,7 @@ public sealed partial class ObsEncoder
     /// </summary>
     private static bool ReturnsToHandNextTurn(CardModel card)
     {
-        if (card is not (Bolas or Bounce or ThrummingHatchet))
+        if (card is not (Bolas or ThrummingHatchet)) // v0.111.1 has no Bounce.
         {
             return false;
         }
@@ -770,24 +770,7 @@ public sealed partial class ObsEncoder
                     endTurnAoe += Math.Max(0, sf.DynamicVars.Damage.IntValue);
                 }
             }
-            else if (rel is ObsidianVice ov)
-            {
-                if (playerSide && handCount > 0)
-                {
-                    int dmg = Math.Max(0, ov.DynamicVars.Damage.IntValue) * handCount;
-                    if (dmg > 0)
-                    {
-                        if (nHittable == 1)
-                        {
-                            endTurnAoe += dmg;
-                        }
-                        else if (nHittable > 1)
-                        {
-                            hasRandomEndTurn = true;
-                        }
-                    }
-                }
-            }
+            // v0.111.1 has no ObsidianVice.
             else if (rel is ParryingShield ps)
             {
                 if (playerSide && blockForParry >= ps.DynamicVars.Block.IntValue)
@@ -834,13 +817,7 @@ public sealed partial class ObsEncoder
                     nextTurnAoe += rb.Amount;
                 }
             }
-            else if (pw is GodByrdPower gb)
-            {
-                if (gb.Amount > 0)
-                {
-                    nextTurnAoe += gb.Amount;
-                }
-            }
+            // v0.111.1 has no GodByrdPower.
         }
 
         int allyCount = _cs._allies.Count;
@@ -862,17 +839,7 @@ public sealed partial class ObsEncoder
             int stuckArrows = 0;
             int ei = r - allyCount;
             Creature? enemy = ei >= 0 && ei < enemies.Count ? enemies[ei] : null;
-            if (enemy != null)
-            {
-                IReadOnlyList<PowerModel> epowers = enemy.Powers;
-                for (int pi = 0; pi < epowers.Count; pi++)
-                {
-                    if (epowers[pi] is ImpaledPower imp && ReferenceEquals(imp.Applier, player.Creature))
-                    {
-                        stuckArrows += imp.Arrows.Count;
-                    }
-                }
-            }
+            // v0.111.1 has no ImpaledPower.
 
             int flags = 0;
             bool canPassiveKill = !Options.Calc4Truth
@@ -1077,12 +1044,12 @@ public sealed partial class ObsEncoder
         }
 
         // 2. Active Shop parent (MerchantRoom shelf + prices while in CardSelect / Confirm card removal)
-        if (_run.CurrentRoom is MerchantRoom && _ctx.RunManager?.MerchantSynchronizer is { } ms)
+        if (_run.CurrentRoom is MerchantRoom mr)
         {
-            MerchantInventory? inv = ms.GetInventoryFor(player);
+            MerchantInventory? inv = mr.Inventories.Find(i => ReferenceEquals(i.Player, player));
             if (inv != null)
             {
-                List<MerchantEntry> entries = inv.AllEntries;
+                List<MerchantEntry> entries = new List<MerchantEntry>(inv.AllEntries);
                 int parentKind = (int)DecisionKind.Shop;
                 for (int i = 0; i < entries.Count; i++)
                 {

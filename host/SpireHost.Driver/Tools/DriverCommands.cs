@@ -17,7 +17,7 @@ namespace SpireHost.Driver.Tools;
 /// </summary>
 public static class DriverCommands
 {
-    public static readonly string[] AllCharacters = { "IRONCLAD", "SILENT", "REGENT", "NECROBINDER", "DEFECT", "FOOL" };
+    public static readonly string[] AllCharacters = { "IRONCLAD", "SILENT", "REGENT", "NECROBINDER", "DEFECT" };
 
     public static EpisodeOptions EpisodeOptionsFrom(Args a)
     {

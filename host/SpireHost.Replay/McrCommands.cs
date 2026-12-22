@@ -239,13 +239,13 @@ public static class McrCommands
             MegaCrit.Sts2.Core.Saves.SerializableRun run = file.Replay.serializableRun;
             int entries = run.MapPointHistory.Sum(l => l.Count);
             historyHistogram[Math.Min(entries, 20)] = historyHistogram.GetValueOrDefault(Math.Min(entries, 20)) + 1;
-            bool mode = run.GameMode == MegaCrit.Sts2.Core.Runs.GameMode.Standard || run.GameMode == MegaCrit.Sts2.Core.Runs.GameMode.Dread || run.GameMode == MegaCrit.Sts2.Core.Runs.GameMode.Blitz;
-            bool enough = run.GameMode == MegaCrit.Sts2.Core.Runs.GameMode.Blitz ? entries >= 3 : entries >= 5;
-            if (run.IsCustomGame)
+            bool mode = run.GameMode == MegaCrit.Sts2.Core.Runs.GameMode.Standard;
+            bool enough = entries >= 5;
+            if (false)
             {
                 customGame++;
             }
-            if (run.ExtraFields.UsedDebugCommand)
+            if (false)
             {
                 debugCommand++;
             }
@@ -257,7 +257,7 @@ public static class McrCommands
             {
                 shortHistory++;
             }
-            if (!run.IsCustomGame && !run.ExtraFields.UsedDebugCommand && mode && enough)
+            if (mode && enough)
             {
                 passes++;
                 if (passing.Count < 2000)

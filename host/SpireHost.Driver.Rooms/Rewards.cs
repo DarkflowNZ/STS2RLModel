@@ -369,13 +369,7 @@ internal sealed class RewardFrame : IPendingDecision
                     return false;
                 }
                 return true;
-            case CardUpgradeReward:
-                if (!AnyDeckCard(player, upgradable: true))
-                {
-                    RoomsProbe.NoOpRewardMasked++;
-                    return false;
-                }
-                return true;
+            // v0.111.1 has no CardUpgradeReward.
             case CardRemovalReward:
                 if (!AnyDeckCard(player, upgradable: false))
                 {
@@ -481,7 +475,7 @@ internal sealed class RewardFrame : IPendingDecision
             RoomsProbe.RewardTakeRejected++;
             // Only these may legitimately return false: closing/skipping the card reward screen, cancelling the
             // card selection of a removal / upgrade reward. Anything else means the host offered a no-op.
-            if (!(reward is CardReward || reward is CardRemovalReward || reward is CardUpgradeReward))
+            if (!(reward is CardReward || reward is CardRemovalReward)) // v0.111.1 has no CardUpgradeReward.
             {
                 ctx.Fail(AbortReason.ActionFault, "reward_take_rejected:" + reward.GetType().Name, "SelectLocalReward returned false for " + reward + " (the host offered a reward the game refused).");
             }
@@ -496,7 +490,7 @@ internal sealed class RewardFrame : IPendingDecision
     private static async Task<bool> TakeCardReward(RunContext ctx, RewardsSetSynchronizer rss, CardReward reward)
     {
         CardRewardSelector selector = new CardRewardSelector(ctx, reward);
-        selector.Scope = ctx.RunManager.CardSelectorStack.PushSelector(reward.Player, selector);
+        selector.Scope = MegaCrit.Sts2.Core.Commands.CardSelectCmd.PushSelector(selector, localOnly: false);
         try
         {
             return await rss.SelectLocalReward(reward);
@@ -504,10 +498,10 @@ internal sealed class RewardFrame : IPendingDecision
         finally
         {
             selector.Release();
-            var stack = ctx.RunManager.CardSelectorStack._selectorStacks[ctx.SeatOf(reward.Player)];
+            var stack = MegaCrit.Sts2.Core.Commands.CardSelectCmd._selectorStack;
             if (stack.Contains(selector))
             {
-                ctx.Fail(AbortReason.HandlerFault, "card_reward_selector_leaked", "The card reward selector is still on the per-player selector stack (something was pushed on top of it and not removed).");
+                ctx.Fail(AbortReason.HandlerFault, "card_reward_selector_leaked", "The card reward selector is still on the selector stack (something was pushed on top of it and not removed).");
             }
         }
     }

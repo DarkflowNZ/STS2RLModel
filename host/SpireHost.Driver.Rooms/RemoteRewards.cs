@@ -363,7 +363,7 @@ internal sealed class RemoteRewards : IRemoteOverlay, IRunLifecycle, IRemoteChoi
             RoomsProbe.RemoteTakeRejected++;
             // As for seat 0: only closing / skipping the card reward screen and cancelling the selection of a removal /
             // upgrade reward may legitimately end without the reward being taken.
-            if (!(reward is CardReward || reward is CardRemovalReward || reward is CardUpgradeReward))
+            if (!(reward is CardReward || reward is CardRemovalReward)) // v0.111.1 has no CardUpgradeReward.
             {
                 ctx.Fail(AbortReason.ActionFault, "reward_take_rejected:" + reward.GetType().Name, "Taking " + reward + " for a remote seat did not select it (the host offered a reward the game refused).");
             }

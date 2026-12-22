@@ -810,7 +810,7 @@ public static class CalcTruth3Tests
                         await ctx.Quiescence();
                         await ClearHandAsync(ctx);
                         await ScenarioTools.SetResources(ctx, 2, 0);
-                        ArrowCmd.GainArrowSlot(ctx.LocalPlayer); // 2 available arrows so BOTH TWIN_SHOTs are playable!
+                        // v0.111.1 has no ArrowCmd.
                         await ScenarioTools.ApplyPower(ctx, "AIM_POWER", 5, ctx.LocalPlayer.Creature);
                         await ScenarioTools.ApplyPower(ctx, "QUIETUS_POWER", 2, ctx.LocalPlayer.Creature);
                         await ScenarioTools.AddCard(ctx, "TWIN_SHOT", PileType.Hand);

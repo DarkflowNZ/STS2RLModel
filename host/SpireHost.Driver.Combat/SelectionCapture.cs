@@ -346,7 +346,7 @@ public static class SelectionCapture
                     {
                         return ChoiceContextKind.Hook;
                     }
-                    if (!original.OwnerId.HasValue || !original.GameActionType.HasValue || chooser == null || chooser.NetId == original.OwnerId)
+                    if (!original.OwnerId.HasValue || chooser == null || chooser.NetId == original.OwnerId)
                     {
                         context = original;
                         continue;

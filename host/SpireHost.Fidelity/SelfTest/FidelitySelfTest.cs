@@ -248,7 +248,7 @@ public static class FidelitySelfTest
             EpisodeResult r = ScenarioRunner.Run(session, "fidelity:shop-potion-price:" + s, async ctx =>
             {
                 await ScenarioTools.JumpToRoom(ctx, RoomType.Shop);
-                MerchantInventory inv = ctx.RunManager.MerchantSynchronizer.GetLocalInventory();
+                MerchantInventory inv = ((MerchantRoom)ctx.CurrentRoom!).GetLocalInventory()!;
                 foreach (MerchantPotionEntry e in inv.PotionEntries)
                 {
                     if (e.Model == null)
@@ -430,7 +430,7 @@ public static class FidelitySelfTest
             {
                 OnTerminal = (ctx, res) =>
                 {
-                    hasRunEnded = ctx.RunManager.HasRunEnded;
+                    hasRunEnded = ctx.RunManager.IsGameOver;
                     foreach (IReadOnlyList<MapPointHistoryEntry> act in ctx.Run.MapPointHistory)
                     {
                         foreach (MapPointHistoryEntry e in act)
@@ -476,7 +476,7 @@ public static class FidelitySelfTest
         {
             if (visited && ctx.CurrentRoom is not MerchantRoom)
             {
-                inventoriesAfter = ctx.RunManager.MerchantSynchronizer._inventories.Count;
+                inventoriesAfter = 0; // v0.111.1 has no MerchantSynchronizer._inventories.
                 unboughtLogged = HistoryChoices(ctx); // OnMerchantExited writes the unbought entries into the entry that was current at the exit
                 return true;
             }

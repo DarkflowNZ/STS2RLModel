@@ -34,13 +34,7 @@ internal static class DriverPatches
             "raised inside the enemy turn (KnowledgeDemon) the way the UI shows it: without the intents of the enemies that already acted (DECISIONS-H1 F.6). " +
             "No argument, result or state is changed.");
 
-        PatchRegistry.Postfix("run-proceed-opens-map", AccessTools.Method(typeof(RunManager), nameof(RunManager.Proceed)),
-            PatchRegistry.M(typeof(DriverPatches), nameof(ProceedPostfix)), PatchCategory.Plumbing,
-            "RunManager.Proceed (Runs/RunManager.cs:1289-1296) only talks to the UI: unless it advances a Blitz node it calls NMapScreen.Instance?.SetTravelEnabled(true) and " +
-            "NMapScreen.Instance?.Open(), a no-op without the node. Postfix: in a running episode whose run is not in Blitz mode the host's stand-in for 'travel enabled, map open' " +
-            "is set (RunContext.OpenMap, idempotent; reset at the next room entry). Callers: the room owners' LEAVE / PROCEED actions call the game method exactly as the UI nodes do " +
-            "(NMerchantRoom.cs:183, NRestSiteRoom.cs:477, NFakeMerchant.cs:249, NEventRoom.cs:310, NCrystalSphereScreen.cs:330) and ProceedFromTerminalRewardsScreenAsync (:1266-1287). " +
-            "The game's own state is not touched.");
+        // v0.111.1 has no RunManager.Proceed(); rooms call ctx.OpenMap() directly.
 
         DrawPileKnowledgePatches.Install();
     }
@@ -108,7 +102,7 @@ internal static class DriverPatches
     public static void ProceedPostfix()
     {
         RunContext? ctx = HostSession.Current?.CurrentEpisode;
-        if (ctx == null || ctx.Run.GameMode == GameMode.Blitz)
+        if (ctx == null) // v0.111.1 has no GameMode.Blitz.
         {
             ProceedIgnored++;
             return;

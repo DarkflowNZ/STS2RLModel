@@ -333,7 +333,7 @@ public sealed class McrReplayer
                 else
                 {
                     EncounterModel enc = ModelDb.GetById<EncounterModel>(new ModelId(ModelId.SlugifyCategory<EncounterModel>(), file.Encounter.ToUpperInvariant())).ToMutable();
-                    enc.DebugSetRng(file.EncounterSeed);
+                    // v0.111.1 has no EncounterModel.DebugSetRng.
                     enter = rm.EnterRoomDebug(RoomType.Monster, MapPointType.Unassigned, enc);
                 }
                 Wait(() => began || CombatManager.Instance.IsInProgress || enter.IsFaulted, "combat start");
@@ -810,7 +810,7 @@ public sealed class McrReplayer
                 _r.Extended.OptionMismatchList.Add($"{k}:{me.PlayerCombatState?.TurnNumber}:{options}:{recOptions}:{potions}:{withoutPotions}");
             }
             _r.Extended.FirstOptionMismatch ??= $"action {k} ({net.GetType().Name}) sig '{sig}': host {options} options, recorded {recOptions} " +
-                $"(potionUseLocked={RunManager.Instance.IsPotionUseLocked} changingRooms={RunManager.Instance.IsChangingRooms} canUseOrRemovePotions={me.CanUseOrRemovePotions})";
+                $"(canUseOrRemovePotions={me.CanUseOrRemovePotions})";
         }
     }
 
@@ -885,7 +885,7 @@ public sealed class McrReplayer
             }
         }
         CombatManager cm = CombatManager.Instance;
-        bool baseOk = me.Creature.IsAlive && me.CanUseOrRemovePotions && !RunManager.Instance.IsPotionUseLocked;
+        bool baseOk = me.Creature.IsAlive && me.CanUseOrRemovePotions;
         bool canUseInCombatNow = cm.IsInProgress && cs.CurrentSide == me.Creature.Side && me.Creature.IsAlive && !cm.PlayerActionsDisabled;
         for (int i = 0; i < me.PotionSlots.Count; i++)
         {

@@ -168,7 +168,11 @@ public sealed class MapHandler : IRoomHandler
             ctx.Session.ExpectTravel(coord);
             // Requires an unpaused ActionExecutor (it is: non-combat rooms unpause on entry, combat end unpauses).
             // If it were paused the vote would sit in the queue and the driver would report a livelock, not hang.
-            ctx.RunManager.MapSelectionSynchronizer.OnLocalPlayerVotedFor(coord);
+            // v0.111.1 has no MapSelectionSynchronizer.OnLocalPlayerVotedFor; enqueue VoteForMapCoordAction directly.
+            MapSelectionSynchronizer spSync = ctx.RunManager.MapSelectionSynchronizer;
+            MapLocation spSource = new MapLocation(ctx.Run.CurrentMapCoord, ctx.Run.CurrentActIndex);
+            MapVote spVote = new MapVote { coord = coord, mapGenerationCount = spSync.MapGenerationCount };
+            ctx.RunManager.ActionQueueSynchronizer.RequestEnqueue(new VoteForMapCoordAction(ctx.Seats[0], spSource, spVote));
             return;
         }
         MapSelectionSynchronizer sync = ctx.RunManager.MapSelectionSynchronizer;
@@ -226,16 +230,16 @@ public sealed class MapHandler : IRoomHandler
             }
             ctx.Session.ExpectTravelAnyOf(_expected);
         }
-        if (seat == 0)
-        {
-            sync.OnLocalPlayerVotedFor(coord);
-            return;
-        }
-        // The client's own OnLocalPlayerVotedFor (:52-67) builds exactly this action and requests it.
+        // v0.111.1 has no MapSelectionSynchronizer.OnLocalPlayerVotedFor; enqueue VoteForMapCoordAction directly.
         MapLocation source = new MapLocation(run.CurrentMapCoord, run.CurrentActIndex);
         MapVote vote = default;
         vote.coord = coord;
         vote.mapGenerationCount = generation;
+        if (seat == 0)
+        {
+            ctx.RunManager.ActionQueueSynchronizer.RequestEnqueue(new VoteForMapCoordAction(ctx.Seats[0], source, vote));
+            return;
+        }
         RemoteVotesSent++;
         ctx.Mp!.Client(seat).SendAction(new VoteForMapCoordAction(ctx.Seats[seat], source, vote));
     }

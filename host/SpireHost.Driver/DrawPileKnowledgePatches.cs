@@ -114,7 +114,7 @@ internal static class DrawPileKnowledgePatches
         PatchRegistry.Postfix(
             "draw-knowledge-randomize",
             AccessTools.Method(typeof(CardPile), nameof(CardPile.RandomizeOrderInternal),
-                new[] { typeof(Player), typeof(Rng), typeof(ICombatState) }),
+                new[] { typeof(Player), typeof(Rng), typeof(CombatState) }),
             PatchRegistry.M(typeof(DrawPileKnowledgePatches), nameof(RandomizeOrderPostfix)),
             PatchCategory.Instrumentation,
             "Read-only: clears per-player DrawPileKnowledge on initial combat shuffle (CardPile.RandomizeOrderInternal, isInitialShuffle=true; PerfectFit does not fire). No game state or RNG is touched.");
@@ -158,7 +158,7 @@ internal static class DrawPileKnowledgePatches
         PatchRegistry.PrefixPostfix(
             "draw-knowledge-autoplay-draw",
             AccessTools.Method(typeof(CardPileCmd), nameof(CardPileCmd.AutoPlayFromDrawPile),
-                new[] { typeof(PlayerChoiceContext), typeof(Player), typeof(int), typeof(CardPilePosition), typeof(bool), typeof(Action<CardModel>) }),
+                new[] { typeof(PlayerChoiceContext), typeof(Player), typeof(int), typeof(CardPilePosition), typeof(bool) }),
             PatchRegistry.M(typeof(DrawPileKnowledgePatches), nameof(AutoPlayFromDrawPilePrefix)),
             PatchRegistry.M(typeof(DrawPileKnowledgePatches), nameof(AutoPlayFromDrawPilePostfix)),
             PatchCategory.Instrumentation,

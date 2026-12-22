@@ -751,7 +751,129 @@
     "TWIN_SHOT"
    ],
    "retired": [
-    "RAPID_SHOT"
+    "ALL_IS_WELL",
+    "AMNESIA",
+    "ANGUISH",
+    "ARCHERY",
+    "ARROW_STAB",
+    "BLOSSOM_SHOT",
+    "BLOT_OUT_THE_SKY",
+    "BOUNCE",
+    "BOW_SMACK",
+    "BRACE",
+    "BRIGHTEN_UP",
+    "CHO_BARBS",
+    "CHO_CHORUS",
+    "CHO_FIRM",
+    "CHO_KI",
+    "CHO_LIMBS",
+    "CHO_READY",
+    "CODA",
+    "COMPOST",
+    "COVERING_FIRE",
+    "DEATH",
+    "DEEP_STRETCH",
+    "DEFEND_FOOL",
+    "DINGY_DAGGER",
+    "DISLIKE_YOU",
+    "DIVINE_SHOT",
+    "ECSTASY",
+    "ENCORE",
+    "ENNUI",
+    "ENRAPTURE",
+    "ENSEMBLE",
+    "EPIC_RETRIEVAL",
+    "EXPLOSIVE_ARROWS",
+    "FLORESCENCE",
+    "FOOLISH_SHOT",
+    "GOD_BYRD",
+    "GROWTH",
+    "HARMONIC_SHIELD",
+    "HEAVY_SHOT",
+    "HIDDEN_ROOTS",
+    "HOBBLING_SHOT",
+    "HONING",
+    "JEST",
+    "JOY",
+    "JUDGEMENT",
+    "JUSTICE",
+    "KI_CHANT",
+    "KI_HOP",
+    "KI_REST",
+    "KI_VERSE",
+    "KI_WHIP",
+    "LOCKED_IN",
+    "LOST_LUTE",
+    "LULLABY",
+    "MELODIC_SHOT",
+    "MIGHTY_SHIELD",
+    "MIGHTY_WEAPON",
+    "MOTIF",
+    "MOURNING_BLOW",
+    "MYTHIC_FORM",
+    "MY_SHINIES",
+    "NAIL",
+    "NOCK",
+    "OPTIMISM",
+    "PUNCH_OF_JOY",
+    "QUICK_SHOT",
+    "QUIETUS",
+    "QUIVER",
+    "RAIN_SHOT",
+    "RAPID_SHOT",
+    "RECALL",
+    "REPEAT_SHOT",
+    "RHYTHM_STRIKE",
+    "RUMMAGE",
+    "SADNESS",
+    "SELF_DEPRECATE",
+    "SERRATED_ARROWS",
+    "SHOW_OFF",
+    "SIMPLETON",
+    "SKY_SHOT",
+    "SONG_PATH",
+    "SORROWFUL_STRIKE",
+    "STEADY_CADENCE",
+    "STRENGTH",
+    "STRIKE_FOOL",
+    "TEMPERANCE",
+    "THE_CHARIOT",
+    "THE_DEVIL",
+    "THE_EMPEROR",
+    "THE_EMPRESS",
+    "THE_FOOL",
+    "THE_HANGED_MAN",
+    "THE_HERMIT",
+    "THE_HIEROPHANT",
+    "THE_HIGH_PRIESTESS",
+    "THE_LOVERS",
+    "THE_MAGICIAN",
+    "THE_MOON",
+    "THE_SHOT",
+    "THE_STAR",
+    "THE_SUN",
+    "THE_TOWER",
+    "THE_WORLD",
+    "TIMBER",
+    "TRICK_SHOT",
+    "TUNE",
+    "TWIN_SHOT",
+    "UPROOT",
+    "VIOLENT_CHORD",
+    "VITRIOL",
+    "WAH_BLAST",
+    "WAH_CHO",
+    "WAH_CHO_KI",
+    "WAH_HAMMER",
+    "WAH_KI",
+    "WAH_SWEEP",
+    "WAH_SYMPHONY",
+    "WAH_TOUCH",
+    "WHEEL_OF_FORTUNE",
+    "WHISTLING_ARROWS",
+    "WREST",
+    "YAH",
+    "YOGA"
    ]
   },
   "card_pool": {
@@ -772,7 +894,9 @@
     "STATUS_CARD_POOL",
     "TOKEN_CARD_POOL"
    ],
-   "retired": []
+   "retired": [
+    "FOOL_CARD_POOL"
+   ]
   },
   "card_reward_alt": {
    "entries": [
@@ -798,7 +922,10 @@
     "ROTATING_CHARACTER",
     "SILENT"
    ],
-   "retired": []
+   "retired": [
+    "FOOL",
+    "ROTATING_CHARACTER"
+   ]
   },
   "confirm_key": {
    "entries": [
@@ -1037,7 +1164,12 @@
     "Ki",
     "Shoot"
    ],
-   "retired": []
+   "retired": [
+    "Cho",
+    "Ki",
+    "Shoot",
+    "Wah"
+   ]
   },
   "enum:CardType": {
    "entries": [
@@ -1102,9 +1234,13 @@
     "Standard",
     "Daily",
     "Dread",
-    "Blitz"
+    "Blitz",
+    "Custom"
    ],
-   "retired": []
+   "retired": [
+    "Blitz",
+    "Dread"
+   ]
   },
   "enum:HpDisplay": {
    "entries": [
@@ -1294,7 +1430,9 @@
     "UpgradeCard",
     "SpecialCard"
    ],
-   "retired": []
+   "retired": [
+    "UpgradeCard"
+   ]
   },
   "enum:RoomType": {
    "entries": [
@@ -1336,7 +1474,12 @@
     "KiMelody",
     "Tarot"
    ],
-   "retired": []
+   "retired": [
+    "ChoMelody",
+    "KiMelody",
+    "Tarot",
+    "WahMelody"
+   ]
   },
   "enum:TargetType": {
    "entries": [
@@ -1447,7 +1590,13 @@
     "WUPPY_IN_TROUBLE",
     "ZEN_WEAVER"
    ],
-   "retired": []
+   "retired": [
+    "MUSEUM_OF_TORTURE",
+    "SHRINE_OF_THE_WARLORD",
+    "THERMAE_NONUPEIPE",
+    "WATERFALL_OF_OBVIOUS_SECRETS",
+    "WUPPY_IN_TROUBLE"
+   ]
   },
   "event_option_key": {
    "entries": [
@@ -1686,7 +1835,27 @@
     "ZEN_WEAVER.pages.INITIAL.options.EMOTIONAL_AWARENESS",
     "ZEN_WEAVER.pages.INITIAL.options.LOCKED"
    ],
-   "retired": []
+   "retired": [
+    "COLORFUL_PHILOSOPHERS.pages.INITIAL.options.FOOL",
+    "MUSEUM_OF_TORTURE.pages.DISPLAY.options.BREAK_OUT",
+    "MUSEUM_OF_TORTURE.pages.DISPLAY.options.TAKE",
+    "MUSEUM_OF_TORTURE.pages.INITIAL.options.CONTINUE",
+    "MUSEUM_OF_TORTURE.pages.LOCKED.options.CONTINUE",
+    "SHRINE_OF_THE_WARLORD.pages.INITIAL.options.TAKE_SHIELD",
+    "SHRINE_OF_THE_WARLORD.pages.INITIAL.options.TAKE_WEAPON",
+    "SHRINE_OF_THE_WARLORD.pages.INITIAL.options.TAKE_WINGS",
+    "THERMAE_NONUPEIPE.pages.INITIAL.options.DRINK_WATERS",
+    "THERMAE_NONUPEIPE.pages.INITIAL.options.PRIVATE_OASIS",
+    "THERMAE_NONUPEIPE.pages.INITIAL.options.THERMAL_BATHS",
+    "WATERFALL_OF_OBVIOUS_SECRETS.pages.ENTER.options.BEAT_UP",
+    "WATERFALL_OF_OBVIOUS_SECRETS.pages.ENTER.options.BE_NICE",
+    "WATERFALL_OF_OBVIOUS_SECRETS.pages.ENTER.options.NEGOTIATE",
+    "WATERFALL_OF_OBVIOUS_SECRETS.pages.ENTER.options.NEGOTIATE_LOCKED",
+    "WATERFALL_OF_OBVIOUS_SECRETS.pages.INITIAL.options.ENTER",
+    "WUPPY_IN_TROUBLE.pages.INITIAL.options.BE_CAUTIOUS",
+    "WUPPY_IN_TROUBLE.pages.INITIAL.options.HELP_IMMEDIATELY",
+    "WUPPY_IN_TROUBLE.pages.INITIAL.options.IGNORE"
+   ]
   },
   "event_page": {
    "entries": [
@@ -1961,7 +2130,30 @@
     "TRIAL.trialFormat",
     "TRIAL.trialResult"
    ],
-   "retired": []
+   "retired": [
+    "MUSEUM_OF_TORTURE.pages.BREAK_OUT.description",
+    "MUSEUM_OF_TORTURE.pages.DISPLAY.description",
+    "MUSEUM_OF_TORTURE.pages.INITIAL.description",
+    "MUSEUM_OF_TORTURE.pages.LOCKED.description",
+    "MUSEUM_OF_TORTURE.pages.TAKE.description",
+    "SHRINE_OF_THE_WARLORD.pages.INITIAL.description",
+    "SHRINE_OF_THE_WARLORD.pages.TAKE_SHIELD.description",
+    "SHRINE_OF_THE_WARLORD.pages.TAKE_WEAPON.description",
+    "SHRINE_OF_THE_WARLORD.pages.TAKE_WINGS.description",
+    "THERMAE_NONUPEIPE.pages.DRINK_WATERS.description",
+    "THERMAE_NONUPEIPE.pages.INITIAL.description",
+    "THERMAE_NONUPEIPE.pages.PRIVATE_OASIS.description",
+    "THERMAE_NONUPEIPE.pages.THERMAL_BATHS.description",
+    "WATERFALL_OF_OBVIOUS_SECRETS.pages.BEAT_UP.description",
+    "WATERFALL_OF_OBVIOUS_SECRETS.pages.BE_NICE.description",
+    "WATERFALL_OF_OBVIOUS_SECRETS.pages.ENTER.description",
+    "WATERFALL_OF_OBVIOUS_SECRETS.pages.INITIAL.description",
+    "WATERFALL_OF_OBVIOUS_SECRETS.pages.NEGOTIATE.description",
+    "WUPPY_IN_TROUBLE.pages.BE_CAUTIOUS.description",
+    "WUPPY_IN_TROUBLE.pages.HELP_IMMEDIATELY.description",
+    "WUPPY_IN_TROUBLE.pages.IGNORE.description",
+    "WUPPY_IN_TROUBLE.pages.INITIAL.description"
+   ]
   },
   "modifier": {
    "entries": [
@@ -2114,7 +2306,10 @@
     "WUPPY",
     "ZAPBOT"
    ],
-   "retired": []
+   "retired": [
+    "BYRDINE_MONSTER",
+    "WUPPY"
+   ]
   },
   "orb": {
    "entries": [
@@ -2201,7 +2396,11 @@
     "VULNERABLE_POTION",
     "WEAK_POTION"
    ],
-   "retired": []
+   "retired": [
+    "BOTTLED_SONG",
+    "CRYSTALLINE_EUPHORIA",
+    "PRECISION_POTION"
+   ]
   },
   "potion_pool": {
    "entries": [
@@ -2218,7 +2417,9 @@
     "SILENT_POTION_POOL",
     "TOKEN_POTION_POOL"
    ],
-   "retired": []
+   "retired": [
+    "FOOL_POTION_POOL"
+   ]
   },
   "power": {
    "entries": [
@@ -2527,10 +2728,50 @@
     "WRAITH_FORM_POWER",
     "WUPPYS_LOYALTY_POWER",
     "YAH_POWER",
-    "YOU_ARE_MINE_POWER"
+    "YOU_ARE_MINE_POWER",
+    "AMBERGRIS_POWER"
    ],
    "retired": [
-    "FREE_CARD_POWER"
+    "AEONGLASS_DOMINION_POWER",
+    "AIM_POWER",
+    "ALL_IS_WELL_POWER",
+    "AMNESIA_POWER",
+    "ARCHERY_POWER",
+    "CHO_BARBS_POWER",
+    "COMPOST_POWER",
+    "CONDUCTORS_BATON_POWER",
+    "COVERING_FIRE_POWER",
+    "DISLIKE_YOU_POWER",
+    "ECSTASY_POWER",
+    "ENCORE_POWER",
+    "ENNUI_POWER",
+    "ENSEMBLE_POWER",
+    "EXPLOSIVE_ARROWS_POWER",
+    "EXPLOSIVE_POWER",
+    "EXTRA_TURN_POWER",
+    "FREE_CARD_POWER",
+    "GOD_BYRD_POWER",
+    "HIDDEN_ROOTS_POWER",
+    "HONING_POWER",
+    "IMPALED_POWER",
+    "INSATIABLE_DOMINION_POWER",
+    "KI_VERSE_POWER",
+    "LAGAVULIN_MATRIARCH_DOMINION_POWER",
+    "LOST_LUTE_POWER",
+    "LULLABY_POWER",
+    "MOTIF_POWER",
+    "MYTHIC_FORM_POWER",
+    "QUIETUS_POWER",
+    "SERRATED_ARROWS_POWER",
+    "SHOW_OFF_POWER",
+    "SIMPLETON_POWER",
+    "SONG_PATH_POWER",
+    "STRETCH_POWER",
+    "TUNE_POWER",
+    "VIOLENT_CHORD_POWER",
+    "WUPPYS_LOYALTY_POWER",
+    "YAH_POWER",
+    "YOU_ARE_MINE_POWER"
    ]
   },
   "prompt_key": {
@@ -2597,8 +2838,14 @@
     "cards/WAH_KI.selectionScreenPrompt"
    ],
    "retired": [
+    "ascension/BLITZ.NEOW.selectionScreenPrompt",
+    "card_selection/TO_ABSORB",
     "cards/ARROW_STAB.selectionScreenPrompt",
-    "cards/RECALL.selectionScreenPrompt"
+    "cards/KI_CHANT.selectionScreenPrompt",
+    "cards/LOCKED_IN.selectionScreenPrompt",
+    "cards/RECALL.selectionScreenPrompt",
+    "cards/WAH_KI.selectionScreenPrompt",
+    "gameplay_ui/COMBAT_REWARD_CARD_UPGRADE.selectionScreenPrompt"
    ]
   },
   "relic": {
@@ -2922,7 +3169,25 @@
     "WUPPY",
     "YUMMY_COOKIE"
    ],
-   "retired": []
+   "retired": [
+    "BATH_ROBES",
+    "BATH_TOWEL",
+    "BIZARRE_LAMP",
+    "BYRDINE",
+    "CONDUCTORS_BATON",
+    "EXERCISE_MAT",
+    "FERTILIZER",
+    "MIGHTY_WINGS",
+    "OBSIDIAN_VICE",
+    "OCARINA",
+    "SONG_BOW",
+    "STORYTELLER",
+    "THUMBSCREW",
+    "TORMENTOUS_COLLAR",
+    "TWINE",
+    "WHITTLING_KNIFE",
+    "WUPPY"
+   ]
   },
   "relic_pool": {
    "entries": [
@@ -2939,7 +3204,9 @@
     "SHARED_RELIC_POOL",
     "SILENT_RELIC_POOL"
    ],
-   "retired": []
+   "retired": [
+    "FOOL_RELIC_POOL"
+   ]
   },
   "rest_option": {
    "entries": [
@@ -2957,7 +3224,10 @@
     "RESTORE",
     "SMITH"
    ],
-   "retired": []
+   "retired": [
+    "EVOLVE",
+    "RESTORE"
+   ]
   },
   "shop_section": {
    "entries": [
@@ -3032,7 +3302,9 @@
     "wriggler3",
     "wriggler4"
    ],
-   "retired": []
+   "retired": [
+    "slot3"
+   ]
   },
   "var_name": {
    "entries": [
@@ -4479,13 +4751,59 @@
     }
    },
    "retired": [
+    "AimMultiplier",
+    "AimPower",
+    "AllIsWellPower",
+    "AmnesiaPower",
+    "BaseAim",
+    "BathRobesDescription",
+    "BathTowelDescription",
+    "BeatUpCurseCount",
     "CalculatedStretch",
-    "Upgraded"
+    "CautiousWuppyHp",
+    "ChoBarbsPower",
+    "CoveringFirePower",
+    "CurrentHp",
+    "DislikeYouPower",
+    "DrinkGuiltyCount",
+    "DrinkHpLoss",
+    "DrinkRelicName",
+    "EncorePower",
+    "EndOfTurnAim",
+    "EnnuiPower",
+    "ExplosiveArrowsPower",
+    "HiddenRootsPower",
+    "HitCount",
+    "HitCounter",
+    "HoningPower",
+    "ImmediateWuppyHp",
+    "Joy",
+    "KiVersePower",
+    "LostLutePower",
+    "LullabyPower",
+    "MotifPower",
+    "NegotiateCostKey",
+    "OnKillDamage",
+    "PlaysRemaining",
+    "QuietusPower",
+    "Sadness",
+    "SerratedArrowsPower",
+    "ShieldTitle",
+    "ShowOffPower",
+    "SimpletonPower",
+    "SongPathPower",
+    "StretchPower",
+    "ThermalBathsCost",
+    "Threshold",
+    "Upgraded",
+    "ViolentChordPower",
+    "WeaponTitle",
+    "WingsTitle"
    ]
   }
  },
- "game_version": "v0.114.0",
+ "game_version": "v0.111.1",
  "schema": 1,
- "sts2_sha256": "ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d",
- "vocab_version": 4
+ "sts2_sha256": "3fb1fa1bf0249087b706a5d0f062a60579e2f5b08df4ee477ddd6f2607f654d5",
+ "vocab_version": 5
 }

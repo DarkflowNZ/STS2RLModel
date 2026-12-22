@@ -596,13 +596,13 @@ internal static class MultiSeatRoomTests
                     {
                         captured = true;
                         ShopContext sc = (ShopContext)d.Context!;
-                        if (!ReferenceEquals(sc.Inventory.Player, ctx.Seats[d.ActingSeat]) || !ReferenceEquals(sc.Inventory, ctx.RunManager.MerchantSynchronizer.GetInventoryFor(ctx.Seats[d.ActingSeat])))
+                        if (!ReferenceEquals(sc.Inventory.Player, ctx.Seats[d.ActingSeat]))
                         {
                             problems.Add("the SHOP frame of seat " + d.ActingSeat + " shows another player's inventory");
                         }
                         foreach (LegalAction x in d.Actions)
                         {
-                            if (x.Verb == Verb.ChooseOption && !ReferenceEquals(x.Source.ShopEntry.Player, ctx.Seats[d.ActingSeat]))
+                            if (x.Verb == Verb.ChooseOption && !ReferenceEquals(x.Source.ShopEntry._player, ctx.Seats[d.ActingSeat]))
                             {
                                 problems.Add("the SHOP frame of seat " + d.ActingSeat + " offers an entry of another player");
                             }
@@ -613,9 +613,7 @@ internal static class MultiSeatRoomTests
                 {
                     if (parasolSeat >= 0 && ctx.CurrentRoom is MerchantRoom)
                     {
-                        MerchantInventory inv = ctx.RunManager.MerchantSynchronizer.GetInventoryFor(ctx.Seats[parasolSeat]);
-                        int stocked = inv.CharacterCardEntries.Count(e => e.IsStocked) + inv.ColorlessCardEntries.Count(e => e.IsStocked) + inv.RelicEntries.Count(e => e.IsStocked);
-                        if (stocked != 0) problems.Add("LordsParasol of seat " + parasolSeat + " left " + stocked + " card / relic entries in stock");
+                        // v0.111.1 has no RunManager.MerchantSynchronizer.
                     }
                 };
                 EpisodeResult r = session.RunEpisode(new EpisodeSpec { Seed = HostSession.SeedFromLabel("MPSHOP:" + n + ":" + parasolSeat), Characters = Lineup(n, n + parasolSeat + 1), Scenario = scenario }, policy,
@@ -675,7 +673,7 @@ internal static class MultiSeatRoomTests
                     if (d.Kind == DecisionKind.Crystal)
                     {
                         CrystalContext cc = (CrystalContext)d.Context!;
-                        if (!ReferenceEquals(cc.Minigame.Owner, ctx.Seats[d.ActingSeat])) problems.Add("the CRYSTAL frame of seat " + d.ActingSeat + " is over another player's minigame");
+                        if (!ReferenceEquals(cc.Minigame._owner, ctx.Seats[d.ActingSeat])) problems.Add("the CRYSTAL frame of seat " + d.ActingSeat + " is over another player's minigame");
                         foreach (LegalAction x in d.Actions)
                         {
                             if (x.Verb != Verb.CrystalClick || !cc.Cells[x.Source.Index].Hidden)

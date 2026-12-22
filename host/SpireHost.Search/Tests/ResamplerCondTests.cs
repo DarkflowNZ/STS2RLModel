@@ -140,8 +140,8 @@ public static class ResamplerCondTests
                 prefixCases++;
                 // Generate a realistic baseline act with a fixed seed
                 ActModel baseAct = canonical.ToMutable();
-                baseAct.GenerateRooms(new Rng(100003UL + (ulong)prefixCases * 997UL), run.UnlockState, isMultiplayer: false, isBlitz: false);
-                RoomSet baseRs = baseAct.GetRoomsDebug();
+                baseAct.GenerateRooms(new Rng(100003UL + (ulong)prefixCases * 997UL), run.UnlockState, isMultiplayer: false);
+                RoomSet baseRs = baseAct._rooms;
                 baseRs.normalEncountersVisited = Math.Min(normVis, baseRs.normalEncounters.Count);
                 baseRs.eliteEncountersVisited = Math.Min(eliteVis, baseRs.eliteEncounters.Count);
 
@@ -164,8 +164,8 @@ public static class ResamplerCondTests
                     Resampler.ResampleCurrentActRoomSuffixes(run, actA, new Rng(seed), isMultiplayer: false, isBlitz: false);
                     Resampler.ResampleCurrentActRoomSuffixes(run, actB, new Rng(seed), isMultiplayer: false, isBlitz: false);
 
-                    RoomSet rsA = actA.GetRoomsDebug();
-                    RoomSet rsB = actB.GetRoomsDebug();
+                    RoomSet rsA = actA._rooms;
+                    RoomSet rsB = actB._rooms;
 
                     // Check 0 hidden-tail leak (A and B must be 100% identical)
                     if (!SequenceIdsEqual(rsA.normalEncounters, rsB.normalEncounters) ||
@@ -270,7 +270,7 @@ public static class ResamplerCondTests
             {
                 fallbackTests++;
                 ActModel fbAct = canonical.ToMutable();
-                RoomSet fbRs = fbAct.GetRoomsDebug();
+                RoomSet fbRs = fbAct._rooms;
                 fbRs.normalEncounters.AddRange(weakPool.Take(nWeak));
                 for (int i = 0; i < nElite - 1; i++)
                 {
@@ -282,7 +282,7 @@ public static class ResamplerCondTests
                 {
                     ActModel probe = CloneActRooms(canonical, fbRs, scrambleTail: false);
                     Resampler.ResampleCurrentActRoomSuffixes(run, probe, new Rng(555001UL + (ulong)t), false, false);
-                    RoomSet prs = probe.GetRoomsDebug();
+                    RoomSet prs = probe._rooms;
                     if (prs.eliteEncounters.Count < 15 || prs.eliteEncounters[nElite - 1].Id.Entry != expectedLast)
                     {
                         failures.Add($"single-candidate fallback failed on {canonical.Id.Entry}: got {prs.eliteEncounters[nElite - 1].Id.Entry} expected {expectedLast}");
@@ -307,7 +307,7 @@ public static class ResamplerCondTests
         int nestedRepeats = 0;
 
         ActModel origCurAct = run.Acts[run.CurrentActIndex];
-        RoomSet curRs = origCurAct.GetRoomsDebug();
+        RoomSet curRs = origCurAct._rooms;
         int savedNormVis = curRs.normalEncountersVisited;
         int savedEliteVis = curRs.eliteEncountersVisited;
         List<EncounterModel> savedNorm = curRs.normalEncounters.ToList();
@@ -413,8 +413,8 @@ public static class ResamplerCondTests
                 {
                     ActModel a1 = act1Canon.ToMutable();
                     ActModel a2 = act2Canon.ToMutable();
-                    a2.GenerateRooms(new Rng(111UL), run.UnlockState, false, false);
-                    a2.GetRoomsDebug().Ancient = act2LocalAncient;
+                    a2.GenerateRooms(new Rng(111UL), run.UnlockState, false);
+                    a2._rooms.Ancient = act2LocalAncient;
                     // Deliberately set hidden _sharedAncientSubset to [darv] on half the trials — MUST NOT leak!
                     s_sharedSubsetField.SetValue(a2, (t & 1) == 0 ? new List<AncientEventModel> { darv } : new List<AncientEventModel>());
                     ActModel a3 = act3Canon.ToMutable();
@@ -438,8 +438,8 @@ public static class ResamplerCondTests
                 {
                     ActModel a1 = act1Canon.ToMutable();
                     ActModel a2 = act2Canon.ToMutable();
-                    a2.GenerateRooms(new Rng(222UL), run.UnlockState, false, false);
-                    a2.GetRoomsDebug().Ancient = darv;
+                    a2.GenerateRooms(new Rng(222UL), run.UnlockState, false);
+                    a2._rooms.Ancient = darv;
                     s_sharedSubsetField.SetValue(a2, new List<AncientEventModel>()); // contradictory hidden field must be ignored
                     ActModel a3 = act3Canon.ToMutable();
                     actsProp.SetValue(run, new List<ActModel> { a1, a2, a3 });
@@ -486,16 +486,16 @@ public static class ResamplerCondTests
                 {
                     ulong s = 0x800000UL + (ulong)t * 31337UL;
                     ActModel a2A = act2Canon.ToMutable();
-                    a2A.GenerateRooms(new Rng(333UL), run.UnlockState, false, false);
-                    a2A.GetRoomsDebug().Ancient = act2LocalAncient;
+                    a2A.GenerateRooms(new Rng(333UL), run.UnlockState, false);
+                    a2A._rooms.Ancient = act2LocalAncient;
                     s_sharedSubsetField.SetValue(a2A, new List<AncientEventModel> { darv });
                     actsProp.SetValue(run, new List<ActModel> { act1Canon.ToMutable(), a2A, act3Canon.ToMutable() });
                     Resampler.ResampleFutureActsConditional(run, new Rng(s), false, false);
                     string ancA = run.Acts[2].Ancient.Id.Entry;
 
                     ActModel a2B = act2Canon.ToMutable();
-                    a2B.GenerateRooms(new Rng(333UL), run.UnlockState, false, false);
-                    a2B.GetRoomsDebug().Ancient = act2LocalAncient;
+                    a2B.GenerateRooms(new Rng(333UL), run.UnlockState, false);
+                    a2B._rooms.Ancient = act2LocalAncient;
                     s_sharedSubsetField.SetValue(a2B, new List<AncientEventModel>());
                     actsProp.SetValue(run, new List<ActModel> { act1Canon.ToMutable(), a2B, act3Canon.ToMutable() });
                     Resampler.ResampleFutureActsConditional(run, new Rng(s), false, false);
@@ -566,7 +566,7 @@ public static class ResamplerCondTests
     private static ActModel CloneActRooms(ActModel canonical, RoomSet src, bool scrambleTail)
     {
         ActModel copy = canonical.ToMutable();
-        RoomSet dst = copy.GetRoomsDebug();
+        RoomSet dst = copy._rooms;
         if (src._boss != null) dst.Boss = src.Boss;
         if (src.HasSecondBoss) dst.SecondBoss = src.SecondBoss;
         if (src.HasAncient) dst.Ancient = src.Ancient;

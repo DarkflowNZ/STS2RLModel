@@ -86,10 +86,7 @@ internal sealed partial class HookCache
         {
             o |= Ov.DamageMultiplicative;
         }
-        if (Overrides(t, nameof(AbstractModel.ModifyDamageMultiplicativeLate), s_dmgSig))
-        {
-            o |= Ov.DamageMultiplicativeLate;
-        }
+        // v0.111.1 has no AbstractModel.ModifyDamageMultiplicativeLate.
         if (Overrides(t, nameof(AbstractModel.ModifyDamageCap), s_dmgCapSig))
         {
             o |= Ov.DamageCap;
@@ -298,10 +295,7 @@ internal sealed partial class HookCache
             {
                 num *= _dmgMul[i].ModifyDamageMultiplicative(target, num, props, dealer, cardSource, cardPlay);
             }
-            for (int i = 0; i < _dmgMulLate.Count; i++)
-            {
-                num *= _dmgMulLate[i].ModifyDamageMultiplicativeLate(target, num, props, dealer, cardSource, cardPlay);
-            }
+            // v0.111.1 has no AbstractModel.ModifyDamageMultiplicativeLate.
         }
         if (modifyDamageHookType.HasFlag(ModifyDamageHookType.Cap))
         {
@@ -341,11 +335,10 @@ internal sealed partial class HookCache
         {
             PhantomBladesPower => (skipMask & OnceDmgSkipPhantomBlades) != 0,
             VigorPower => (skipMask & OnceDmgSkipVigor) != 0,
-            AimPower => (skipMask & OnceDmgSkipAim) != 0,
+            // v0.111.1 has no AimPower / QuietusPower.
             LethalityPower => (skipMask & OnceDmgSkipLethality) != 0,
             PenNib => (skipMask & OnceDmgSkipPenNib) != 0,
             GigantificationPower => (skipMask & OnceDmgSkipGigantification) != 0,
-            QuietusPower => (skipMask & OnceDmgSkipQuietus) != 0,
             _ => false,
         };
     }
@@ -354,7 +347,7 @@ internal sealed partial class HookCache
     {
         return m switch
         {
-            StretchPower => (skipMask & OnceBlkSkipStretch) != 0,
+            // v0.111.1 has no StretchPower.
             UnmovablePower => (skipMask & OnceBlkSkipUnmovable) != 0,
             Vambrace => (skipMask & OnceBlkSkipVambrace) != 0,
             PaelsLegion => (skipMask & OnceBlkSkipPaelsLegion) != 0,
@@ -394,13 +387,7 @@ internal sealed partial class HookCache
                     num *= _dmgMul[i].ModifyDamageMultiplicative(target, num, props, dealer, cardSource, null);
                 }
             }
-            for (int i = 0; i < _dmgMulLate.Count; i++)
-            {
-                if (!ShouldSkipDamageOnce(_dmgMulLate[i], skipMask))
-                {
-                    num *= _dmgMulLate[i].ModifyDamageMultiplicativeLate(target, num, props, dealer, cardSource, null);
-                }
-            }
+            // v0.111.1 has no AbstractModel.ModifyDamageMultiplicativeLate.
             decimal cap = decimal.MaxValue;
             for (int i = 0; i < _dmgCap.Count; i++)
             {
@@ -431,13 +418,7 @@ internal sealed partial class HookCache
                     num *= m.ModifyDamageMultiplicative(target, num, props, dealer, cardSource, null);
                 }
             }
-            foreach (AbstractModel m in runState.IterateHookListeners(combatState))
-            {
-                if (!ShouldSkipDamageOnce(m, skipMask))
-                {
-                    num *= m.ModifyDamageMultiplicativeLate(target, num, props, dealer, cardSource, null);
-                }
-            }
+            // v0.111.1 has no AbstractModel.ModifyDamageMultiplicativeLate.
             decimal cap = decimal.MaxValue;
             foreach (AbstractModel m in runState.IterateHookListeners(combatState))
             {
@@ -492,7 +473,7 @@ internal sealed partial class HookCache
                 }
             }
         }
-        else if (!CombatManager.Instance.ShouldSkipCombatEffect)
+        else if (!CombatManager.Instance.IsOverOrEnding)
         {
             foreach (AbstractModel m in combatState.IterateHookListeners())
             {
@@ -807,13 +788,8 @@ internal sealed partial class HookCache
 
     private static decimal PreviewDamageResultSum(IRunState runState, ICombatState? combatState, Creature target, decimal damage, ValueProp props, Creature? dealer, CardModel cardSource)
     {
-        List<DamageResult> list = CreatureCmd.GetDamageResultsPreview(runState, combatState, target, damage, props, dealer, cardSource);
-        int sum = 0;
-        for (int i = 0; i < list.Count; i++)
-        {
-            sum += list[i].TotalDamage + list[i].OverkillDamage;
-        }
-        return sum;
+        // v0.111.1 has no CreatureCmd.GetDamageResultsPreview.
+        return damage;
     }
 
     /// <summary>OstyDamageVar.UpdateCardPreview (Localization.DynamicVars/OstyDamageVar.cs).</summary>

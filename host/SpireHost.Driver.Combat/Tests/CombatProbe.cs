@@ -259,7 +259,7 @@ public sealed class CombatProbe : IEpisodeObserver
                         break;
                 }
             }
-            bool beltOpen = p.CanUseOrRemovePotions && !ctx.RunManager.IsPotionUseLocked && p.Creature.IsAlive;
+            bool beltOpen = p.CanUseOrRemovePotions && p.Creature.IsAlive; // v0.111.1 has no IsPotionUseLocked.
             for (int i = 0; i < p.PotionSlots.Count; i++)
             {
                 PotionModel? po = p.PotionSlots[i];

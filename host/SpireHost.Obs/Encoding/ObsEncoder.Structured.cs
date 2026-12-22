@@ -53,18 +53,7 @@ public sealed partial class ObsEncoder
                 }
             }
         }
-        else if (ev is WuppyInTrouble)
-        {
-            if (b.TextKey is "WUPPY_IN_TROUBLE.pages.INITIAL.options.HELP_IMMEDIATELY"
-                or "WUPPY_IN_TROUBLE.pages.INITIAL.options.BE_CAUTIOUS")
-            {
-                int wuppyId = _v.Id("relic", "WUPPY");
-                if (wuppyId > VocabSet.PadId)
-                {
-                    _w.AddStructRef(T.Options, optRow, StructRefRole.EventGainRelic, wuppyId, 0, 0, 1);
-                }
-            }
-        }
+        // v0.111.1 has no WuppyInTrouble event.
         else if (ev is TeaMaster)
         {
             string? relicEntry = b.TextKey switch
@@ -83,11 +72,12 @@ public sealed partial class ObsEncoder
                 }
             }
         }
-        else if (ev is ThermaeNonupeipe tn)
+        // v0.111.1 has no ThermaeNonupeipe event.
+        else if (false)
         {
-            if (b.TextKey == "THERMAE_NONUPEIPE.pages.INITIAL.options.DRINK_WATERS")
+            if (false)
             {
-                RelicModel? drink = tn._drinkRelic;
+                RelicModel? drink = null;
                 if (drink == null)
                 {
                     for (int m = 0; m < b.Models.Count; m++)

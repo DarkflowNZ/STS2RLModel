@@ -58,7 +58,7 @@ public static class HeadlessPatches
             PatchRegistry.M(typeof(HeadlessPatches), nameof(ReleaseInfoPrefix)).MakeGenericMethod(load.ReturnType),
             PatchCategory.Plumbing,
             "ReleaseInfoManager.LoadConfig locates release_info.json through OS.GetExecutablePath / Godot FileAccess (engine). " +
-            "Returns the game's own release_info.json (v0.114.0, a7b9a9c0) read with System.IO from the game directory.");
+            "Returns the game's own release_info.json (v0.111.1, cc1f9462) read with System.IO from the game directory.");
     }
 
     public static bool ReleaseInfoPrefix<T>(ref T __result)

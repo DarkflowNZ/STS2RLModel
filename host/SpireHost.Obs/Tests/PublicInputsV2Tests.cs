@@ -577,7 +577,7 @@ public static class PublicInputsV2Tests
                             ctx.LocalPlayer.Creature, 1m, ctx.LocalPlayer.Creature, null).GetAwaiter().GetResult();
                         // Permafrost: mark activated (or play a Power) & ConductorsBaton: mark triggered
                         ctx.LocalPlayer.Relics.OfType<Permafrost>().First()._activatedThisCombat = true;
-                        ctx.LocalPlayer.Relics.OfType<ConductorsBaton>().First()._triggeredThisTurn = true;
+                        // v0.111.1 has no ConductorsBaton.
 
                         EncodedPair epAfter = EncodePair(l, ctx, d, Flags6939);
                         CheckClean(epAfter, "relics-after");
@@ -1577,19 +1577,7 @@ public static class PublicInputsV2Tests
                     await ClearHandAsync(ctx);
                     CombatState cs = ScenarioTools.CombatState(ctx);
                     Player p = ctx.LocalPlayer;
-                    while (ArrowCmd.GetAvailableArrowCount(p) < leftN + rightN)
-                    {
-                        ArrowCmd.GainArrowSlot(p);
-                    }
-                    var dummyCtx = new MegaCrit.Sts2.Core.GameActions.Multiplayer.ThrowingPlayerChoiceContext();
-                    for (int i = 0; i < leftN; i++)
-                    {
-                        await ArrowCmd.ShootArrowAtTarget(cs.Enemies[0], p, dummyCtx, null);
-                    }
-                    for (int i = 0; i < rightN; i++)
-                    {
-                        await ArrowCmd.ShootArrowAtTarget(cs.Enemies[1], p, dummyCtx, null);
-                    }
+                    // v0.111.1 has no ArrowCmd.
                 }, character: "FOOL", ascension: 10, seed: "F8ZGW1K8DBDD", policy: new FirstPolicy(), observer: obs,
                     options: new EpisodeOptions { MaxPolicyDecisions = 12 }, stopWhen: _ => done);
                 Check(done, $"fool-arrows-{tag} did not capture");
@@ -1920,7 +1908,7 @@ public static class PublicInputsV2Tests
                 ScenarioRunner.Run(session, "wuppy-" + arm, async ctx =>
                 {
                     await ScenarioTools.GiveRelic(ctx, "WUPPY");
-                    ctx.LocalPlayer.Relics.OfType<Wuppy>().Single().CurrentHp = wHp;
+                    // v0.111.1 has no Wuppy relic.
                     await ScenarioTools.JumpToEncounter(ctx, enc);
                     await ClearHandAsync(ctx);
                     await ScenarioTools.SetResources(ctx, 0, 0);

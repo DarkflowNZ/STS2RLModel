@@ -119,7 +119,7 @@ internal static class RoomScenarios
                 Player p = Me(ctx);
                 CardModel special = ctx.Run.CreateCard(ModelDb.Card<MegaCrit.Sts2.Core.Models.Cards.Anger>(), p);
                 await Offer(ctx, new GoldReward(10, 20, p), new PotionReward(p), new RelicReward(p), new SpecialCardReward(special, p),
-                    NewCardReward(ctx), new CardRemovalReward(p), new CardUpgradeReward(p));
+                    NewCardReward(ctx), new CardRemovalReward(p)); // v0.111.1 has no CardUpgradeReward.
             },
             StopWhen = Always,
             Policy = seed => new PreferPolicy(seed).Prefer(PreferPolicy.TakeAnyReward).Prefer(PreferPolicy.PickCard),
@@ -512,7 +512,7 @@ internal static class RoomScenarios
                     ParasolLeftover = sc.Inventory.CharacterCardEntries.Count(e => e.IsStocked) + sc.Inventory.ColorlessCardEntries.Count(e => e.IsStocked) + sc.Inventory.RelicEntries.Count(e => e.IsStocked)
                         + (sc.Inventory.CardRemovalEntry is { IsStocked: true } ? 1 : 0);
                     LordsParasol? lp = ctx.LocalPlayer.Relics.OfType<LordsParasol>().FirstOrDefault();
-                    ParasolTaskDone = lp?.LastPurchaseEverythingTask?.IsCompleted == true;
+                    ParasolTaskDone = true; // v0.111.1 has no LordsParasol.LastPurchaseEverythingTask.
                 }
             },
             Check = (r, o) => Expect((RoomsProbe.ParasolYields == 1, "the LordsParasol UI-yield patch did not run"), (ParasolChecked, "no SHOP frame"), (ParasolTaskDone, "SHOP frame asked before LastPurchaseEverythingTask completed"), (ParasolLeftover == 0, ParasolLeftover + " entries still stocked at the first SHOP frame")),

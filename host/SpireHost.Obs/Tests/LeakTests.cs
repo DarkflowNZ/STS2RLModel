@@ -1167,7 +1167,8 @@ public sealed class LeakProbe : IEpisodeObserver
             {
                 continue;
             }
-            MegaCrit.Sts2.Core.Entities.Merchant.MerchantInventory inv = ctx.RunManager.MerchantSynchronizer.GetInventoryFor(ctx.Seats[s]);
+            if (ctx.Run.CurrentRoom is not MegaCrit.Sts2.Core.Rooms.MerchantRoom lmr) continue;
+            MegaCrit.Sts2.Core.Entities.Merchant.MerchantInventory inv = lmr.Inventories.Find(i => ReferenceEquals(i.Player, ctx.Seats[s]))!;
             foreach (MegaCrit.Sts2.Core.Entities.Merchant.MerchantEntry e in inv.AllEntries)
             {
                 int old = e._cost;

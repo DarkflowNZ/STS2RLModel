@@ -22,14 +22,14 @@ internal static class RoomsFlow
         RunState run = ctx.Run;
         // Same predicate as RunManager.ProceedFromTerminalRewardsScreenAsync, evaluated before the call changes the room stack.
         bool resumes = run.CurrentRoomCount > 1 && run.CurrentRoom is CombatRoom { ShouldResumeParentEventAfterCombat: true };
-        await ctx.RunManager.ProceedFromTerminalRewardsScreenAsync();
+        await ctx.RunManager.ProceedFromTerminalRewardsScreen();
         if (resumes)
         {
             RoomsProbe.TreeCheck(run.CurrentRoom is EventRoom, "resume: the room after ResumePreviousRoom is " + (run.CurrentRoom?.GetType().Name ?? "null") + ", expected the parent EventRoom");
         }
         else
         {
-            RequireMapOpen(ctx, why);
+            ctx.OpenMap(why); // v0.111.1 has no RunManager.Proceed() hook.
         }
         return resumes;
     }
@@ -41,7 +41,7 @@ internal static class RoomsFlow
     /// </summary>
     public static void Proceed(RunContext ctx, string why)
     {
-        ctx.RunManager.Proceed();
+        ctx.OpenMap(why); // v0.111.1 has no RunManager.Proceed(); open host map directly.
         RequireMapOpen(ctx, why);
     }
 

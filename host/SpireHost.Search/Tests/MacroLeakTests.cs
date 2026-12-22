@@ -813,7 +813,7 @@ public static class MacroLeakTests
         }
 
         // 3. Scramble current Act's UNVISITED RoomSet suffixes (leaving public Boss/SecondBoss/Ancient & visited prefix intact!)
-        RoomSet curRooms = run.Acts[run.CurrentActIndex].GetRoomsDebug();
+        RoomSet curRooms = run.Acts[run.CurrentActIndex]._rooms;
         curRooms.events.Reverse();
         curRooms.eventsVisited = Math.Min(curRooms.events.Count - 1, curRooms.eventsVisited + 3);
         ReverseSuffix(curRooms.normalEncounters, curRooms.normalEncountersVisited);
@@ -823,11 +823,11 @@ public static class MacroLeakTests
         List<ActModel> acts = run.Acts.ToList();
         Rng badRng = new Rng(0xDEADBEEFCAFEBABEUL);
         bool isMp = run.Players.Count > 1;
-        bool isBlitz = run.GameMode == GameMode.Blitz;
+        bool isBlitz = false; // v0.111.1 has no GameMode.Blitz.
         for (int i = run.CurrentActIndex + 1; i < acts.Count; i++)
         {
             ActModel alt = ModelDb.ActsByIndex[i].Last(a => a.IsUnlocked(run.UnlockState)).ToMutable();
-            alt.GenerateRooms(badRng, run.UnlockState, isMp, isBlitz);
+            alt.GenerateRooms(badRng, run.UnlockState, isMp);
             if (i == acts.Count - 1 && run.AscensionLevel >= (int)AscensionLevel.DoubleBoss)
             {
                 alt.SetSecondBossEncounter(alt.AllBossEncounters.First(e => e.Id != alt.BossEncounter.Id));
@@ -974,7 +974,7 @@ public static class MacroLeakTests
             h.Add(act.BossEncounter?.Id);
             h.Add(act.SecondBossEncounter?.Id);
             h.Add(act.Ancient?.Id);
-            RoomSet rs = act.GetRoomsDebug();
+            RoomSet rs = act._rooms;
             h.Add(rs.eventsVisited);
             h.Add(rs.events.Count);
             for (int j = 0; j < rs.events.Count; j++) h.Add(rs.events[j].Id);

@@ -70,7 +70,7 @@ internal sealed class CrystalFrame : IPendingDecision
             ctx.Fail(AbortReason.HostBug, "crystal_frame_finished", "CRYSTAL frame is on the stack but the minigame has no divination left.");
         }
         _context.FillPublicView(); // contract R2: the encoder reads this view, never CrystalContext.Minigame
-        int seat = ctx.SeatOf(m.Owner);
+        int seat = ctx.SeatOf(m._owner);
         Decision d = _decision.Reset(DecisionKind.Crystal, this, actingSeat: seat, context: _context);
         CrystalSphereCell[,] cells = m.cells;
         int w = cells.GetLength(0);

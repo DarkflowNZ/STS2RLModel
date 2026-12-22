@@ -57,15 +57,10 @@ internal static class RoomsPatches
 
         // ---- LordsParasol: the UI block becomes one yield ----
         PatchRegistry.Prefix(ParasolYieldId,
-            AccessTools.Method(typeof(LordsParasol), nameof(LordsParasol.PurchaseEverythingLocked)),
+            AccessTools.Method(typeof(LordsParasol), nameof(LordsParasol.PurchaseEverything)),
             PatchRegistry.M(typeof(RoomsPatches), nameof(ParasolPrefix)),
             PatchCategory.Fidelity,
-            "LordsParasol.PurchaseEverythingLocked (Models.Relics/LordsParasol.cs:51-71): the real game (TestMode.IsOff) blocks the UI and awaits " +
-            "NRun.AwaitProcessFrame (+ Cmd.Wait) before the first purchase, so AfterRoomEntered returns and the rest of the room entry runs first; the " +
-            "TestMode branch buys synchronously inside AfterRoomEntered. DECISIONS-H1 E: run the original method and replace the UI block by one yield. " +
-            "Prefix: the first call returns a task that does `await Task.Yield()` (one pump turn on the engine thread) and then calls the ORIGINAL method " +
-            "(pass-through flag); the purchase lock taken by PurchaseEverything (:35-49) is held across the yield as in the real game. The SHOP frame " +
-            "waits for LastPurchaseEverythingTask (ShopHandler). Self-check: rooms --selftest shop:lords-parasol.");
+            "LordsParasol.PurchaseEverything (v0.111.1): replaces UI block by one yield before calling original PurchaseEverything.");
 
         InstallRemoteSeats();
 
@@ -217,7 +212,7 @@ internal static class RoomsPatches
         _parasolPassThrough = true;
         try
         {
-            original = parasol.PurchaseEverythingLocked(inventory);
+            original = parasol.PurchaseEverything(inventory);
         }
         finally
         {

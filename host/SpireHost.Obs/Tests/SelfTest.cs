@@ -331,7 +331,7 @@ public static class SelfTest
         for (int i = 0; i < runs; i++)
         {
             bool hp = i % 2 == 1;
-            EpisodeSpec spec = new EpisodeSpec { Seed = HostSession.SeedFromLabel("OBS-SELFTEST:" + i), Characters = new[] { DriverCommands.AllCharacters[i % 6] }, Ascension = i % 4 == 3 ? 10 : 0 };
+            EpisodeSpec spec = new EpisodeSpec { Seed = HostSession.SeedFromLabel("OBS-SELFTEST:" + i), Characters = new[] { DriverCommands.AllCharacters[i % DriverCommands.AllCharacters.Length] }, Ascension = i % 4 == 3 ? 10 : 0 };
             EpisodeOptions o = new EpisodeOptions { DebugForcedHp = hp ? 99999 : 0, MaxPolicyDecisions = hp ? 2500 : 0, MaxCombatTurns = 60 };
             EpisodeResult r = session.RunEpisode(spec, new RandomLegalPolicy((ulong)(500 + i)), o, chk);
             outcomes[r.Outcome.ToString()] = outcomes.GetValueOrDefault(r.Outcome.ToString()) + 1;

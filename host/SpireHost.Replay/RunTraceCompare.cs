@@ -961,9 +961,9 @@ public static class RunTraceCompare
                     o["event_options_visible"] = Arr(local.CurrentOptions.Select(x => x.TextKey));
                 }
             }
-            if (rs.CurrentRoom is MerchantRoom)
+            if (rs.CurrentRoom is MerchantRoom mr)
             {
-                MerchantInventory inv = RunManager.Instance.MerchantSynchronizer.GetLocalInventory();
+                MerchantInventory inv = mr.GetLocalInventory()!;
                 o["shop"] = new JsonArray(inv.AllEntries.Select(e => (JsonNode)new JsonObject
                 {
                     ["type"] = e.GetType().Name,

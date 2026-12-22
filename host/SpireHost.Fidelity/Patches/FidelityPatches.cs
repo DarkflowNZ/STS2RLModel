@@ -180,8 +180,8 @@ public static class FidelityPatches
     private static void InstallNaturalDeath()
     {
         MethodInfo kill = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Commands.CreatureCmd), nameof(MegaCrit.Sts2.Core.Commands.CreatureCmd.Kill),
-            new[] { typeof(IReadOnlyCollection<Creature>), typeof(MegaCrit.Sts2.Core.Models.CardModel), typeof(bool) })
-            ?? throw new MissingMethodException("CreatureCmd.Kill(IReadOnlyCollection<Creature>, CardModel, bool)");
+            new[] { typeof(IReadOnlyCollection<Creature>), typeof(bool) })
+            ?? throw new MissingMethodException("CreatureCmd.Kill(IReadOnlyCollection<Creature>, bool)");
         PatchRegistry.Transpiler("fidelity-natural-death-on-ended", AccessTools.AsyncMoveNext(kill),
             PatchRegistry.M(typeof(FidelityPatches), nameof(NaturalDeathTranspiler)), PatchCategory.Fidelity,
             "CreatureCmd.Kill (Commands/CreatureCmd.cs:376-391): when every player is dead the real game calls LoseCombat, stops the music and, if !RunManager.HasRunEnded, " +
@@ -199,7 +199,7 @@ public static class FidelityPatches
     public static bool NaturalLossGate()
     {
         RunManager rm = RunManager.Instance;
-        if (!rm.HasRunEnded)
+        if (!rm.IsGameOver) // v0.111.1 has no RunManager.HasRunEnded.
         {
             NaturalLossOnEnded++;
             rm.OnEnded(isVictory: false);

@@ -1376,14 +1376,7 @@ public static class CalcTruth2Tests
                             await ctx.Quiescence();
                             await ClearHandAsync(ctx);
                             await ScenarioTools.SetResources(ctx, 2, 0);
-                            if (!hasArrows)
-                            {
-                                // Spend all available arrows so AvailableArrowCount == 0
-                                while (ArrowCmd.PlayerHasAnyArrows(ctx.LocalPlayer))
-                                {
-                                    await ArrowCmd.TryShootArrow(ctx.LocalPlayer, new MegaCrit.Sts2.Core.GameActions.Multiplayer.ThrowingPlayerChoiceContext(), null);
-                                }
-                            }
+                            // v0.111.1 has no ArrowCmd.
                             await ScenarioTools.AddCard(ctx, "CHO_FIRM", PileType.Hand, upgrades: 0);
                         },
                         StopWhen = _ => stop4b,

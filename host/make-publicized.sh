@@ -4,4 +4,4 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 dotnet run --project "$here/tools/Publicizer/Publicizer.csproj" -c Release -- \
   "$here/game/sts2.dll" "$here/publicized/sts2.dll" \
-  --expect-sha256 ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d
+  --expect-sha256 3fb1fa1bf0249087b706a5d0f062a60579e2f5b08df4ee477ddd6f2607f654d5

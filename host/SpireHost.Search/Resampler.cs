@@ -312,7 +312,7 @@ public static class Resampler
         // 4. Current Act: keep PUBLIC Boss, SecondBoss, Ancient, and visited prefixes; regenerate unvisited suffixes
         // strictly from the remaining weak / regular / elite GrabBags conditioned on the public visited prefix.
         bool isMultiplayer = run.Players.Count > 1;
-        bool isBlitz = run.GameMode == GameMode.Blitz;
+        bool isBlitz = false; // v0.111.1 has no GameMode.Blitz.
         ResampleCurrentActRoomSuffixes(run, run.Acts[run.CurrentActIndex], r, isMultiplayer, isBlitz, info);
 
         // 5. Future Acts (i > CurrentActIndex): exact conditional SharedAncients posterior + fresh acts/rooms/SecondBoss.
@@ -469,7 +469,7 @@ public static class Resampler
                 .ToList();
             ActModel chosen = r.NextItem(choices)!.ToMutable();
             chosen.SetSharedAncientSubset(accepted[i - 1]);
-            chosen.GenerateRooms(new Rng(r.NextUnsignedLong()), run.UnlockState, isMultiplayer, isBlitz);
+            chosen.GenerateRooms(new Rng(r.NextUnsignedLong()), run.UnlockState, isMultiplayer);
             if (i == totalActs - 1 && run.AscensionLevel >= (int)AscensionLevel.DoubleBoss)
             {
                 List<EncounterModel> secondChoices = chosen.AllBossEncounters
@@ -518,12 +518,12 @@ public static class Resampler
 
     private static void ResampleCurrentActRoomSuffixes(RunState run, ActModel act, Rng r, bool isMultiplayer, bool isBlitz, Info? info)
     {
-        RoomSet cur = act.GetRoomsDebug();
+        RoomSet cur = act._rooms;
 
         // Events: rebuild from fresh epoch-filtered event pool minus already-visited events, reset eventsVisited=0.
         ActModel freshAct = act.CanonicalInstance.ToMutable();
-        freshAct.GenerateRooms(new Rng(r.NextUnsignedLong()), run.UnlockState, isMultiplayer, isBlitz);
-        RoomSet fresh = freshAct.GetRoomsDebug();
+        freshAct.GenerateRooms(new Rng(r.NextUnsignedLong()), run.UnlockState, isMultiplayer);
+        RoomSet fresh = freshAct._rooms;
 
         List<EventModel> remEvents = fresh.events.Where(e => !run.VisitedEventIds.Contains(e.Id)).ToList();
         if (remEvents.Count == 0)

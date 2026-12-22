@@ -282,7 +282,7 @@ public sealed class CombatHandler : IRoomHandler
 
         // ---- potions: NPotionPopup rules (Nodes.Potions/NPotionPopup.cs:146-197, 374-423) ----
         IReadOnlyList<PotionModel?> slots = player.PotionSlots;
-        bool beltOpen = player.CanUseOrRemovePotions && !rm.IsPotionUseLocked; // owner alive: guaranteed by the seat predicate
+        bool beltOpen = player.CanUseOrRemovePotions; // v0.111.1 has no RunManager.IsPotionUseLocked.
         for (int i = 0; i < slots.Count; i++)
         {
             PotionModel? potion = slots[i];

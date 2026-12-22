@@ -129,7 +129,7 @@ public static class CombatReadiness
         {
             return false;
         }
-        return cm.CanUnEndTurn(player);
+        return true; // v0.111.1: PlayersReadyToEndTurn already checked above (no CanUnEndTurn helper).
     }
 
     internal static ActionQueueSet.ActionQueue? FindQueue(ActionQueueSet set, ulong ownerId)

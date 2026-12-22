@@ -205,8 +205,9 @@ public static class EventPatches
 
     private static readonly RemoteBundle?[] _remoteBundles = new RemoteBundle?[DriverApi.MaxSeats];
 
-    public static void BundleRemoteCapturePrefix(Player player, IReadOnlyList<IReadOnlyList<CardModel>> bundles, bool canSkip)
+    public static void BundleRemoteCapturePrefix(Player player, IReadOnlyList<IReadOnlyList<CardModel>> bundles)
     {
+        bool canSkip = false;
         RunContext? ctx = Episode;
         if (ctx?.Mp == null)
         {
@@ -256,7 +257,7 @@ public static class EventPatches
         {
             return;
         }
-        VirtualClient? client = ctx.Mp.ClientOf(__instance.Owner.NetId);
+        VirtualClient? client = ctx.Mp.ClientOf(__instance._owner.NetId);
         if (client == null)
         {
             return; // the local player: the game shows the screen (events-crystal-sphere-screen)
@@ -276,9 +277,10 @@ public static class EventPatches
         return false;
     }
 
-    /// <summary>Stand-in for NChooseABundleSelectionScreen.ShowScreen(bundles, canSkip) inside the real branch.</summary>
-    public static NChooseABundleSelectionScreen? BundleShowScreen(IReadOnlyList<IReadOnlyList<CardModel>> bundles, bool canSkip)
+    /// <summary>Stand-in for NChooseABundleSelectionScreen.ShowScreen(bundles) inside the real branch (v0.111.1).</summary>
+    public static NChooseABundleSelectionScreen? BundleShowScreen(IReadOnlyList<IReadOnlyList<CardModel>> bundles)
     {
+        bool canSkip = false;
         RunContext ctx = Episode ?? throw new InvalidOperationException("The bundle screen was requested outside an episode.");
         if (_shownBundle != null)
         {
@@ -398,9 +400,7 @@ public static class EventPatches
         const string NullSafe = " The instruction is swapped for a static stand-in that makes the same call when the receiver exists and does nothing (counted) when it is null, " +
                                 "i.e. the C# `?.` the neighbouring lines already use; argument evaluation and every following game call are untouched.";
 
-        CallSwap.Install("events-waterfall-enter-portrait", AccessTools.Method(typeof(WaterfallOfObviousSecrets), "EnterWaterfall"), PatchCategory.Plumbing,
-            "WaterfallOfObviousSecrets.EnterWaterfall:53 calls NEventRoom.Instance.SetPortrait(...) (portrait texture only) before SetEventState of the ENTER page (:55)." + NullSafe,
-            new CallSwap.Spec(setPortrait, sSetPortrait, 1));
+        // v0.111.1 has no WaterfallOfObviousSecrets event.
 
         CallSwap.Install("events-dense-vegetation-rest-presentation", AccessTools.AsyncMoveNext(AccessTools.Method(typeof(DenseVegetation), "Rest")), PatchCategory.Plumbing,
             "DenseVegetation.Rest:93-97 (local player only) plays / stops two sounds and a screen rumble between MimicRestSiteHeal (:90) and SetEventState of the REST page (:99); " +

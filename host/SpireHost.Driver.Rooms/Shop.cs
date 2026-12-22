@@ -59,29 +59,14 @@ internal sealed class ShopHandler : IRoomHandler
         // LordsParasol.AfterRoomEntered starts PurchaseEverything with RunSafely and keeps the task
         // (LordsParasol.cs:24-33). The real UI is blocked while it runs (map / deck / inventory input disabled,
         // :57-71, :121-142); DECISIONS-H1 E: run the original and treat LastPurchaseEverythingTask as blocking.
-        IReadOnlyList<RelicModel> relics = player.Relics;
-        for (int i = 0; i < relics.Count; i++)
-        {
-            if (relics[i] is LordsParasol parasol && parasol.LastPurchaseEverythingTask is Task t && !t.IsCompleted && !ReferenceEquals(t, state.Parasol[seat]))
-            {
-                state.Parasol[seat] = t;
-                RoomsProbe.ParasolWaits++;
-                ctx.Track(t, "lords parasol purchase everything", seat);
-                return HandlerStep.Progressed("waiting for LordsParasol");
-            }
-        }
+        // v0.111.1 has no LordsParasol.LastPurchaseEverythingTask.
 
-        MerchantInventory inventory = ctx.RunManager.MerchantSynchronizer.GetInventoryFor(player);
-        if (inventory._purchaseInFlight)
-        {
-            // Nothing the host started is running (the core only asks when no blocking operation is pending).
-            return HandlerStep.Unrecognised("a merchant purchase is in flight that the host did not start");
-        }
+        MerchantInventory inventory = ((MerchantRoom)ctx.CurrentRoom!).Inventories.Find(inv => ReferenceEquals(inv.Player, player))!;
         RunState run = ctx.Run;
         _context.Inventory = inventory;
         _context.FakeMerchant = false;
         Decision d = _decision.Reset(DecisionKind.Shop, this, actingSeat: seat, context: _context);
-        List<MerchantEntry> entries = inventory.AllEntries;
+        List<MerchantEntry> entries = new List<MerchantEntry>(inventory.AllEntries);
         for (int i = 0; i < entries.Count; i++)
         {
             MerchantEntry e = entries[i];
@@ -140,21 +125,32 @@ internal sealed class ShopHandler : IRoomHandler
         }
         MerchantEntry entry = a.Source.ShopEntry;
         RoomsProbe.ShopPurchases++;
+        MerchantInventory inv = ((MerchantRoom)ctx.CurrentRoom!).Inventories.Find(i => ReferenceEquals(i.Player, ctx.Seats[seat]))!;
         if (client != null)
         {
-            if (!entry.Id.HasValue)
-            {
-                ctx.Fail(AbortReason.HandlerFault, "shop_entry_without_id", "Merchant entry " + entry.GetType().Name + " of seat " + seat + " has no id.");
-            }
-            // NMerchantSlot.OnSelected on the client -> PurchaseLocalEntry: this message, then the same purchase in its own instance.
             RoomsProbe.RemoteShopPurchases++;
-            Task purchase = client.SendTracked(new MerchantEntryPurchasedMessage { Location = client.Location, id = entry.Id!.Value });
-            ctx.Track(Observe(ctx, (Task<bool>)purchase, entry), "seat " + seat + " purchases " + entry.GetType().Name, seat);
+            if (entry is MerchantCardRemovalEntry removal)
+            {
+                ctx.Track(ObserveRemoteRemoval(ctx, removal, ctx.Seats[seat]), "purchase " + entry.GetType().Name, seat);
+                return;
+            }
         }
-        else
+        ctx.Track(Observe(ctx, entry.OnTryPurchaseWrapper(inv, ignoreCost: false), entry), "purchase " + entry.GetType().Name, seat);
+    }
+
+    private static async Task ObserveRemoteRemoval(RunContext ctx, MerchantCardRemovalEntry removal, Player player)
+    {
+        // v0.111.1 has no MerchantSynchronizer; MerchantCardRemovalEntry.OnTryPurchase calls DoLocalMerchantCardRemoval
+        // which always targets LocalPlayer (seat 0). For remote seats, invoke DoMerchantCardRemoval(player, ...) directly.
+        bool ok = await RunManager.Instance.OneOffSynchronizer.DoMerchantCardRemoval(player, removal.Cost, cancelable: true);
+        if (ok)
         {
-            // The UI's call (NMerchantSlot.OnSelected): takes the purchase lock that LordsParasol also uses.
-            ctx.Track(Observe(ctx, ctx.RunManager.MerchantSynchronizer.PurchaseLocalEntry(entry), entry), "purchase " + entry.GetType().Name, seat);
+            removal.SetUsed();
+        }
+        RoomsProbe.Bump(RoomsProbe.ShopEntryTypesBought, removal.GetType().Name + (ok ? "" : ":cancelled"));
+        if (!ok)
+        {
+            RoomsProbe.ShopPurchaseRejectedLegit++;
         }
     }
 

@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using MegaCrit.Sts2.Core.Entities.FoolArrows;
+// v0.111.1 has no MegaCrit.Sts2.Core.Entities.FoolArrows.
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Relics;
@@ -214,15 +214,7 @@ public sealed partial class ObsEncoder
             {
                 continue;
             }
-            int slot = 0;
-            foreach (ArrowSlot a in pcs._arrows)
-            {
-                int r = _w.AddRow(T.Arrows);
-                Span<int> row = _w.Row(T.Arrows, r);
-                row[ArrowC.Seat] = s;
-                row[ArrowC.Slot] = slot++;
-                row[ArrowC.Status] = Enum(Ev.ArrowStatus, (int)a.Status);
-            }
+            // v0.111.1 has no PlayerCombatState._arrows / ArrowSlot.
         }
     }
 }

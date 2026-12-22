@@ -330,9 +330,9 @@ public sealed partial class V2Replayer
                 o["event_options_visible"] = EventButtons(local);
             }
         }
-        if (rs.CurrentRoom is MerchantRoom)
+        if (rs.CurrentRoom is MerchantRoom mr)
         {
-            MerchantInventory inv = RunManager.Instance.MerchantSynchronizer.GetLocalInventory();
+            MerchantInventory inv = mr.GetLocalInventory()!;
             o["shop"] = new JsonArray(inv.AllEntries.Select(e => (JsonNode)new JsonObject
             {
                 ["type"] = e.GetType().Name,

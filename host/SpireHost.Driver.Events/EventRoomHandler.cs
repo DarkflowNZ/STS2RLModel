@@ -185,8 +185,8 @@ internal sealed class EventRoomHandler : IRoomHandler
             }
             // The UI-synthesized PROCEED of a finished event (NEventRoom.cs:217-224): OnChosen = NEventRoom.Proceed =
             // RunManager.Proceed() (NEventRoom.cs:308-312). The game call is made; the core opens the host map on it.
-            ctx.RunManager.Proceed();
-            RequireMapOpen(ctx, "event finished (synthesized PROCEED)");
+            // v0.111.1 has no RunManager.Proceed(); open the host map directly.
+            ctx.OpenMap("event finished (synthesized PROCEED)");
             return;
         }
         EventSynchronizer sync = ctx.RunManager.EventSynchronizer;
@@ -302,7 +302,7 @@ internal sealed class EventRoomHandler : IRoomHandler
         _shop.Inventory = inventory;
         _shop.FakeMerchant = true;
         Decision d = _decision.Reset(DecisionKind.Shop, this, actingSeat: seat, context: _shop);
-        List<MerchantEntry> entries = inventory.AllEntries;
+        List<MerchantEntry> entries = new List<MerchantEntry>(inventory.AllEntries);
         for (int i = 0; i < entries.Count; i++)
         {
             MerchantEntry e = entries[i];
@@ -320,8 +320,8 @@ internal sealed class EventRoomHandler : IRoomHandler
         if (a.Verb == Verb.Proceed)
         {
             // NFakeMerchant.OnProceedButtonReleased (NFakeMerchant.cs:247-250) = RunManager.Proceed(); the core opens the host map on it.
-            ctx.RunManager.Proceed();
-            RequireMapOpen(ctx, "leave fake merchant");
+            // v0.111.1 has no RunManager.Proceed(); open the host map directly.
+            ctx.OpenMap("leave fake merchant");
             return;
         }
         ctx.Track(Purchase(ctx, a.Source.ShopEntry), "fake merchant purchase " + a.Source.ShopEntry.GetType().Name);
@@ -338,7 +338,9 @@ internal sealed class EventRoomHandler : IRoomHandler
 
     private static async Task Purchase(RunContext ctx, MerchantEntry entry)
     {
-        bool ok = await ctx.RunManager.MerchantSynchronizer.PurchaseLocalEntry(entry);
+        bool ok = await entry.OnTryPurchaseWrapper(
+            (ctx.CurrentRoom as MegaCrit.Sts2.Core.Rooms.EventRoom)?.LocalMutableEvent is MegaCrit.Sts2.Core.Models.Events.FakeMerchant fm ? fm.Inventory! : throw new InvalidOperationException("FakeMerchant inventory missing."),
+            ignoreCost: false);
         if (!ok)
         {
             // Offered only when IsStocked && EnoughGold: a refusal is a host bug, never trial and error (DRIVER-API.md 8.3).
@@ -363,7 +365,7 @@ internal sealed class EventRoomHandler : IRoomHandler
     {
         if (ev.Description != null && LocStringExists(ev.Description))
         {
-            owner.Character.AddDetailsTo(ev.Description, ev.FoolPronounGuess);
+            owner.Character.AddDetailsTo(ev.Description);
             ev.Description.Add("IsMultiplayer", owner.RunState.Players.Count > 1);
             ev.DynamicVars.AddTo(ev.Description);
         }

@@ -66,10 +66,9 @@ public sealed class FidelityInvariants : IRunLifecycle, IEpisodeCheck
             FidelityAssert.Fail(hook.Value.id, AbortReason.StartFailed, hook.Value.message);
         }
         RunState run = ctx.Run;
-        bool isStandard = run.GameMode == GameMode.Standard && !run.IsCustomGame;
-        bool isDread = run.GameMode == GameMode.Dread && !run.IsCustomGame;
-        Require(isStandard || isDread, "standard_run",
-            "The host starts Standard or Dread, non-custom runs only (the lobby path it reproduces); anything else needs its own review of RunManager.ShouldApplyTutorialModifications (RunManager.cs:644-663).");
+        bool isStandard = run.GameMode == GameMode.Standard; // v0.111.1 has no IsCustomGame / Dread.
+        Require(isStandard, "standard_run",
+            "The host starts Standard runs only on v0.111.1.");
         Require(ctx.RunManager.ForceDiscoveryOrderModifications == isStandard, "discovery_order_real_branch",
             "ForceDiscoveryOrderModifications must equal (GameMode == Standard && !IsCustomGame) at OnRunSetUp (DECISIONS-H1 D.5).");
         foreach (Player p in run.Players)
@@ -142,7 +141,7 @@ public sealed class FidelityInvariants : IRunLifecycle, IEpisodeCheck
             _selectorChecked = true;
             // CardSelectCmd's UI branch (CardSelectCmd.cs:139-147 and the other From* entries) dereferences
             // NOverlayStack / NCombatRoom singletons; it is only reached when no local selector is installed.
-            if (ctx.RunManager.CardSelectorStack.LocalSelector == null)
+            if (MegaCrit.Sts2.Core.Commands.CardSelectCmd.LocalSelector == null)
             {
                 FidelityAssert.Count("local_selector_installed");
                 return new CheckFailure(AbortReason.StrictViolation, "fidelity_assert:local_selector_installed",
@@ -201,12 +200,11 @@ public sealed class FidelityInvariants : IRunLifecycle, IEpisodeCheck
         {
             return switches;
         }
-        return Violation(TestRngInjector._relicOverrides.Count == 0 && TestRngInjector._relicRarityOverride == null
+        return Violation(TestRngInjector._relicOverride == null && TestRngInjector._relicRarityOverride == null
                          && TestRngInjector._initialShuffleOverride == null && TestRngInjector._combatCardGenerationOverride == null,
                    "test_rng_injector_inert", "TestRngInjector holds an override: relic / shuffle / card-generation results would not come from the game's RNG.")
                ?? Violation(!TestFlags.ShouldSendResumeForRemotePlayers, "test_flags_inert", "TestFlags.ShouldSendResumeForRemotePlayers must stay false.")
-               ?? Violation(RestSiteOption.generateForTests == null, "rest_options_inert", "RestSiteOption.generateForTests must be null (RestSiteOption.cs:43).")
-               ?? Violation(CardSelectorStack._testSelector == null, "global_test_selector_unused", "CardSelectorStack._testSelector must not be set (DECISIONS-H1 B.2).");
+               ?? Violation(RestSiteOption.generateForTests == null, "rest_options_inert", "RestSiteOption.generateForTests must be null (RestSiteOption.cs:43).");
     }
 
     private static void Require(bool ok, string id, string message)

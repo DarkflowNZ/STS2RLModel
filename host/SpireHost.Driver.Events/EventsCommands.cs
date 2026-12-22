@@ -644,9 +644,9 @@ internal static class Cases
             {
                 Player p = ctx.LocalPlayer;
                 uint before = ChoiceId(ctx);
-                List<IReadOnlyList<CardModel>> bundles = ScrollBoxes.GenerateRandomBundles(p, p.PlayerRng.Rewards)
+                List<IReadOnlyList<CardModel>> bundles = ScrollBoxes.GenerateRandomBundles(p)
                     .Select(b => (IReadOnlyList<CardModel>)b.Select(c => p.RunState.CreateCard(c, p)).ToList()).ToList();
-                IEnumerable<CardModel> result = await CardSelectCmd.FromChooseABundleScreen(p, bundles, canSkip: true);
+                IEnumerable<CardModel> result = await CardSelectCmd.FromChooseABundleScreen(p, bundles);
                 st.Values["result"] = result.Count();
                 st.Values["choiceDelta"] = (int)(ChoiceId(ctx) - before);
             },

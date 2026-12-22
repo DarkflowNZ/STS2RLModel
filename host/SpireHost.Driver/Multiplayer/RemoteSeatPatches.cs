@@ -137,11 +137,7 @@ internal static class RemoteSeatPatches
             "RewardsSetSynchronizer.SelectRewardForPlayer(Player, int) (Multiplayer.Game/RewardsSetSynchronizer.cs:356-371), called by HandleRewardSelectedMessage (:332): a remote player takes " +
             "reward i of its stack-top set." + Common);
 
-        PatchRegistry.Postfix(PurchaseId,
-            AccessTools.Method(typeof(MegaCrit.Sts2.Core.Multiplayer.Game.MerchantSynchronizer), "PurchaseEntry", new[] { typeof(Player), typeof(uint) }),
-            PatchRegistry.M(typeof(RemoteSeatPatches), nameof(NoteBoolTask)), PatchCategory.Instrumentation,
-            "MerchantSynchronizer.PurchaseEntry(Player, uint) (Multiplayer.Game/MerchantSynchronizer.cs:112-117), called by HandleMerchantOptionPurchasedMessage (:109): a remote player's purchase; " +
-            "the bool result (false = refused or cancelled) is otherwise lost." + Common);
+        // v0.111.1 has no MerchantSynchronizer.PurchaseEntry (purchases go through MerchantEntry.OnTryPurchaseWrapper).
 
         PatchRegistry.Postfix(RestChoiceId,
             AccessTools.Method(typeof(MegaCrit.Sts2.Core.Multiplayer.Game.RestSiteSynchronizer), "ChooseOption", new[] { typeof(Player), typeof(int) }),

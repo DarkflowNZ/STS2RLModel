@@ -495,15 +495,7 @@ public sealed partial class ObsEncoder
             row[SeatC.ExhaustCount] = priv ? pcs.ExhaustPile.Cards.Count : -1;
             row[SeatC.ReadyToEndTurn] = cm.IsPlayerReadyToEndTurn(p) ? 1 : 0;
             row[SeatC.TurnNumber] = pcs.TurnNumber;
-            int slots = 0, available = 0;
-            foreach (var a in pcs._arrows)
-            {
-                slots++;
-                if (a.IsAvailable)
-                {
-                    available++;
-                }
-            }
+            int slots = 0, available = 0; // v0.111.1 has no PlayerCombatState._arrows.
             row[SeatC.ArrowSlots] = slots;
             row[SeatC.ArrowsAvailable] = available;
             row[SeatC.MelodyBits] = MelodyBits(p);

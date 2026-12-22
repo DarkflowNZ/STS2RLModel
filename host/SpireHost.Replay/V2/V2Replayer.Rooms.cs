@@ -671,7 +671,7 @@ public sealed partial class V2Replayer
         Player me = ctx.LocalPlayer;
         Belt(rec, d, ctx);
         Content(rec, "fake_merchant", B(rec["fake_merchant"]), sc.FakeMerchant);
-        List<MerchantEntry> entries = sc.Inventory.AllEntries;
+        List<MerchantEntry> entries = new List<MerchantEntry>(sc.Inventory.AllEntries);
         JsonArray offer = rec["offer"]!.AsArray();
         Content(rec, "entries", offer.Count.ToString(), entries.Count.ToString());
         bool beltFull = rec["belt"] is JsonArray belt ? belt.All(b => b!["id"] != null) : !me.HasOpenPotionSlots;

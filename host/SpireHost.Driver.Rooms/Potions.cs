@@ -72,7 +72,7 @@ internal sealed class OutOfCombatPotions : IRoomFrameExtension
             return; // in-combat potions are the combat team's (CombatOnly usability, combat targets)
         }
         RunState run = ctx.Run;
-        if (run.IsGameOver || ctx.RunManager.IsPotionUseLocked)
+        if (run.IsGameOver) // v0.111.1 has no RunManager.IsPotionUseLocked.
         {
             return;
         }

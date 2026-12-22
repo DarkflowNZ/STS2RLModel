@@ -55,7 +55,7 @@ public static class NetworkGuard
         Type metrics = game.GetType("MegaCrit.Sts2.Core.Runs.Metrics.MetricUtilities", throwOnError: true)!;
 
         PatchRegistry.Prefix("metrics-upload-disabled",
-            AccessTools.Method(metrics, "ShouldUploadMetrics", new[] { typeof(bool) }),
+            AccessTools.Method(metrics, "ShouldUploadMetrics", Type.EmptyTypes),
             PatchRegistry.M(typeof(NetworkGuard), nameof(ShouldUploadPrefix)),
             PatchCategory.Plumbing,
             "MetricUtilities.ShouldUploadMetrics (Runs.Metrics/MetricUtilities.cs:59-87) returns false: the host never uploads telemetry. Same result as the game's own " +
