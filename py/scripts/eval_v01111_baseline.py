@@ -1,0 +1,288 @@
+"""Fast batched uncapped A10 evaluation for v0.111.1 SpireNet specialists, unified students, and co-op parties.
+
+Examples:
+    # Baseline all 5 v0.111.1 specialists (20 uncapped A10 games each, deterministic seeds)
+    python scripts/eval_v01111_baseline.py --games 20 --parallel 10 --out ../checkpoints/coop/baseline_v01111.json
+
+    # Compare distilled unified student on the exact same seeds
+    python scripts/eval_v01111_baseline.py --unified ../checkpoints/coop/unified_stage1.pt \
+        --games 20 --parallel 10 --out ../checkpoints/coop/eval_unified_stage1.json
+
+    # Zero-shot co-op baseline (e.g. 2p IRONCLAD+SILENT or 4p party)
+    python scripts/eval_v01111_baseline.py --unified ../checkpoints/coop/unified_stage1.pt \
+        --party IRONCLAD,SILENT --games 12 --parallel 6 --out ../checkpoints/coop/eval_coop2p_stage1.json
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "py"))
+
+import numpy as np
+import torch
+
+from spire.cycle import CycleBan
+from spire.evalpanel import load_policy_net
+from spire.host import HostConfig, HostProcess
+from spire.proto import Frame, parse_frame
+from spire.schema import G, Result
+from spire.vocab import Vocab
+
+from distill_multichar import DEFAULT_TEACHERS_V01111, DOTNET, HOST_DLL, to_device, trim_frame_payload
+
+
+def _run_party_batch(
+    net: torch.nn.Module,
+    tok: Any,
+    ntabs: int,
+    vocab: Vocab,
+    party: list[str],
+    seeds: list[int],
+    *,
+    ascension: int,
+    parallel: int,
+    device: torch.device,
+    max_steps: int,
+    reset_flags: int,
+) -> dict[str, Any]:
+    dev_type = device.type
+    char_ids = [vocab.id("character", ch) for ch in party]
+    n_hosts = min(parallel, len(seeds))
+
+    env = os.environ.copy()
+    env["DOTNET_ROOT"] = "/home/ashlin/.dotnet"
+    hosts = [
+        HostProcess(HostConfig(
+            command=(DOTNET, str(HOST_DLL), "--serve"),
+            name=f"eval_{i}",
+            transport="stdio",
+            step_timeout=60.0,
+            reset_timeout=120.0,
+            env=env,
+        ))
+        for i in range(n_hosts)
+    ]
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, n_hosts))
+    results: list[dict[str, Any]] = []
+    pending_seeds = list(seeds)
+    slot_seed: list[int | None] = [None] * n_hosts
+    slot_steps: list[int] = [0] * n_hosts
+    slot_frames: list[Frame | None] = [None] * n_hosts
+    slot_cycs: list[CycleBan] = [
+        CycleBan(vocab, commit_select=False, mask_dominated_potion_discard=True, mask_reward_relic_before_card=True)
+        for _ in range(n_hosts)
+    ]
+    total_decisions = 0
+    t0 = time.perf_counter()
+
+    def _reset(i: int, seed: int) -> tuple[int, Frame]:
+        slot_cycs[i].clear()
+        return i, hosts[i].reset(seed, char_ids, ascension=ascension, flags=reset_flags)
+
+    def _step(item: tuple[int, int]) -> tuple[int, Frame]:
+        i, act = item
+        return i, hosts[i].step(act)
+
+    try:
+        # Prime initial episodes
+        init_tasks = []
+        for i in range(n_hosts):
+            if pending_seeds:
+                s = pending_seeds.pop(0)
+                slot_seed[i] = s
+                slot_steps[i] = 0
+                init_tasks.append((i, s))
+        for i, f in pool.map(lambda p: _reset(p[0], p[1]), init_tasks):
+            slot_frames[i] = f
+
+        use_amp = dev_type == "cuda"
+        while any(slot_seed[i] is not None for i in range(n_hosts)):
+            # 1. Finalize any terminal or capped slots and queue resets
+            resets = []
+            active: list[tuple[int, Frame, Any]] = []
+            for i in range(n_hosts):
+                s = slot_seed[i]
+                f = slot_frames[i]
+                if s is None or f is None:
+                    continue
+                if f.is_terminal or slot_steps[i] >= max_steps:
+                    won = bool(f.is_terminal and f.result == Result.WIN)
+                    truncated = bool(not f.is_terminal)
+                    results.append({
+                        "seed": s,
+                        "win": won,
+                        "truncated": truncated,
+                        "result": int(f.result) if f.is_terminal else -1,
+                        "act": int(f.gvals[G.ACT_INDEX]) + 1,
+                        "floor": int(f.gvals[G.TOTAL_FLOOR]),
+                        "steps": slot_steps[i],
+                    })
+                    slot_frames[i] = None
+                    if pending_seeds:
+                        ns = pending_seeds.pop(0)
+                        slot_seed[i] = ns
+                        slot_steps[i] = 0
+                        resets.append((i, ns))
+                    else:
+                        slot_seed[i] = None
+                    continue
+                tf = parse_frame(trim_frame_payload(f.payload, ntabs, f)) if ntabs < 27 else f
+                enc = tok.encode(tf)
+                cyc = slot_cycs[i]
+                if enc.history is not None:
+                    cyc.observe(tf, enc)
+                    bans = cyc.active_bans
+                else:
+                    bans = ()
+                active.append((i, tf, enc, bans))
+
+            # 2. Batched policy forward for all active slots
+            step_cmds: list[tuple[int, int]] = []
+            if active:
+                batch = to_device(tok.collate([a[2] for a in active]), device)
+                with torch.inference_mode():
+                    if use_amp:
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                            out = net(batch)
+                    else:
+                        out = net(batch)
+                logits_np = out["logits"].float().cpu().numpy()
+                mask_np = batch["act_mask"].cpu().numpy().astype(bool)
+                for k, (i, tf, enc, bans) in enumerate(active):
+                    n_a = int(tf.n_actions)
+                    row_mask = mask_np[k, :n_a].copy()
+                    for bi in bans:
+                        if 0 <= bi < n_a:
+                            row_mask[bi] = False
+                    if not row_mask.any():
+                        row_mask = mask_np[k, :n_a]
+                    act = int(np.argmax(np.where(row_mask, logits_np[k, :n_a], -1e9)))
+                    if enc.history is not None and act not in bans:
+                        slot_cycs[i].record(tf, act)
+                    elif enc.history is not None:
+                        slot_cycs[i].observed = None
+                    step_cmds.append((i, act))
+                    slot_steps[i] += 1
+                    total_decisions += 1
+
+            # 3. Execute steps + resets concurrently across hosts
+            futs = [pool.submit(_step, cmd) for cmd in step_cmds]
+            futs += [pool.submit(_reset, i, ns) for i, ns in resets]
+            for fut in concurrent.futures.as_completed(futs):
+                i, new_f = fut.result()
+                slot_frames[i] = new_f
+    finally:
+        pool.shutdown(wait=False)
+        for h in hosts:
+            h.close()
+
+    dt = time.perf_counter() - t0
+    wins = sum(1 for r in results if r["win"])
+    n = len(results)
+    summary = {
+        "party": "+".join(party),
+        "games": n,
+        "wins": wins,
+        "win_rate": round(wins / max(1, n), 4),
+        "truncated": sum(1 for r in results if r["truncated"]),
+        "avg_act": round(sum(r["act"] for r in results) / max(1, n), 2),
+        "avg_floor": round(sum(r["floor"] for r in results) / max(1, n), 2),
+        "avg_steps": round(sum(r["steps"] for r in results) / max(1, n), 1),
+        "wall_s": round(dt, 2),
+        "dec_per_s": round(total_decisions / max(1e-6, dt), 1),
+        "per_seed": sorted(results, key=lambda r: r["seed"]),
+    }
+    return summary
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--ckpt-dir", type=Path, default=ROOT / "checkpoints" / "v01111")
+    ap.add_argument("--unified", type=Path, default=None)
+    ap.add_argument("--vocab", type=Path, default=ROOT / "host" / "vocab" / "vocab.json")
+    ap.add_argument("--catalog", type=Path, default=ROOT / "host" / "vocab" / "catalog.json")
+    ap.add_argument("--chars", default="IRONCLAD,SILENT,DEFECT,REGENT,NECROBINDER")
+    ap.add_argument("--party", default=None, help="Comma-separated co-op party, e.g. IRONCLAD,SILENT")
+    ap.add_argument("--games", type=int, default=20)
+    ap.add_argument("--seed-base", type=int, default=1000)
+    ap.add_argument("--ascension", type=int, default=10)
+    ap.add_argument("--parallel", type=int, default=10)
+    ap.add_argument("--max-steps", type=int, default=3500)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--out", type=Path, default=ROOT / "checkpoints" / "coop" / "baseline_v01111.json")
+    args = ap.parse_args()
+
+    device = torch.device(args.device)
+    vocab = Vocab.load(args.vocab)
+    seeds = [args.seed_base + i for i in range(args.games)]
+    report: dict[str, Any] = {
+        "mode": "unified" if args.unified else "specialists",
+        "model": str(args.unified) if args.unified else str(args.ckpt_dir),
+        "ascension": args.ascension,
+        "games_per_party": args.games,
+        "seed_base": args.seed_base,
+        "results": [],
+    }
+
+    if args.unified:
+        net, tok, ver, _extra = load_policy_net(
+            args.unified, device=args.device, weights="ema", vocab_path=args.vocab, catalog_path=args.catalog
+        )
+        net.requires_grad_(False).eval()
+        report["version"] = int(ver)
+        parties = [[c.upper() for c in args.party.split(",")]] if args.party else [[c.upper()] for c in args.chars.split(",")]
+        for party in parties:
+            s = _run_party_batch(
+                net, tok, 27, vocab, party, seeds,
+                ascension=args.ascension, parallel=args.parallel, device=device,
+                max_steps=args.max_steps, reset_flags=15131,
+            )
+            report["results"].append(s)
+            print(
+                f"{s['party']:24s}: win={s['wins']:2d}/{s['games']} ({s['win_rate']*100:5.1f}%) "
+                f"act={s['avg_act']:.2f} fl={s['avg_floor']:.1f} steps={s['avg_steps']:.0f} "
+                f"trunc={s['truncated']} | {s['dec_per_s']:.0f} dec/s ({s['wall_s']:.1f}s)",
+                flush=True,
+            )
+    else:
+        for ch in [c.upper() for c in args.chars.split(",")]:
+            fname, _rflags, ntabs = DEFAULT_TEACHERS_V01111[ch]
+            net, tok, ver, _extra = load_policy_net(
+                args.ckpt_dir / fname, device=args.device, weights="ema",
+                vocab_path=args.vocab, catalog_path=args.catalog,
+            )
+            net.requires_grad_(False).eval()
+            s = _run_party_batch(
+                net, tok, ntabs, vocab, [ch], seeds,
+                ascension=args.ascension, parallel=args.parallel, device=device,
+                max_steps=args.max_steps, reset_flags=15131,
+            )
+            s["model_file"] = fname
+            s["version"] = int(ver)
+            report["results"].append(s)
+            print(
+                f"{s['party']:24s}: win={s['wins']:2d}/{s['games']} ({s['win_rate']*100:5.1f}%) "
+                f"act={s['avg_act']:.2f} fl={s['avg_floor']:.1f} steps={s['avg_steps']:.0f} "
+                f"trunc={s['truncated']} | {s['dec_per_s']:.0f} dec/s ({s['wall_s']:.1f}s)",
+                flush=True,
+            )
+            del net
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"Saved eval report -> {args.out}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

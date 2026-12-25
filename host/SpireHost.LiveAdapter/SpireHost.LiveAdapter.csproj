@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <AssemblyName>SpireHost.LiveAdapter</AssemblyName>
+    <RootNamespace>SpireHost.LiveAdapter</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <BaseOutputPath>$(HostRoot)out\live-adapter\</BaseOutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <OutputPath>$(HostRoot)out\live-adapter\</OutputPath>
+    <NoWarn>$(NoWarn);MSB3277;MSB3243;CS0618</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="$(HostRoot)shared\IgnoresAccessChecksTo.cs" Link="Properties\IgnoresAccessChecksTo.cs" />
+  </ItemGroup>
+
+  <!-- Compile against already-built SpireHost DLLs without modifying or rebuilding them. -->
+  <ItemGroup>
+    <Reference Include="sts2">
+      <HintPath>$(HostRoot)publicized\sts2.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="GodotSharp">
+      <HintPath>$(HostRoot)game\GodotSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="SpireHost.Core">
+      <HintPath>$(HostRoot)out\bin\SpireHost.Core\release\SpireHost.Core.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="SpireHost.Driver">
+      <HintPath>$(HostRoot)out\bin\SpireHost.Driver\release\SpireHost.Driver.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="SpireHost.Driver.Combat">
+      <HintPath>$(HostRoot)out\bin\SpireHost.Driver.Combat\release\SpireHost.Driver.Combat.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="SpireHost.Obs">
+      <HintPath>$(HostRoot)out\bin\SpireHost.Obs\release\SpireHost.Obs.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+
+  <!-- Ship vocab.json + catalog.json next to SpireHost.LiveAdapter.dll for self-contained loading. -->
+  <ItemGroup>
+    <Content Include="$(HostRoot)vocab\vocab.json" Link="vocab\vocab.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="$(HostRoot)vocab\catalog.json" Link="vocab\catalog.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

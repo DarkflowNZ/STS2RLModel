@@ -1201,14 +1201,16 @@ def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, dev
     a = cfg.actor
     ks = cfg.ppo.kickstart
     frozen = ks.on and ks.phase == 0
-    if frozen:
-        net = load_teacher(ks.teacher, tok, catalog, cfg.model.config())[0].to(device)
-    else:
-        net = build_net(cfg, tok, catalog).to(device)
+    from ._gpu_lock import gpu_guard
+    with gpu_guard():
+        if frozen:
+            net = load_teacher(ks.teacher, tok, catalog, cfg.model.config())[0].to(device)
+        else:
+            net = build_net(cfg, tok, catalog).to(device)
     return TorchPolicy(net, tok, mode="sample", temperature=a.temperature, use_graphs=a.use_graphs,
                        weights=FileWeightSource(cfg.run_dir / "weights"), poll_interval=a.weight_poll_interval,
                        seed=(cfg.seed << 16) + (slot << 8) + incarnation,
-                       high_priority=cfg.topology == "threads", exploration_by_kind=cfg.ppo.exploration_by_kind,
+                       high_priority=(cfg.topology == "threads" and os.environ.get("SPIRE_GPU_LOCK") != "1"), exploration_by_kind=cfg.ppo.exploration_by_kind,
                        exploration_choice_uniform=cfg.ppo.exploration_choice_uniform,
                        exclude_discard_potion_uniform=cfg.ppo.exclude_discard_potion_uniform, compile_model=a.compile,
                        frozen=frozen, combat_temperature=cfg.ppo.combat_temperature,
@@ -1608,7 +1610,9 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                     continue
                 if learner.updates == fail_at:
                     raise RuntimeError(f"injected learner failure at update {fail_at} (SPIRE_TEST_LEARNER_FAIL_AT)")
-                m = learner.update(segs)
+                from ._gpu_lock import gpu_guard
+                with gpu_guard():
+                    m = learner.update(segs)
             else:
                 got = pipe.get(timeout=0.5)
                 t_wait += time.perf_counter() - t0

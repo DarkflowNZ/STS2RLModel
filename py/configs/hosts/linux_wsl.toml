@@ -1,0 +1,13 @@
+# WSL2 low-memory SpireHost config using the managed .NET 9 SDK at /home/ashlin/.dotnet
+command = ["/home/ashlin/.dotnet/dotnet", "{repo}/host/out/bin/SpireHost/release/SpireHost.dll", "--serve"]
+vocab = "{repo}/host/out/bin/SpireHost/release/vocab/vocab.json"
+catalog = "{repo}/host/out/bin/SpireHost/release/vocab/catalog.json"
+
+[env]
+DOTNET_ROOT = "/home/ashlin/.dotnet"
+SPIREHOST_GAME_DIR = "{repo}/host/game"
+LC_ALL = "C.UTF-8"
+DOTNET_TC_QuickJit = "0"
+DOTNET_GCConserveMemory = "9"
+DOTNET_EnableDiagnostics = "0"
+DOTNET_PROCESSOR_COUNT = "2"

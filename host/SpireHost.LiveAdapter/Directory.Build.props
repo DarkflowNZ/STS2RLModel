@@ -1,0 +1,7 @@
+<Project>
+  <!-- Intentionally shadows host/Directory.Build.props so building SpireHost.LiveAdapter never rebuilds or touches SpireHost.dll used by live training. -->
+  <PropertyGroup>
+    <HostRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))\</HostRoot>
+    <BaseIntermediateOutputPath>$(HostRoot)out\obj\SpireHost.LiveAdapter\</BaseIntermediateOutputPath>
+  </PropertyGroup>
+</Project>

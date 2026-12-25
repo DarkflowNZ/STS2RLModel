@@ -685,7 +685,9 @@ class TorchPolicy:
         got = self._source.poll(max(self._adopted, -1 if staged is None else staged[0]))
         if got is not None:
             if self.cuda:  # pinned staging here, off the hot loop: refresh() then queues the copies only
-                self._staged = (got[0], PinnedState(got[1]))
+                from ._gpu_lock import gpu_guard
+                with gpu_guard(sync_cuda=False):
+                    self._staged = (got[0], PinnedState(got[1]))
             else:
                 self._staged = got
 
@@ -711,7 +713,8 @@ class TorchPolicy:
             return True
         t = time.perf_counter_ns()
         # on the inference stream: batches already launched there finish with the old weights
-        with torch.no_grad(), torch.cuda.stream(self.stream) if self.stream is not None else nullcontext():
+        from ._gpu_lock import gpu_guard
+        with gpu_guard(), torch.no_grad(), torch.cuda.stream(self.stream) if self.stream is not None else nullcontext():
             if isinstance(sd, PinnedState):
                 sd.load_into(self.net)
             else:
@@ -829,7 +832,8 @@ class TorchPolicy:
     def _eager(self, batch: Mapping[str, torch.Tensor], crit: np.ndarray | None) -> np.ndarray:
         """The eager forward of a collated batch (no graphs): (n, A + 1) logits | value, or with the critic
         (n, A + 4) logits | value | vc (plus optional trailing pwin_logit column when ``include_pwin=True``)."""
-        with torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.cuda):
+        from ._gpu_lock import gpu_guard
+        with gpu_guard(sync_cuda=False), torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.cuda):
             b = batch_to(batch, self.device)
             o = self.net(b) if crit is None else self.net.forward_critic(b, torch.from_numpy(crit).to(self.device))
             cols = [o["logits"].float(), o["value"].float()[:, None]]
