@@ -701,7 +701,7 @@
   "sampling_poll_s": 30.0,
   "dashboard_interval_s": 300.0,
   "run_start": 1,
-  "resume_from": "../checkpoints/coop/coop_multichar_v3_moe8_seed.pt",
+  "resume_from": "",
   "migrate_public_history": false,
   "migrate_seat_symmetry": false,
   "migrate_coop_features": false,
