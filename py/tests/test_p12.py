@@ -274,7 +274,8 @@ def test_confident_exempt_kinds_learner_modes(tok: Tokenizer, fake_segments: lis
     net = SpireNet(tok.layout, TINY)
     cfg = PPOConfig(epochs=1, minibatch=512, micro_batch=256, micro_tokens=4096, seed=3)
     fast, graphs = (mode != "eager"), (mode == "graphs")
-    lr = Learner(net, tok, cfg, device="cuda", size_fn=lambda s: tok.config.bucket(s.n_tokens),
+    dev = f"cuda:{torch.cuda.current_device()}"
+    lr = Learner(net, tok, cfg, device=dev, size_fn=lambda s: tok.config.bucket(s.n_tokens),
                  fast=fast, graphs=graphs, confident_keep=0.2, confident_tau=0.95, confident_seed=9,
                  confident_exempt_kinds=exempt)
     rows, conf = lr._kept_rows(rb)
@@ -522,9 +523,10 @@ def test_shaping_fade_pipeline_prepare_matches_sequential(tok: Tokenizer, fake_s
                     shaping_end_scale=0.0, shaping_fade_updates=3)
     torch.manual_seed(0)
     base = SpireNet(tok.layout, TINY)
-    seq = Learner(copy.deepcopy(base), tok, cfg, device="cuda", size_fn=lambda s: tok.config.bucket(s.n_tokens),
+    dev = f"cuda:{torch.cuda.current_device()}"
+    seq = Learner(copy.deepcopy(base), tok, cfg, device=dev, size_fn=lambda s: tok.config.bucket(s.n_tokens),
                   fast=True, graphs=True)
-    pip = Learner(copy.deepcopy(base), tok, cfg, device="cuda", size_fn=lambda s: tok.config.bucket(s.n_tokens),
+    pip = Learner(copy.deepcopy(base), tok, cfg, device=dev, size_fn=lambda s: tok.config.bucket(s.n_tokens),
                   fast=True, graphs=True)
     ring = SegmentRing(1 << 20)
     total_samples = sum(len(s) for s in fake_segments)
@@ -676,14 +678,15 @@ def test_hlgauss_cuda_graphs_and_compile_and_actor_runner(tok: Tokenizer, fake_s
     base = SpireNet(tok.layout, hl_cfg)
 
     has_triton = importlib.util.find_spec("triton") is not None
+    dev = f"cuda:{torch.cuda.current_device()}"
     ls = {
-        "eager": Learner(copy.deepcopy(base), tok, cfg, device="cuda",
+        "eager": Learner(copy.deepcopy(base), tok, cfg, device=dev,
                          size_fn=lambda s: tok.config.bucket(s.n_tokens), fast=False, graphs=False),
-        "graphs": Learner(copy.deepcopy(base), tok, cfg, device="cuda",
+        "graphs": Learner(copy.deepcopy(base), tok, cfg, device=dev,
                           size_fn=lambda s: tok.config.bucket(s.n_tokens), fast=True, graphs=True),
     }
     if has_triton:
-        ls["compiled"] = Learner(copy.deepcopy(base), tok, cfg, device="cuda",
+        ls["compiled"] = Learner(copy.deepcopy(base), tok, cfg, device=dev,
                                  size_fn=lambda s: tok.config.bucket(s.n_tokens), fast=True, graphs=True,
                                  compile_model=True)
     ms = {k: lr.update(fake_segments) for k, lr in ls.items()}
@@ -692,10 +695,9 @@ def test_hlgauss_cuda_graphs_and_compile_and_actor_runner(tok: Tokenizer, fake_s
         assert ms[k]["nonfinite_skipped"] == 0
         for metric in ("loss_pi", "loss_v", "entropy", "approx_kl", "grad_norm"):
             assert ms[k][metric] == pytest.approx(ms["eager"][metric], rel=0.05, abs=5e-3), (k, metric)
-    # Verify torch.compile (fullgraph=True, dynamic=True) on forward + HL-Gauss loss with zero graph breaks
     samples = [s for seg in fake_segments[:2] for s in seg.samples][:16]
-    batch = batch_to(tok.collate(samples), "cuda")
-    tgt = torch.linspace(-0.2, 1.8, len(samples), device="cuda")
+    batch = batch_to(tok.collate(samples), dev)
+    tgt = torch.linspace(-0.2, 1.8, len(samples), device=dev)
     net_c = copy.deepcopy(base).cuda().train()
     backend = "inductor" if has_triton else "aot_eager"
     compiled_fn = torch.compile(
@@ -759,32 +761,37 @@ def test_char_experts_zero_init_parity_and_gradient_isolation(tok: Tokenizer, ca
     for k in OUTPUT_KEYS:
         assert torch.equal(o_plain[k], o_moe[k]), f"zero-init MoE differs from plain on {k}"
 
-    # Routing check: perturbing expert 2 affects ONLY samples with char_id == 2
+    c_a, c_b = 2, 3
+    if int(moe._char_to_expert[c_a].item()) == int(moe._char_to_expert[c_b].item()):
+        e0 = int(moe._char_to_expert[c_a].item())
+        c_b = next(i for i in range(moe._char_to_expert.shape[0]) if int(moe._char_to_expert[i].item()) != e0)
+    e_a = int(moe._char_to_expert[c_a].item())
+    e_b = int(moe._char_to_expert[c_b].item())
+    assert e_a != e_b
+
     b_mix = copy.deepcopy(batch)
     b_mix["cond"] = b_mix["cond"].clone()
-    b_mix["cond"][:, 2] = torch.tensor([2 if i % 2 == 0 else 3 for i in range(len(samples))], dtype=torch.int64)
+    b_mix["cond"][:, 2] = torch.tensor([c_a if i % 2 == 0 else c_b for i in range(len(samples))], dtype=torch.int64)
     with torch.no_grad():
         before_mix = moe(b_mix)
         for blk in moe.blocks:
-            blk.exp_w2[2].normal_(0.0, 0.1)
-            blk.exp_b2[2].normal_(0.0, 0.1)
+            blk.exp_w2[e_a].normal_(0.0, 0.1)
+            blk.exp_b2[e_a].normal_(0.0, 0.1)
         after_mix = moe(b_mix)
     even = slice(0, None, 2)
     odd = slice(1, None, 2)
     assert not torch.allclose(before_mix["value"][even], after_mix["value"][even])
     for k in OUTPUT_KEYS:
-        assert torch.equal(before_mix[k][odd], after_mix[k][odd]), f"expert 2 leaked into char 3 on {k}"
+        assert torch.equal(before_mix[k][odd], after_mix[k][odd]), f"expert {e_a} leaked into expert {e_b} on {k}"
 
-    # Gradient isolation: updating character A (char_id=2) NEVER touches character B's (char_id=3) expert weights!
     moe.train()
     opt = torch.optim.AdamW(moe.parameters(), lr=1e-3, weight_decay=0.0)
     b_char_a = copy.deepcopy(batch)
     b_char_a["cond"] = b_char_a["cond"].clone()
-    b_char_a["cond"][:, 2] = 2
+    b_char_a["cond"][:, 2] = c_a
 
     exp_before = [{name: p.detach().clone() for name, p in blk.named_parameters() if name.startswith("exp_")}
                   for blk in moe.blocks]
-    # Run 2 steps so exp_w2 becomes non-zero on step 1 AND exp_w1 gets gradients on step 2
     for step in range(2):
         opt.zero_grad()
         out = moe(b_char_a)
@@ -794,21 +801,20 @@ def test_char_experts_zero_init_parity_and_gradient_isolation(tok: Tokenizer, ca
             for name in ("exp_w1", "exp_b1", "exp_w2", "exp_b2"):
                 g = getattr(blk, name).grad
                 assert g is not None
-                # Experts != 2 MUST have exact zero gradient!
                 for e in range(8):
-                    if e != 2:
+                    if e != e_a:
                         assert float(g[e].abs().sum()) == 0.0, (step, name, e)
-            assert float(blk.exp_w2.grad[2].abs().sum()) > 0.0
+            assert float(blk.exp_w2.grad[e_a].abs().sum()) > 0.0
             if step == 1:
-                assert float(blk.exp_w1.grad[2].abs().sum()) > 0.0
+                assert float(blk.exp_w1.grad[e_a].abs().sum()) > 0.0
         opt.step()
 
     for blk, prev in zip(moe.blocks, exp_before):
         for name in ("exp_w1", "exp_b1", "exp_w2", "exp_b2"):
             cur = getattr(blk, name).detach()
-            assert not torch.equal(cur[2], prev[name][2]), f"active expert 2 did not update ({name})"
+            assert not torch.equal(cur[e_a], prev[name][e_a]), f"active expert {e_a} did not update ({name})"
             for e in range(8):
-                if e != 2:
+                if e != e_a:
                     assert torch.equal(cur[e], prev[name][e]), f"inactive expert {e} was mutated ({name})"
 
 
@@ -826,16 +832,17 @@ def test_char_experts_and_combined_hlgauss_cuda_graphs(tok: Tokenizer, fake_segm
         cfg = PPOConfig(epochs=2, minibatch=512, micro_batch=256, micro_tokens=4096, lr=1e-4, seed=4)
         torch.manual_seed(0)
         base = SpireNet(tok.layout, mcfg)
-        eager = Learner(copy.deepcopy(base), tok, cfg, device="cuda",
+        dev = f"cuda:{torch.cuda.current_device()}"
+        eager = Learner(copy.deepcopy(base), tok, cfg, device=dev,
                         size_fn=lambda s: tok.config.bucket(s.n_tokens), fast=False, graphs=False)
-        graphs = Learner(copy.deepcopy(base), tok, cfg, device="cuda",
+        graphs = Learner(copy.deepcopy(base), tok, cfg, device=dev,
                          size_fn=lambda s: tok.config.bucket(s.n_tokens), fast=True, graphs=True)
         me, mg = eager.update(fake_segments), graphs.update(fake_segments)
         assert mg["stepper"]["captures"] > 0 and mg["nonfinite_skipped"] == 0
         for key in ("loss_pi", "loss_v", "entropy", "approx_kl", "grad_norm"):
             assert mg[key] == pytest.approx(me[key], rel=0.05, abs=5e-3), (mcfg, key)
         if has_triton:
-            compiled = Learner(copy.deepcopy(base), tok, cfg, device="cuda",
+            compiled = Learner(copy.deepcopy(base), tok, cfg, device=dev,
                                size_fn=lambda s: tok.config.bucket(s.n_tokens), fast=True, graphs=True,
                                compile_model=True)
             mc = compiled.update(fake_segments)
@@ -843,21 +850,19 @@ def test_char_experts_and_combined_hlgauss_cuda_graphs(tok: Tokenizer, fake_segm
             for key in ("loss_pi", "loss_v", "entropy", "approx_kl", "grad_norm"):
                 assert mc[key] == pytest.approx(me[key], rel=0.05, abs=5e-3), (mcfg, "compiled", key)
 
-        # Verify torch.compile(fullgraph=True, dynamic=True) forward+backward has zero graph breaks
         samples = [s for seg in fake_segments[:2] for s in seg.samples][:16]
-        batch = batch_to(tok.collate(samples), "cuda")
+        batch = batch_to(tok.collate(samples), dev)
         net_c = copy.deepcopy(base).cuda().train()
         c_fwd = torch.compile(net_c, dynamic=True, fullgraph=True, backend=backend)
         o_c = c_fwd(batch)
         o_c["value"].pow(2).mean().backward()
         assert torch.isfinite(o_c["value"]).all()
 
-        # Actor GraphRunner replay with char_experts (+ HL-Gauss)
         net_eval = copy.deepcopy(graphs.model).eval()
         runner = GraphRunner(net_eval, tok)
         g_out = runner(samples)
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            e_out = net_eval(batch_to(tok.collate(samples), "cuda"))
+            e_out = net_eval(batch_to(tok.collate(samples), dev))
         a = max(s.n_actions for s in samples)
         torch.testing.assert_close(g_out["logits"][:, :a], e_out["logits"][:, :a], atol=5e-3, rtol=1e-2)
         torch.testing.assert_close(g_out["value"], e_out["value"], atol=5e-3, rtol=1e-2)
