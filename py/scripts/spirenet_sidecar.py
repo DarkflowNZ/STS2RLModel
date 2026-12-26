@@ -206,32 +206,117 @@ class ModelRegistry:
         self.device = device
         self.threads = threads
         self._lock = threading.Lock()
+        self._unified_path: Path | None = unified
+        self._per_char_paths: dict[str, Path] = {k.upper(): v for k, v in per_char.items()}
+        self._file_sigs: dict[str, tuple[int, int]] = {}
         self.unified: dict[str, Any] | None = None
         self.per_char: dict[str, dict[str, Any]] = {}
         self.started_at = time.time()
+        self.watch_interval_s = 0.0
+        self.last_reload_at: float | None = None
+        self.last_reload_error: str | None = None
+        self._watch_stop = threading.Event()
+        self._watch_thread: threading.Thread | None = None
         self.requests = 0
         self.errors = 0
         self.latencies_ms: list[float] = []
         self._cycles: OrderedDict[str, tuple[str, CycleBan]] = OrderedDict()
         self.reload(unified=unified, per_char=per_char)
 
-    def reload(self, unified: Path | None = None, per_char: dict[str, Path] | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _file_sig(path: Path) -> tuple[int, int] | None:
+        try:
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _snapshot_sigs(self, unified: Path | None, per_char: dict[str, Path]) -> dict[str, tuple[int, int]]:
+        sigs: dict[str, tuple[int, int]] = {}
+        if unified is not None:
+            sig = self._file_sig(unified)
+            if sig is not None:
+                sigs[f"UNIFIED:{unified}"] = sig
+        for ch, p in sorted(per_char.items()):
+            sig = self._file_sig(p)
+            if sig is not None:
+                sigs[f"{ch.upper()}:{p}"] = sig
+        return sigs
+
+    def reload(self, unified: Path | None = None, per_char: dict[str, Path] | None = None,
+               *, use_existing: bool = False) -> dict[str, Any]:
         torch.set_num_threads(self.threads)
-        new_uni = _read_single_model(unified, self.vocab_path, self.catalog_path, self.device) if unified else None
+        if use_existing:
+            with self._lock:
+                target_uni = self._unified_path
+                target_pc = dict(self._per_char_paths)
+        else:
+            target_uni = unified
+            target_pc = {k.upper(): v for k, v in (per_char or {}).items()}
+        new_uni = _read_single_model(target_uni, self.vocab_path, self.catalog_path, self.device) if target_uni else None
         new_pc: dict[str, dict[str, Any]] = {}
-        for ch, p in (per_char or {}).items():
+        for ch, p in target_pc.items():
             new_pc[ch.upper()] = _read_single_model(p, self.vocab_path, self.catalog_path, self.device)
+        new_sigs = self._snapshot_sigs(target_uni, target_pc)
         with self._lock:
+            self._unified_path = target_uni
+            self._per_char_paths = target_pc
+            self._file_sigs = new_sigs
             self.unified = new_uni
             self.per_char = new_pc
+            self.last_reload_at = round(time.time(), 3)
+            self.last_reload_error = None
             self._cycles.clear()
         return self.health()
 
-    def _pick(self, character: str | None) -> dict[str, Any]:
+    def _watch_loop(self, interval_s: float) -> None:
+        while not self._watch_stop.wait(interval_s):
+            with self._lock:
+                target_uni = self._unified_path
+                target_pc = dict(self._per_char_paths)
+                prev_sigs = dict(self._file_sigs)
+            cur_sigs = self._snapshot_sigs(target_uni, target_pc)
+            if not cur_sigs or cur_sigs == prev_sigs:
+                continue
+            time.sleep(0.5)
+            stable_sigs = self._snapshot_sigs(target_uni, target_pc)
+            if stable_sigs != cur_sigs:
+                continue
+            try:
+                self.reload(unified=target_uni, per_char=target_pc)
+            except Exception as exc:
+                with self._lock:
+                    self.last_reload_error = f"{type(exc).__name__}: {exc}"
+
+    def start_watcher(self, interval_s: float) -> None:
+        self.stop_watcher()
+        if interval_s <= 0:
+            self.watch_interval_s = 0.0
+            return
+        self.watch_interval_s = float(interval_s)
+        self._watch_stop.clear()
+        self._watch_thread = threading.Thread(
+            target=self._watch_loop, args=(self.watch_interval_s,), daemon=True, name="spirenet-watcher"
+        )
+        self._watch_thread.start()
+
+    def stop_watcher(self) -> None:
+        self._watch_stop.set()
+        t = self._watch_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
+        self._watch_thread = None
+
+    def _pick(self, character: str | None, n_seats: int = 1) -> tuple[dict[str, Any], str]:
+        ch_key = character.upper() if character else None
+        if self.unified is not None and self.per_char:
+            if n_seats <= 1 and ch_key and ch_key in self.per_char:
+                return self.per_char[ch_key], "solo_specialist"
+            return self.unified, "unified"
         if self.unified is not None:
-            return self.unified
-        if character and character.upper() in self.per_char:
-            return self.per_char[character.upper()]
+            return self.unified, "unified"
+        if ch_key and ch_key in self.per_char:
+            return self.per_char[ch_key], "solo_specialist"
         if self.per_char:
             raise KeyError(f"no model loaded for character={character!r}; loaded={sorted(self.per_char)}")
         raise RuntimeError("no models loaded")
@@ -267,14 +352,23 @@ class ModelRegistry:
                 if self.unified
                 else ", ".join(m["file"] for _, m in sorted(self.per_char.items()))
             )
+            routing_mode = (
+                "hybrid" if (self.unified is not None and self.per_char)
+                else "unified" if self.unified is not None
+                else "per_char"
+            )
             return {
                 "ok": True,
                 "status": "ok",
                 "service": "spirenet-sidecar",
+                "routing_mode": routing_mode,
                 "model_file": primary_model_file,
                 "device": self.device,
                 "threads": self.threads,
                 "uptime_s": round(time.time() - self.started_at, 1),
+                "watch_interval_s": self.watch_interval_s,
+                "last_reload_at": self.last_reload_at,
+                "last_reload_error": self.last_reload_error,
                 "requests": self.requests,
                 "errors": self.errors,
                 "latency_p50_ms": p50,
@@ -292,17 +386,18 @@ class ModelRegistry:
 
         with self._lock:
             tok_ref = (self.unified or next(iter(self.per_char.values())))["tok"]
+            seats = frame.tables[Table.SEATS]
+            n_seats = int(seats.shape[0]) if seats is not None and seats.shape[0] > 0 else 1
             char_name = character_hint
             if not char_name:
                 act_seat = int(frame.gvals[G.ACTING_SEAT])
-                seats = frame.tables[Table.SEATS]
                 row = max(0, min(act_seat, seats.shape[0] - 1)) if seats is not None and seats.shape[0] > 0 else 0
                 if seats is not None and seats.shape[0] > 0:
                     cid = int(seats[row, SeatCol.CHARACTER_ID])
                     entries = tok_ref.vocab["character"].entries
                     if 0 <= cid < len(entries):
                         char_name = entries[cid]
-            entry = self._pick(char_name)
+            entry, route = self._pick(char_name, n_seats)
             net, tok = entry["net"], entry["tok"]
             if (int(frame.vocab_hash) & 0xFFFFFFFF) != (entry["vocab_hash"] & 0xFFFFFFFF):
                 raise ValueError(
@@ -392,6 +487,8 @@ class ModelRegistry:
                 "n_actions": n_act,
                 "kind": Kind(int(frame.gvals[G.KIND])).name,
                 "character": char_name,
+                "n_seats": n_seats,
+                "route": route,
                 "top_k": top,
                 "value": round(float(out["value"][0].float().item()), 5),
                 "pwin": round(float(torch.sigmoid(out["pwin_logit"][0].float()).item()), 5),
@@ -428,6 +525,19 @@ def make_handler(registry: ModelRegistry):
         def do_POST(self) -> None:
             try:
                 length = int(self.headers.get("Content-Length", "0"))
+                if self.path == "/reload":
+                    if length < 0 or length > 8 * 1024 * 1024:
+                        self._send_json(400, {"ok": False, "error": "invalid_content_length"})
+                        return
+                    body = self.rfile.read(length) if length > 0 else b""
+                    req = json.loads(body.decode("utf-8")) if body.strip() else {}
+                    if not req or ("unified" not in req and "per_char" not in req):
+                        self._send_json(200, registry.reload(use_existing=True))
+                        return
+                    uni = Path(req["unified"]) if req.get("unified") else None
+                    pc = {k: Path(v) for k, v in (req.get("per_char") or {}).items()}
+                    self._send_json(200, registry.reload(unified=uni, per_char=pc))
+                    return
                 if length <= 0 or length > 8 * 1024 * 1024:
                     self._send_json(400, {"ok": False, "error": "invalid_content_length"})
                     return
@@ -451,12 +561,6 @@ def make_handler(registry: ModelRegistry):
                         payload, char_hint, temperature=temp, top_k=top_k, session_id=session_id
                     )
                     self._send_json(200, resp)
-                    return
-                if self.path == "/reload":
-                    req = json.loads(body.decode("utf-8"))
-                    uni = Path(req["unified"]) if req.get("unified") else None
-                    pc = {k: Path(v) for k, v in (req.get("per_char") or {}).items()}
-                    self._send_json(200, registry.reload(unified=uni, per_char=pc))
                     return
                 self._send_json(404, {"ok": False, "error": "not_found"})
             except Exception as exc:
@@ -529,6 +633,7 @@ def main() -> int:
     ap.add_argument("--catalog", type=Path, default=ROOT / "host" / "vocab" / "catalog.json")
     ap.add_argument("--unified", type=Path, default=None)
     ap.add_argument("--per-char", nargs="*", default=[])
+    ap.add_argument("--watch-interval", type=float, default=0.0)
     ap.add_argument("--selftest", type=Path, default=None, help="Run loopback selftest on a golden frames.bin and exit")
     args = ap.parse_args()
 
@@ -544,6 +649,8 @@ def main() -> int:
     reg = ModelRegistry(args.vocab, args.catalog, args.device, args.threads, args.unified, per_char)
     if args.selftest is not None:
         return run_selftest(reg, args.selftest, args.port)
+    if args.watch_interval > 0:
+        reg.start_watcher(args.watch_interval)
     print(f"spirenet-sidecar listening on http://{args.host}:{args.port} (device={args.device}, threads={args.threads})")
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(reg))
     try:
@@ -551,6 +658,7 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        reg.stop_watcher()
         srv.server_close()
     return 0
 
