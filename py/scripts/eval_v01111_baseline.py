@@ -33,10 +33,10 @@ from spire.cycle import CycleBan
 from spire.evalpanel import load_policy_net
 from spire.host import HostConfig, HostProcess
 from spire.proto import Frame, parse_frame
-from spire.schema import G, Result
+from spire.schema import G, Kind, Result
 from spire.vocab import Vocab
 
-from distill_multichar import DEFAULT_TEACHERS_V01111, DOTNET, HOST_DLL, to_device, trim_frame_payload
+from distill_multichar import DEFAULT_TEACHERS_V01111, DOTNET, HOST_DLL, sanitize_frame_payload, to_device
 
 
 def _run_party_batch(
@@ -76,8 +76,17 @@ def _run_party_batch(
     slot_seed: list[int | None] = [None] * n_hosts
     slot_steps: list[int] = [0] * n_hosts
     slot_frames: list[Frame | None] = [None] * n_hosts
+    slot_pwin_last: list[float | None] = [None] * n_hosts
+    slot_fw_sum: list[float] = [0.0] * n_hosts
+    slot_fw_n: list[int] = [0] * n_hosts
+    slot_fw_last: list[float | None] = [None] * n_hosts
     slot_cycs: list[CycleBan] = [
-        CycleBan(vocab, commit_select=False, mask_dominated_potion_discard=True, mask_reward_relic_before_card=True)
+        CycleBan(
+            vocab,
+            commit_select=tok.config.commit_select,
+            mask_dominated_potion_discard=tok.config.mask_dominated_potion_discard,
+            mask_reward_relic_before_card=tok.config.mask_reward_relic_before_card,
+        )
         for _ in range(n_hosts)
     ]
     total_decisions = 0
@@ -85,6 +94,10 @@ def _run_party_batch(
 
     def _reset(i: int, seed: int) -> tuple[int, Frame]:
         slot_cycs[i].clear()
+        slot_pwin_last[i] = None
+        slot_fw_sum[i] = 0.0
+        slot_fw_n[i] = 0
+        slot_fw_last[i] = None
         return i, hosts[i].reset(seed, char_ids, ascension=ascension, flags=reset_flags)
 
     def _step(item: tuple[int, int]) -> tuple[int, Frame]:
@@ -116,7 +129,7 @@ def _run_party_batch(
                 if f.is_terminal or slot_steps[i] >= max_steps:
                     won = bool(f.is_terminal and f.result == Result.WIN)
                     truncated = bool(not f.is_terminal)
-                    results.append({
+                    row: dict[str, Any] = {
                         "seed": s,
                         "win": won,
                         "truncated": truncated,
@@ -124,7 +137,14 @@ def _run_party_batch(
                         "act": int(f.gvals[G.ACT_INDEX]) + 1,
                         "floor": int(f.gvals[G.TOTAL_FLOOR]),
                         "steps": slot_steps[i],
-                    })
+                    }
+                    if slot_pwin_last[i] is not None:
+                        row["pwin_last"] = round(slot_pwin_last[i], 4)
+                    if slot_fw_n[i] > 0:
+                        row["fight_win_mean"] = round(slot_fw_sum[i] / slot_fw_n[i], 4)
+                    if slot_fw_last[i] is not None:
+                        row["fight_win_last"] = round(slot_fw_last[i], 4)
+                    results.append(row)
                     slot_frames[i] = None
                     if pending_seeds:
                         ns = pending_seeds.pop(0)
@@ -134,7 +154,7 @@ def _run_party_batch(
                     else:
                         slot_seed[i] = None
                     continue
-                tf = parse_frame(trim_frame_payload(f.payload, ntabs, f)) if ntabs < 27 else f
+                tf = parse_frame(sanitize_frame_payload(f.payload, ntabs, reset_flags, f)) if ntabs < 27 else f
                 enc = tok.encode(tf)
                 cyc = slot_cycs[i]
                 if enc.history is not None:
@@ -155,8 +175,23 @@ def _run_party_batch(
                     else:
                         out = net(batch)
                 logits_np = out["logits"].float().cpu().numpy()
+                pwin_np = (
+                    torch.sigmoid(out["pwin_logit"].float()).cpu().numpy()
+                    if "pwin_logit" in out else None
+                )
+                fw_np = (
+                    torch.sigmoid(out["fight_win_logit"].float()).cpu().numpy()
+                    if "fight_win_logit" in out else None
+                )
                 mask_np = batch["act_mask"].cpu().numpy().astype(bool)
                 for k, (i, tf, enc, bans) in enumerate(active):
+                    if pwin_np is not None:
+                        slot_pwin_last[i] = float(pwin_np[k])
+                    if fw_np is not None and (int(tf.gvals[G.IN_COMBAT]) != 0 or int(tf.gvals[G.KIND]) == int(Kind.COMBAT)):
+                        fw_val = float(fw_np[k])
+                        slot_fw_sum[i] += fw_val
+                        slot_fw_n[i] += 1
+                        slot_fw_last[i] = fw_val
                     n_a = int(tf.n_actions)
                     row_mask = mask_np[k, :n_a].copy()
                     for bi in bans:
@@ -254,7 +289,7 @@ def main() -> int:
             )
     else:
         for ch in [c.upper() for c in args.chars.split(",")]:
-            fname, _rflags, ntabs = DEFAULT_TEACHERS_V01111[ch]
+            fname, rflags, ntabs = DEFAULT_TEACHERS_V01111[ch]
             net, tok, ver, _extra = load_policy_net(
                 args.ckpt_dir / fname, device=args.device, weights="ema",
                 vocab_path=args.vocab, catalog_path=args.catalog,
@@ -263,7 +298,7 @@ def main() -> int:
             s = _run_party_batch(
                 net, tok, ntabs, vocab, [ch], seeds,
                 ascension=args.ascension, parallel=args.parallel, device=device,
-                max_steps=args.max_steps, reset_flags=15131,
+                max_steps=args.max_steps, reset_flags=rflags,
             )
             s["model_file"] = fname
             s["version"] = int(ver)

@@ -76,7 +76,7 @@ from .unreleased import (
     select_neighbour_alternatives,
 )
 from .taste import Taste
-from .temperature import combat_steps, step_temperatures
+from .temperature import combat_steps, partner_step_temperatures, step_temperatures
 from .cycle import CycleBan
 from .removal import CLASSES as REMOVAL_CLASSES, load_rule
 from .rules import free_legal, mask_legal
@@ -109,6 +109,7 @@ from .gym import (
     same_obs,
 )
 from .hard_case import (
+    FailureStratumTracker,
     ForkSnapshotBank,
     HardCaseConfig,
     HardCaseStats,
@@ -553,6 +554,7 @@ class _Launched:
     greedy_rows: np.ndarray | None = None  # scouts: arg-max on these rows, no exploration mixture (practice v1.1)
     pot_eps: np.ndarray | None = None  # per-row combat potion exploration weight (0 outside target rooms)
     pot_mask: np.ndarray | None = None  # (n, A) bool Verb.USE_POTION action mask
+    partner_mask: np.ndarray | None = None  # (n,) bool co-op non-seat-0 teammate rows (partner_temp_max)
 
 
 _N_VC = 3  # the critic tower's outputs per row, after logits | value (notes/critic/contract.md 3)
@@ -592,7 +594,8 @@ class TorchPolicy:
                  compile_model: bool = False, frozen: bool = False,
                  combat_temperature: float = 1.0, critic: bool = False, include_pwin: bool = False,
                  potion_exploration: float = 0.0,
-                 potion_exploration_rooms: tuple[str, ...] = DEFAULT_POTION_EXPLORATION_ROOMS) -> None:
+                 potion_exploration_rooms: tuple[str, ...] = DEFAULT_POTION_EXPLORATION_ROOMS,
+                 partner_temp_max: float = 0.0) -> None:
         """``critic`` (a critic run's training actor, notes/critic/contract.md 3): every launch takes the frames'
         CRIT rows and runs ``SpireNet.forward_critic``; the readback row is logits | value | vc[3] and
         :class:`PolicyOut` carries ``values_c``. The logits are computed before CRIT is read (FP2)."""
@@ -613,6 +616,13 @@ class TorchPolicy:
         assert combat_temperature == 1.0 or (mode == "sample" and temperature == 1.0), \
             "a combat temperature is a sampling-policy behaviour on top of temperature 1"
         self.combat_temperature = float(combat_temperature)
+        assert np.isfinite(partner_temp_max) and (partner_temp_max == 0.0 or partner_temp_max >= 1.0), (
+            f"partner_temp_max {partner_temp_max}: must be 0.0 (off) or finite >= 1.0"
+        )
+        assert partner_temp_max == 0.0 or (mode == "sample" and temperature == 1.0), (
+            "partner_temp_max is a sampling-policy behaviour on top of temperature 1"
+        )
+        self.partner_temp_max = float(partner_temp_max)
         assert np.isfinite(potion_exploration) and 0.0 <= potion_exploration < 1.0, \
             f"potion_exploration {potion_exploration}: 0 <= eps < 1"
         assert potion_exploration == 0.0 or (mode == "sample" and temperature == 1.0), \
@@ -639,6 +649,7 @@ class TorchPolicy:
         self._verb_slot = tokenizer.layout.slot(Ent.ACTION, ActionCol.VERB)
         self._kind_slot = tokenizer.layout.slot(Ent.GLOBAL, G.KIND)
         self._in_combat_slot = tokenizer.layout.slot(Ent.GLOBAL, G.IN_COMBAT)
+        self._acting_seat_slot = tokenizer.layout.slot(Ent.DECISION, G.ACTING_SEAT)
         self._room_type_slot = tokenizer.layout.slot(Ent.GLOBAL, G.ROOM_TYPE)
         # compile_model: the graphs replay a torch.compile'd forward (dynamic shapes; GraphRunner warms up eagerly
         # before every capture, so compilation never happens inside one). Weights still load into ``net``. A critic
@@ -782,6 +793,14 @@ class TorchPolicy:
         exploration = (None if self._exploration is None or greedy_rows is not None else
                        self._exploration[kinds_row])
         combat = combat_steps(kinds_row, in_combat_row)
+        partner_mask: np.ndarray | None = None
+        if self.partner_temp_max > 0.0 and greedy_rows is None:
+            n_seats_row = np.fromiter((int(s.cond[1]) for s in samples), np.int64, n)
+            seat_row = np.empty(n, np.int64)
+            for idx_s, s in enumerate(samples):
+                dec_rows = np.flatnonzero(s.types == int(Ent.DECISION))
+                seat_row[idx_s] = int(s.raw[dec_rows[0], self._acting_seat_slot]) if dec_rows.size else 0
+            partner_mask = (n_seats_row > 1) & (seat_row > 0)
         pot_eps: np.ndarray | None = None
         if self._potion_room_ids is not None and greedy_rows is None:
             room_row = np.fromiter((s.raw[0, self._room_type_slot] for s in samples), np.int64, n)
@@ -817,7 +836,7 @@ class TorchPolicy:
                        if self._choice_uniform else None)
             pot_mask = sample_potion_mask(samples, self._verb_slot, shape.actions) if pot_eps is not None else None
             return _Launched(host, ev, shape, stage, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
-                             greedy_rows, pot_eps, pot_mask)
+                             greedy_rows, pot_eps, pot_mask, partner_mask)
         batch = self.tok.collate(samples)
         t1 = time.perf_counter_ns()
         lv = self._eager(batch, self._crit_rows(crit, n, n))
@@ -827,7 +846,7 @@ class TorchPolicy:
                    if self._choice_uniform else None)
         pot_mask = sample_potion_mask(samples, self._verb_slot, na_out) if pot_eps is not None else None
         return _Launched(lv, None, None, None, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
-                         greedy_rows, pot_eps, pot_mask)
+                         greedy_rows, pot_eps, pot_mask, partner_mask)
 
     def _eager(self, batch: Mapping[str, torch.Tensor], crit: np.ndarray | None) -> np.ndarray:
         """The eager forward of a collated batch (no graphs): (n, A + 1) logits | value, or with the critic
@@ -865,6 +884,17 @@ class TorchPolicy:
         exploration = (None if self._exploration is None or greedy_rows is not None else
                        self._exploration[kinds_row])
         combat = combat_steps(kinds_row, in_combat_row)
+        partner_mask: np.ndarray | None = None
+        if self.partner_temp_max > 0.0 and greedy_rows is None:
+            n_seats_row = enc.cond[lo:hi, 1]
+            seat_row = np.empty(n, np.int64)
+            for k_row in range(n):
+                i_enc = lo + k_row
+                lo_r = int(enc.row0[i_enc])
+                hi_r = int(enc.row0[i_enc + 1])
+                dec_rows = np.flatnonzero(enc.types[lo_r:hi_r] == int(Ent.DECISION))
+                seat_row[k_row] = int(enc.raw[lo_r + int(dec_rows[0]), self._acting_seat_slot]) if dec_rows.size else 0
+            partner_mask = (n_seats_row > 1) & (seat_row > 0)
         pot_eps: np.ndarray | None = None
         if self._potion_room_ids is not None and greedy_rows is None:
             room_row = enc.raw[g0, self._room_type_slot]
@@ -881,7 +911,7 @@ class TorchPolicy:
             pot_mask = (encoded_potion_mask(enc, lo, hi, self._verb_slot, na_out)
                         if pot_eps is not None else None)
             return _Launched(lv, None, None, None, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
-                             greedy_rows, pot_eps, pot_mask)
+                             greedy_rows, pot_eps, pot_mask, partner_mask)
         nat = self.tok.shape_encoded(enc, lo, hi)
         shape = self._grow_shape(self.runner.pad_shape(nat))
         free = self._staging.get(shape)
@@ -902,7 +932,7 @@ class TorchPolicy:
         pot_mask = (encoded_potion_mask(enc, lo, hi, self._verb_slot, shape.actions)
                     if pot_eps is not None else None)
         return _Launched(host, ev, shape, stage, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
-                         greedy_rows, pot_eps, pot_mask)
+                         greedy_rows, pot_eps, pot_mask, partner_mask)
 
     def _new_stage(self, shape: BatchShape) -> dict[str, Any]:
         """Pinned host buffers for one in-flight batch of ``shape``: every batch tensor packed into
@@ -925,11 +955,19 @@ class TorchPolicy:
         out = handle.out
         lv = out.numpy() if isinstance(out, torch.Tensor) else out
         assert handle.combat is not None
-        temps = step_temperatures(handle.combat, self.combat_temperature)
+        temps = partner_step_temperatures(
+            handle.combat,
+            self.combat_temperature,
+            handle.partner_mask,
+            self.partner_temp_max,
+            handle.rng if handle.rng is not None else self.rng,
+        )
         na = lv.shape[1] - self._n_out  # actions: logits | value (| vc)
-        a, logp, ent, logp_all = self._sample_all(lv[:, :na], handle.exploration, handle.choice_keys,
-                                                  temps if self.combat_temperature != 1.0 else None, handle.rng,
-                                                  handle.greedy_rows, pot_eps=handle.pot_eps, pot_mask=handle.pot_mask)
+        a, logp, ent, logp_all = self._sample_all(
+            lv[:, :na], handle.exploration, handle.choice_keys,
+            temps if (self.combat_temperature != 1.0 or self.partner_temp_max > 0.0) else None,
+            handle.rng, handle.greedy_rows, pot_eps=handle.pot_eps, pot_mask=handle.pot_mask,
+        )
         pot_active = None
         if handle.pot_eps is not None and handle.pot_mask is not None:
             pot_active = (handle.pot_eps > 0.0) & (np.isfinite(lv[:, :na]) & handle.pot_mask).any(1)
@@ -1311,6 +1349,7 @@ class _HardCase:
     fork_bank: ForkSnapshotBank | None
     rare_fork_bank: ForkSnapshotBank | None = None
     rarity_tracker: RarityTracker | None = None
+    failure_tracker: FailureStratumTracker | None = None
     non_basic_cards: frozenset[int] | None = None
     stats: HardCaseStats = field(default_factory=HardCaseStats)
     pool: GymPool | None = None
@@ -1470,9 +1509,9 @@ class Actor:
             "habit rules or plan teaching iff the store records habit-rule records"
         assert store is None or store.taste == (taste is not None or self._plan_commit), \
             "taste or plan commit iff the store records taste terms"
-        assert not (isinstance(policy, TorchPolicy) and policy.combat_temperature != 1.0) or \
+        assert not (isinstance(policy, TorchPolicy) and (policy.combat_temperature != 1.0 or policy.partner_temp_max > 0.0)) or \
             (store is not None and store.beh_temp), \
-            "a combat temperature needs a store that records beh_temp"
+            "tempered sampling needs a store that records beh_temp"
         assert taste is None or (config.mode == "train" and isinstance(policy, TorchPolicy) and policy.mode == "sample"), \
             "taste is a training-time behaviour exploration of a sampling TorchPolicy"
         assert not self._plan_commit or (
@@ -2619,6 +2658,9 @@ class Actor:
             else:
                 hc.stats.record_episode(env.hc_source, result)
                 if env.hc_source == "normal" and result == "loss":
+                    if hc.failure_tracker is not None:
+                        fa = env.last_facts
+                        hc.failure_tracker.record_loss(fa.total_floor if fa is not None else 0)
                     admit = (not hc.cfg.free_plan_only) or (env.plan_init == 0 and env.plan_id == 0)
                     if admit:
                         if hc.seed_pool is not None and env.job is not None:
@@ -3383,7 +3425,15 @@ class Actor:
             (*seed, 0x4843) if isinstance(seed, (tuple, list)) else (seed, 0x4843)
         ).generate_state(1, np.uint64)[0])
         seed_pool = LossSeedPool(cfg, exclude=excl) if cfg.uses_seeds else None
-        fork_bank = ForkSnapshotBank(cfg, exclude=excl) if cfg.uses_forks else None
+        failure_tracker = (
+            FailureStratumTracker(
+                window=cfg.failure_window,
+                stratum_width=cfg.failure_stratum_width,
+                min_samples=cfg.failure_min_samples,
+            )
+            if cfg.failure_stratified and cfg.uses_forks else None
+        )
+        fork_bank = ForkSnapshotBank(cfg, exclude=excl, failure_tracker=failure_tracker) if cfg.uses_forks else None
         rare_fork_bank = (
             ForkSnapshotBank(
                 cfg,
@@ -3433,7 +3483,7 @@ class Actor:
         self._hc = _HardCase(
             cfg=cfg, rng=rng, seeds=SeedStream(fork_seed_root), exclude=excl,
             seed_pool=seed_pool, fork_bank=fork_bank, rare_fork_bank=rare_fork_bank,
-            rarity_tracker=rarity_tracker, non_basic_cards=non_basic_cards,
+            rarity_tracker=rarity_tracker, failure_tracker=failure_tracker, non_basic_cards=non_basic_cards,
             pool=pool, slots=slots, free=free,
         )
 

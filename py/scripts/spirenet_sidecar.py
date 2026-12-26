@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import OrderedDict
 import json
 import os
 import struct
@@ -46,14 +47,45 @@ import torch
 
 from spire.cycle import CycleBan
 from spire.evalpanel import load_policy_net
-from spire.proto import parse_frame
-from spire.schema import G, Kind, SeatCol, Table
+from spire.proto import Frame, _H_FRAME_BYTES, fnv1a32, parse_frame
+from spire.schema import (
+    CALC_N_COLS,
+    DIR_OFFSET,
+    DIR_STRIDE,
+    G,
+    H,
+    Kind,
+    N_COLS,
+    STRUCT_REF_N_COLS,
+    CardCol,
+    RelicCol,
+    RelicFlag,
+    ResetFlag,
+    SeatCol,
+    Table,
+    Zone,
+)
+
+MAX_CYCLE_SESSIONS = 64
+
+
+def _target_ntabs_for_tok_cfg(tok_cfg: Any) -> int:
+    if getattr(tok_cfg, "public_inputs_v2", False):
+        return 27
+    if getattr(tok_cfg, "structured_obs", False):
+        return 21
+    if getattr(tok_cfg, "calc", False):
+        return 20
+    if getattr(tok_cfg, "forecast", False):
+        return 17
+    return 16
 
 
 def _read_single_model(path: Path, vocab: Path, catalog: Path, device: str) -> dict[str, Any]:
     net, tok, ver, extra = load_policy_net(
         path, device=device, weights="ema", vocab_path=vocab, catalog_path=catalog
     )
+    target_ntabs = _target_ntabs_for_tok_cfg(tok.config)
     return {
         "file": path.name,
         "path": str(path.resolve()),
@@ -63,45 +95,107 @@ def _read_single_model(path: Path, vocab: Path, catalog: Path, device: str) -> d
         "vocab_hash": int(extra["vocab_hash"]),
         "catalog_hash": int(extra["catalog_hash"]),
         "reset_flags": extra.get("actor_reset_flags"),
+        "target_ntabs": target_ntabs,
         "tokenizer": extra.get("tokenizer", {}),
         "model_config": extra.get("model_config", {}),
     }
 
 
-def _trim_trailer_tables(payload: bytes, target_ntabs: int) -> bytes:
-    """Trim trailing extension tables from a SpireHost binary frame without mutating the source."""
+def _trim_trailer_tables(payload: bytes, target_ntabs: int, parsed: Frame | None = None) -> bytes:
+    """Losslessly trim trailing extension tables from a SpireHost binary frame without mutating the source.
+
+    target_ntabs == 20 -> base(16) + FORECAST(1) + CALC(3)  [Silent v2.1, reset_flags=795]
+    target_ntabs == 21 -> above + STRUCT_REF(1)             [Defect v2.1, reset_flags=6939]
+    target_ntabs >= 27 -> keep untouched                    [Ironclad/Regent/Necro/Co-op v2.1, 15131]
+    """
     if len(payload) < 64:
         return payload
-    ntabs = struct.unpack_from("<i", payload, 12)[0]
-    if ntabs <= target_ntabs:
+    hdr_off = int(H.N_TABLES) * 4
+    cur_ntabs = struct.unpack_from("<i", payload, hdr_off)[0]
+    if cur_ntabs <= target_ntabs:
         return payload
-    # Header is 16 int32 words (64B) + global (64 int32 = 256B) + directory (16B entries for base, 16B trailers).
-    # Verify via schema constants to avoid brittle offsets.
-    from spire.schema import DATA_OFFSET, DIR_OFFSET, DIR_STRIDE, GLOBAL_OFFSET, N_TABLES
-    if ntabs < N_TABLES or target_ntabs < N_TABLES:
+    f = parsed if parsed is not None else parse_frame(payload)
+    if target_ntabs == 20:
+        if f.cc_off is None or f.cc_rows is None:
+            raise ValueError("cannot trim to 20 tables: frame lacks CALC trailers")
+        end_words = f.cc_off[2] + f.cc_rows[2] * CALC_N_COLS[2]
+    elif target_ntabs == 21:
+        if f.sr_rows < 0 or f.sr_off < 0:
+            raise ValueError("cannot trim to 21 tables: frame lacks STRUCT_REF trailer")
+        end_words = f.sr_off + f.sr_rows * STRUCT_REF_N_COLS
+    else:
         return payload
-    # Locate word offset where trailer table #target_ntabs starts by scanning trailer headers
-    words = np.frombuffer(payload, dtype="<i4").copy()
-    # Base payload ends after the 16 base tables; trailers are chained as [table_id, n_rows, n_cols, data_off_words, hash]
-    cur = DATA_OFFSET
-    base_dir = DIR_OFFSET
-    for t in range(N_TABLES):
-        cnt = int(words[base_dir + t * DIR_STRIDE + 0])
-        cols = int(words[base_dir + t * DIR_STRIDE + 1])
-        cur += cnt * cols
-    # Actually trailer chain layout is stored immediately after base data; parse_frame computes exact offsets.
-    frame = parse_frame(payload)
-    # Build safe trimmed payload by finding exact byte end of the trailer chain at target_ntabs
-    # Base tables: 0..15; trailer order in frames with FORECAST+CALC+STRUCT_REF+PUBV2:
-    # 16=FORECAST, 17=TURN, 18=FOE, 19=ROUTE, 20=STRUCT_REF, 21..26=PUBV2
-    if target_ntabs == 20 and frame.cc_off is not None:
-        # End right after ROUTE (index 2 of cc_rows/cc_off)
-        n_rows_r, n_cols_r = frame.cc_rows[2], (frame.route.shape[1] if frame.route is not None else 0)
-        end_words = frame.cc_off[2] + n_rows_r * n_cols_r
-        # Trailer directory is before data; keep header word 3 (N_TABLES) updated to target_ntabs
-        # Safest exact approach: use spire.proto header slice helpers when available.
-        _ = end_words
-    return payload
+    buf = bytearray(payload[: end_words * 4])
+    struct.pack_into("<i", buf, hdr_off, target_ntabs)
+    struct.pack_into("<I", buf, int(_H_FRAME_BYTES) * 4, len(buf))
+    return bytes(buf)
+
+
+def _prepare_frame_for_model(payload: bytes, frame: Frame, entry: dict[str, Any]) -> tuple[bytes, Frame]:
+    """Trim unsupported trailer tables and clear base-table flag fields not enabled by the model."""
+    tok_cfg = entry["tok"].config
+    target_ntabs = int(entry.get("target_ntabs", 27))
+    trimmed = _trim_trailer_tables(payload, target_ntabs, frame)
+    need_clear_draw_pos = not bool(getattr(tok_cfg, "known_draw_positions", False))
+    need_clear_trig_arm = not bool(getattr(tok_cfg, "public_inputs_v2", False))
+    if trimmed is payload and not need_clear_draw_pos and not need_clear_trig_arm:
+        return payload, frame
+
+    f = parse_frame(trimmed) if trimmed is not payload else frame
+    buf: bytearray | None = None
+
+    if need_clear_draw_pos:
+        cards_t = int(Table.CARDS)
+        n_cards = f.rows[cards_t]
+        if n_cards > 0:
+            off_w = f.offsets[cards_t]
+            stride = N_COLS[cards_t]
+            z_col, p_col = int(CardCol.ZONE), int(CardCol.POS)
+            draw_z = int(Zone.DRAW)
+            mutated = False
+            for r in range(n_cards):
+                row_byte = (off_w + r * stride) * 4
+                src_buf = trimmed if buf is None else buf
+                if struct.unpack_from("<i", src_buf, row_byte + z_col * 4)[0] == draw_z:
+                    if struct.unpack_from("<i", src_buf, row_byte + p_col * 4)[0] >= 0:
+                        if buf is None:
+                            buf = bytearray(trimmed)
+                        struct.pack_into("<i", buf, row_byte + p_col * 4, -1)
+                        mutated = True
+            if mutated and buf is not None:
+                t_start = off_w * 4
+                t_end = t_start + n_cards * stride * 4
+                h = fnv1a32(memoryview(buf)[t_start:t_end])
+                struct.pack_into("<I", buf, DIR_OFFSET + (cards_t * DIR_STRIDE + 4) * 4, h)
+
+    if need_clear_trig_arm:
+        relics_t = int(Table.RELICS)
+        n_relics = f.rows[relics_t]
+        if n_relics > 0:
+            off_w = f.offsets[relics_t]
+            stride = N_COLS[relics_t]
+            fl_col = int(RelicCol.FLAGS)
+            arm_bit = int(RelicFlag.TRIGGER_ARMED)
+            mutated = False
+            for r in range(n_relics):
+                fl_byte = (off_w + r * stride + fl_col) * 4
+                src_buf = trimmed if buf is None else buf
+                fl_val = struct.unpack_from("<i", src_buf, fl_byte)[0]
+                if fl_val & arm_bit:
+                    if buf is None:
+                        buf = bytearray(trimmed)
+                    struct.pack_into("<i", buf, fl_byte, fl_val & ~arm_bit)
+                    mutated = True
+            if mutated and buf is not None:
+                t_start = off_w * 4
+                t_end = t_start + n_relics * stride * 4
+                h = fnv1a32(memoryview(buf)[t_start:t_end])
+                struct.pack_into("<I", buf, DIR_OFFSET + (relics_t * DIR_STRIDE + 4) * 4, h)
+
+    if buf is not None:
+        out_bytes = bytes(buf)
+        return out_bytes, parse_frame(out_bytes)
+    return trimmed, f
 
 
 class ModelRegistry:
@@ -118,7 +212,7 @@ class ModelRegistry:
         self.requests = 0
         self.errors = 0
         self.latencies_ms: list[float] = []
-        self._cycles: dict[str, CycleBan] = {}
+        self._cycles: OrderedDict[str, tuple[str, CycleBan]] = OrderedDict()
         self.reload(unified=unified, per_char=per_char)
 
     def reload(self, unified: Path | None = None, per_char: dict[str, Path] | None = None) -> dict[str, Any]:
@@ -130,6 +224,7 @@ class ModelRegistry:
         with self._lock:
             self.unified = new_uni
             self.per_char = new_pc
+            self._cycles.clear()
         return self.health()
 
     def _pick(self, character: str | None) -> dict[str, Any]:
@@ -148,22 +243,35 @@ class ModelRegistry:
             p95 = round(lats[int(len(lats) * 0.95)], 2) if lats else None
             models = {}
             if self.unified:
+                mcfg = self.unified.get("model_config") or {}
                 models["UNIFIED"] = {
                     "file": self.unified["file"],
                     "version": self.unified["version"],
                     "vocab_hash": f"0x{self.unified['vocab_hash'] & 0xFFFFFFFF:08X}",
                     "catalog_hash": f"0x{self.unified['catalog_hash'] & 0xFFFFFFFF:08X}",
+                    "char_experts": int(mcfg.get("char_experts") or 0),
+                    "has_fight_win_head": bool(mcfg.get("fight_win_head", False)),
                 }
             for ch, m in sorted(self.per_char.items()):
+                mcfg = m.get("model_config") or {}
                 models[ch] = {
                     "file": m["file"],
                     "version": m["version"],
                     "vocab_hash": f"0x{m['vocab_hash'] & 0xFFFFFFFF:08X}",
                     "catalog_hash": f"0x{m['catalog_hash'] & 0xFFFFFFFF:08X}",
+                    "char_experts": int(mcfg.get("char_experts") or 0),
+                    "has_fight_win_head": bool(mcfg.get("fight_win_head", False)),
                 }
+            primary_model_file = (
+                self.unified["file"]
+                if self.unified
+                else ", ".join(m["file"] for _, m in sorted(self.per_char.items()))
+            )
             return {
                 "ok": True,
+                "status": "ok",
                 "service": "spirenet-sidecar",
+                "model_file": primary_model_file,
                 "device": self.device,
                 "threads": self.threads,
                 "uptime_s": round(time.time() - self.started_at, 1),
@@ -207,18 +315,26 @@ class ModelRegistry:
                     f"model=0x{entry['catalog_hash'] & 0xFFFFFFFF:08X}"
                 )
 
+            _, frame = _prepare_frame_for_model(payload, frame, entry)
             enc = tok.encode(frame)
             bans: tuple[int, ...] = ()
             cyc: CycleBan | None = None
             if session_id and enc.history is not None:
-                cyc = self._cycles.get(session_id)
-                if cyc is None:
+                model_key = entry["file"]
+                cached = self._cycles.get(session_id)
+                if cached is None or cached[0] != model_key:
                     cyc = CycleBan(
-                        tok.vocab, commit_select=False,
-                        mask_dominated_potion_discard=True,
-                        mask_reward_relic_before_card=True,
+                        tok.vocab,
+                        commit_select=tok.config.commit_select,
+                        mask_dominated_potion_discard=tok.config.mask_dominated_potion_discard,
+                        mask_reward_relic_before_card=tok.config.mask_reward_relic_before_card,
                     )
-                    self._cycles[session_id] = cyc
+                    self._cycles[session_id] = (model_key, cyc)
+                else:
+                    cyc = cached[1]
+                self._cycles.move_to_end(session_id)
+                while len(self._cycles) > MAX_CYCLE_SESSIONS:
+                    self._cycles.popitem(last=False)
                 if int(frame.step_id) == 0:
                     cyc.clear()
                 cyc.observe(frame, enc)
@@ -269,7 +385,7 @@ class ModelRegistry:
             if len(self.latencies_ms) > 500:
                 self.latencies_ms = self.latencies_ms[-200:]
 
-            return {
+            resp = {
                 "ok": True,
                 "action_index": action_index,
                 "confidence": round(float(probs[action_index]), 5),
@@ -285,6 +401,9 @@ class ModelRegistry:
                 "model_version": entry["version"],
                 "elapsed_ms": round(elapsed_ms, 2),
             }
+            if "fight_win_logit" in out:
+                resp["fight_win_prob"] = round(float(torch.sigmoid(out["fight_win_logit"][0].float()).item()), 5)
+            return resp
 
 
 def make_handler(registry: ModelRegistry):

@@ -15,11 +15,22 @@ import sys
 import time
 
 REPO = pathlib.Path("/mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel")
-RUN_DIR = REPO / "runs" / "coop-multichar-v1"
+RUNS_DIR = REPO / "runs"
+DEFAULT_RUN_NAME = "coop-multichar-v2"
+RUN_NAME = DEFAULT_RUN_NAME
+RUN_DIR = RUNS_DIR / RUN_NAME
 METRICS = RUN_DIR / "metrics.jsonl"
 ERRORS = RUN_DIR / "errors.jsonl"
 CKPT = RUN_DIR / "ckpt" / "latest.pt"
-RUNS_DIR = REPO / "runs"
+
+
+def _set_run(run_name: str) -> None:
+    global RUN_NAME, RUN_DIR, METRICS, ERRORS, CKPT
+    RUN_NAME = run_name
+    RUN_DIR = RUNS_DIR / run_name
+    METRICS = RUN_DIR / "metrics.jsonl"
+    ERRORS = RUN_DIR / "errors.jsonl"
+    CKPT = RUN_DIR / "ckpt" / "latest.pt"
 
 
 def _fmt(v, spec=".1f", fallback="-"):
@@ -106,8 +117,20 @@ def _latest_log_lines(pattern: str, n: int = 3):
     return f.name, lines[-n:]
 
 
+def _expected_hosts() -> int:
+    cfg_path = RUN_DIR / "config.json"
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        actors = int((cfg.get("actor") or {}).get("actors", 1))
+        envs = int((cfg.get("hosts") or {}).get("envs_per_actor", 44))
+        return max(1, actors * envs)
+    except Exception:
+        return 44
+
+
 def render(clear: bool = True):
     wd, tr, hosts = _proc_status()
+    expected_hosts = _expected_hosts()
     mem_str, disk_str = _mem_disk()
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -136,10 +159,10 @@ def render(clear: bool = True):
 
     lines = []
     lines.append("=" * 88)
-    lines.append(f"  SpireNet Co-op PPO Live Monitor (read-only)          {now}")
+    lines.append(f"  SpireNet Co-op PPO Live Monitor ({RUN_NAME}, read-only)   {now}")
     lines.append("=" * 88)
     state = "RUNNING" if tr else ("WATCHDOG WAITING" if wd else "STOPPED")
-    lines.append(f"  State:     {state} | watchdog PID: {','.join(wd) or '-'} | train PID: {','.join(tr) or '-'} | SpireHost: {hosts}/32")
+    lines.append(f"  State:     {state} | watchdog PID: {','.join(wd) or '-'} | train PID: {','.join(tr) or '-'} | SpireHost: {hosts}/{expected_hosts}")
     lines.append(f"  Resources: RAM {mem_str} | {disk_str}")
     lines.append(f"  Checkpoint: {ckpt_str} | errors.jsonl: {err_n} entries")
     lines.append(f"  STOP file:  {'PRESENT' if (RUN_DIR / 'STOP').exists() else 'absent'}")
@@ -217,9 +240,11 @@ def render(clear: bool = True):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--run", default=DEFAULT_RUN_NAME)
     ap.add_argument("--interval", type=float, default=5.0)
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()
+    _set_run(args.run)
     if args.once:
         render(clear=False)
         return

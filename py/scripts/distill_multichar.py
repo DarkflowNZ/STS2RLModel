@@ -48,10 +48,26 @@ from spire.evalpanel import load_policy_net
 from spire.host import HostConfig, HostProcess
 from spire.kickstart import kick_terms
 from spire.model import ModelConfig, SpireNet, model_config_dict
-from spire.proto import Frame, parse_frame
-from spire.schema import CALC_N_COLS, G, N_TABLES, STRUCT_REF_N_COLS, SeatCol, Table
+from spire.proto import Frame, fnv1a32, parse_frame
+from spire.schema import (
+    CALC_N_COLS,
+    DIR_OFFSET,
+    DIR_STRIDE,
+    G,
+    N_COLS,
+    N_TABLES,
+    STRUCT_REF_N_COLS,
+    CardCol,
+    RelicCol,
+    RelicFlag,
+    ResetFlag,
+    SeatCol,
+    Table,
+    Zone,
+)
+from spire.seat_migration import _copy_seat_tensor, seat_column_groups
 from spire.tokenize import Tokenizer, TokenizerConfig
-from spire.train import build
+from spire.train import build, load_config
 from spire.vocab import Catalog, Vocab
 
 DOTNET = "/home/ashlin/.dotnet/dotnet"
@@ -105,6 +121,79 @@ def trim_frame_payload(payload: bytes, target_ntabs: int, parsed: Frame | None =
     return bytes(buf)
 
 
+def sanitize_frame_payload(
+    payload: bytes,
+    target_ntabs: int,
+    target_rflags: int = 15131,
+    parsed: Frame | None = None,
+) -> bytes:
+    """Trim trailing extension tables and mask base-table fields gated by newer reset flags.
+
+    Prevents leaking KNOWN_DRAW_POSITIONS (bit 11: Zone.DRAW CardCol.POS >= 0) or
+    PUBLIC_INPUTS_V2 (bit 13: RelicFlag.TRIGGER_ARMED = 1 << 3) into teachers trained
+    without those flags (e.g. SILENT=795, DEFECT=6939). Keeps row indices unchanged so
+    every cross-table pointer remains valid.
+    """
+    trimmed = trim_frame_payload(payload, target_ntabs, parsed)
+    need_clear_draw_pos = not (int(target_rflags) & int(ResetFlag.KNOWN_DRAW_POSITIONS))
+    need_clear_trig_arm = not (int(target_rflags) & int(ResetFlag.PUBLIC_INPUTS_V2))
+    if not need_clear_draw_pos and not need_clear_trig_arm:
+        return trimmed
+
+    f = parse_frame(trimmed) if (trimmed is not payload or parsed is None) else parsed
+    buf: bytearray | None = None
+
+    if need_clear_draw_pos:
+        cards_t = int(Table.CARDS)
+        n_cards = f.rows[cards_t]
+        if n_cards > 0:
+            off_w = f.offsets[cards_t]
+            stride = N_COLS[cards_t]
+            z_col, p_col = int(CardCol.ZONE), int(CardCol.POS)
+            draw_z = int(Zone.DRAW)
+            mutated = False
+            for r in range(n_cards):
+                row_byte = (off_w + r * stride) * 4
+                z_val = struct.unpack_from("<i", trimmed if buf is None else buf, row_byte + z_col * 4)[0]
+                if z_val == draw_z:
+                    p_val = struct.unpack_from("<i", trimmed if buf is None else buf, row_byte + p_col * 4)[0]
+                    if p_val >= 0:
+                        if buf is None:
+                            buf = bytearray(trimmed)
+                        struct.pack_into("<i", buf, row_byte + p_col * 4, -1)
+                        mutated = True
+            if mutated and buf is not None:
+                t_start = off_w * 4
+                t_end = t_start + n_cards * stride * 4
+                h = fnv1a32(memoryview(buf)[t_start:t_end])
+                struct.pack_into("<I", buf, DIR_OFFSET + (cards_t * DIR_STRIDE + 4) * 4, h)
+
+    if need_clear_trig_arm:
+        relics_t = int(Table.RELICS)
+        n_relics = f.rows[relics_t]
+        if n_relics > 0:
+            off_w = f.offsets[relics_t]
+            stride = N_COLS[relics_t]
+            fl_col = int(RelicCol.FLAGS)
+            arm_bit = int(RelicFlag.TRIGGER_ARMED)
+            mutated = False
+            for r in range(n_relics):
+                fl_byte = (off_w + r * stride + fl_col) * 4
+                fl_val = struct.unpack_from("<i", trimmed if buf is None else buf, fl_byte)[0]
+                if fl_val & arm_bit:
+                    if buf is None:
+                        buf = bytearray(trimmed)
+                    struct.pack_into("<i", buf, fl_byte, fl_val & ~arm_bit)
+                    mutated = True
+            if mutated and buf is not None:
+                t_start = off_w * 4
+                t_end = t_start + n_relics * stride * 4
+                h = fnv1a32(memoryview(buf)[t_start:t_end])
+                struct.pack_into("<I", buf, DIR_OFFSET + (relics_t * DIR_STRIDE + 4) * 4, h)
+
+    return bytes(buf) if buf is not None else trimmed
+
+
 def warm_start_student(student: SpireNet, src_ckpt: Path) -> tuple[int, int]:
     """Copy every shape-compatible tensor from a strong 15131 specialist into the unified student."""
     ck = torch.load(src_ckpt, map_location="cpu", weights_only=True)
@@ -128,23 +217,55 @@ def warm_start_student(student: SpireNet, src_ckpt: Path) -> tuple[int, int]:
     return copied, partial
 
 
-def build_unified_student(base_ckpt: Path, vocab_path: Path, catalog_path: Path, device: str) -> tuple[SpireNet, Tokenizer, dict[str, Any]]:
+def reproject_seat_symmetry(net: SpireNet, tok: Tokenizer) -> None:
+    """Re-project seat-0 weights symmetrically onto seats 1-3 and multiseat_intent_missing.
+
+    Solo specialist warm-starts (e.g. IRONCLAD-S49) decay zero-gradient seat 1-3 columns
+    under weight decay; re-projecting restores clean symmetric initialization before Stage 1.
+    """
+    if not net.config.seat_symmetry or net.multiseat_intent_missing is None:
+        return
+    with torch.no_grad():
+        for name, param in net.named_parameters():
+            if name in ("ids.weight", "cond_seats.weight", "in_proj.weight"):
+                param.copy_(_copy_seat_tensor(name, param, net, tok.layout, 0))
+        missing = seat_column_groups(tok.layout, net.config.d_id)["intent_missing"]
+        net.multiseat_intent_missing.copy_(net.in_proj.weight[:, missing[:1]].repeat(1, 4))
+
+
+def build_unified_student(base_ckpt: Path, vocab_path: Path, catalog_path: Path, device: str, config_path: Path | None = None) -> tuple[SpireNet, Tokenizer, dict[str, Any]]:
     ck = torch.load(base_ckpt, map_location="cpu", weights_only=True)
     extra = dict(ck["extra"])
-    base_tok = build(TokenizerConfig, extra["tokenizer"])
-    # Superset tokenizer: already has forecast, calc, structured_obs, public_inputs_v2, known_draw_positions
-    student_tok_cfg = replace(base_tok, coop_features=True, mend_target=True)
+    if config_path is not None:
+        cfg = load_config(config_path)
+        student_tok_cfg = cfg.tokenizer
+        student_mcfg = cfg.model.config()
+        actor_reset_flags = int(cfg.actor.reset_flags)
+    else:
+        base_tok = build(TokenizerConfig, extra["tokenizer"])
+        # Superset tokenizer aligned with Stage-2 co-op training config (coop_multichar_v1/v2).
+        student_tok_cfg = replace(
+            base_tok,
+            coop_features=True,
+            mend_target=True,
+            commit_select=True,
+            mask_dominated_potion_discard=False,
+            mask_reward_relic_before_card=True,
+            removal_ratings="configs/removal-ratings-v01111.json",
+        )
+        base_mcfg = build(ModelConfig, extra["model_config"])
+        # Superset model: keeps all Ironclad 15131 modules + random_ban_input (for Regent) + seat_symmetry
+        student_mcfg = replace(base_mcfg, seat_symmetry=True, random_ban_input=True, plan_slots=max(1, base_mcfg.plan_slots))
+        actor_reset_flags = 15131
     vocab = Vocab.load(vocab_path)
     catalog = Catalog.load(catalog_path, vocab)
     tok = Tokenizer(vocab, student_tok_cfg)
 
-    base_mcfg = build(ModelConfig, extra["model_config"])
-    # Superset model: keeps all Ironclad 15131 modules + random_ban_input (for Regent) + seat_symmetry
-    student_mcfg = replace(base_mcfg, seat_symmetry=True, random_ban_input=True, plan_slots=max(1, base_mcfg.plan_slots))
     net = SpireNet(tok.layout, student_mcfg, catalog)
     copied, partial = warm_start_student(net, base_ckpt)
+    reproject_seat_symmetry(net, tok)
     print(f"Warm-started unified student from {base_ckpt.name}: {copied} exact tensors, {partial} zero-extended tensors "
-          f"({sum(p.numel() for p in net.parameters())/1e6:.2f}M params)")
+          f"(seat symmetry re-projected; {sum(p.numel() for p in net.parameters())/1e6:.2f}M params)")
     out_extra = {
         **extra,
         "tokenizer": asdict(student_tok_cfg),
@@ -153,6 +274,7 @@ def build_unified_student(base_ckpt: Path, vocab_path: Path, catalog_path: Path,
         "catalog": str(catalog_path.resolve()),
         "vocab_hash": int(vocab.hash),
         "catalog_hash": int(catalog.hash),
+        "actor_reset_flags": actor_reset_flags,
         "stage": "distill_multichar_stage1",
     }
     return net.to(torch.device(device)), tok, out_extra
@@ -164,8 +286,10 @@ def to_device(batch: dict[str, Any], dev: torch.device) -> dict[str, Any]:
 
 def distill_step(student: SpireNet, opt: torch.optim.Optimizer, s_batch: dict[str, Any],
                  t_logits: torch.Tensor, t_value: torch.Tensor, t_vlogits: torch.Tensor,
-                 t_pwin: torch.Tensor, *, temperature: float = 1.0,
-                 lam_kl: float = 1.0, lam_v_hl: float = 0.5, lam_v: float = 0.5, lam_pwin: float = 0.1) -> dict[str, float]:
+                 t_pwin: torch.Tensor, t_floors: torch.Tensor, t_hp: torch.Tensor, *,
+                 temperature: float = 1.0, lam_kl: float = 1.0, lam_v_hl: float = 0.5,
+                 lam_v: float = 0.5, lam_pwin: float = 0.1,
+                 lam_floors: float = 0.1, lam_hp: float = 0.1) -> dict[str, float]:
     opt.zero_grad(set_to_none=True)
     with torch.amp.autocast("cuda", dtype=torch.bfloat16) if next(student.parameters()).is_cuda else torch.enable_grad():
         out = student(s_batch)
@@ -173,6 +297,8 @@ def distill_step(student: SpireNet, opt: torch.optim.Optimizer, s_batch: dict[st
     s_value = out["value"].float()
     s_vlogits = out["value_logits"].float()
     s_pwin = out["pwin_logit"].float()
+    s_floors = out["floors_pred"].float()
+    s_hp = out["hp_pred"].float()
 
     # Temperature-scaled KL on legal actions via spire.kickstart.kick_terms
     kl, dv2, agree = kick_terms(s_logits / temperature, s_value, t_logits.float() / temperature, t_value.float())
@@ -184,10 +310,19 @@ def distill_step(student: SpireNet, opt: torch.optim.Optimizer, s_batch: dict[st
     log_pt = F.log_softmax(t_vlogits.float(), dim=-1)
     hl_kl = (log_pt.exp() * (log_pt - log_ps)).sum(-1).mean()
 
-    # Win-probability auxiliary logit BCE against teacher probability
+    # Auxiliary heads: match Stage-2 PPO's aux_win / aux_floors / aux_hp so trunk receives calibrated gradients
     pwin_loss = F.binary_cross_entropy_with_logits(s_pwin, torch.sigmoid(t_pwin.float()))
+    floors_mse = F.mse_loss(s_floors, t_floors.float())
+    hp_mse = F.mse_loss(s_hp, t_hp.float())
 
-    loss = lam_kl * kl_loss + lam_v_hl * hl_kl + lam_v * v_mse + lam_pwin * pwin_loss
+    loss = (
+        lam_kl * kl_loss
+        + lam_v_hl * hl_kl
+        + lam_v * v_mse
+        + lam_pwin * pwin_loss
+        + lam_floors * floors_mse
+        + lam_hp * hp_mse
+    )
     loss.backward()
     torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
     opt.step()
@@ -197,6 +332,8 @@ def distill_step(student: SpireNet, opt: torch.optim.Optimizer, s_batch: dict[st
         "hl_kl": float(hl_kl.item()),
         "v_mse": float(v_mse.item()),
         "pwin": float(pwin_loss.item()),
+        "floors_mse": float(floors_mse.item()),
+        "hp_mse": float(hp_mse.item()),
         "agree": float(agree.float().mean().item()),
     }
 
@@ -216,7 +353,8 @@ def load_teachers(ckpt_dir: Path, vocab: Path, catalog: Path, device: str, chars
 def run_smoke_frames(args: argparse.Namespace) -> int:
     dev = torch.device(args.device)
     student, s_tok, s_extra = build_unified_student(
-        args.ckpt_dir / DEFAULT_TEACHERS_V01111["IRONCLAD"][0], args.vocab, args.catalog, args.device
+        args.ckpt_dir / DEFAULT_TEACHERS_V01111["IRONCLAD"][0], args.vocab, args.catalog, args.device,
+        config_path=args.config,
     )
     # Test trimming + teacher loading for IRONCLAD (27), DEFECT (21), AND SILENT (20) on real frames!
     teachers = load_teachers(args.ckpt_dir, args.vocab, args.catalog, args.device, ["IRONCLAD", "DEFECT", "SILENT"])
@@ -233,16 +371,16 @@ def run_smoke_frames(args: argparse.Namespace) -> int:
             payloads.append((p, f))
     print(f"Loaded {len(payloads)} real OBS frames for smoke distillation")
 
-    # Verify trailer trimming produces valid frames accepted by each older teacher's tokenizer!
+    # Verify trailer trimming + base-table sanitization produces valid frames accepted by each teacher!
     sample_p, sample_f = payloads[0]
     for ch in ("IRONCLAD", "DEFECT", "SILENT"):
         t = teachers[ch]
-        tp = trim_frame_payload(sample_p, t["ntabs"], sample_f)
+        tp = sanitize_frame_payload(sample_p, t["ntabs"], t["rflags"], sample_f)
         tf = parse_frame(tp)
         tb = t["tok"].collate([t["tok"].encode(tf)])
         with torch.inference_mode():
             to = t["net"](to_device(tb, dev))
-        print(f"  trim check {ch:8s}: ntabs={t['ntabs']} bytes={len(tp)} ok=True logits={tuple(to['logits'].shape)}")
+        print(f"  trim check {ch:8s}: ntabs={t['ntabs']} rflags={t['rflags']} bytes={len(tp)} ok=True logits={tuple(to['logits'].shape)}")
 
     # Run N distillation steps against IRONCLAD teacher on GPU
     t_ic = teachers["IRONCLAD"]
@@ -253,7 +391,7 @@ def run_smoke_frames(args: argparse.Namespace) -> int:
     with torch.inference_mode(), (torch.amp.autocast("cuda", dtype=torch.bfloat16) if dev.type == "cuda" else torch.enable_grad()):
         t_out = t_ic["net"](t_batch)
 
-    opt = torch.optim.AdamW(student.parameters(), lr=args.lr, fused=(dev.type == "cuda"))
+    opt = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=args.weight_decay, fused=(dev.type == "cuda"))
     student.train()
     t0 = time.perf_counter()
     metrics = {}
@@ -262,11 +400,13 @@ def run_smoke_frames(args: argparse.Namespace) -> int:
             student, opt, s_batch,
             t_out["logits"].detach(), t_out["value"].detach(),
             t_out["value_logits"].detach(), t_out["pwin_logit"].detach(),
+            t_out["floors_pred"].detach(), t_out["hp_pred"].detach(),
             temperature=args.temperature,
         )
         if step == 0 or step == args.steps - 1 or (step + 1) % max(1, args.steps // 5) == 0:
             print(f"  step {step+1:3d}/{args.steps}: loss={metrics['loss']:.4f} kl={metrics['kl']:.4f} "
-                  f"hl_kl={metrics['hl_kl']:.4f} v_mse={metrics['v_mse']:.5f} agree={metrics['agree']*100:.1f}%")
+                  f"hl_kl={metrics['hl_kl']:.4f} v_mse={metrics['v_mse']:.5f} "
+                  f"fl={metrics['floors_mse']:.5f} hp={metrics['hp_mse']:.5f} agree={metrics['agree']*100:.1f}%")
     dt = time.perf_counter() - t0
     print(f"SMOKE DISTILL OK: {args.steps} steps x {len(payloads)} frames in {dt:.2f}s "
           f"({args.steps * len(payloads) / dt:.0f} samples/s)")
@@ -278,7 +418,7 @@ def run_smoke_frames(args: argparse.Namespace) -> int:
             "ema": {k: v.cpu() for k, v in student.state_dict().items()},
             "extra": s_extra,
             "counters": {"version": args.steps, "updates": args.steps, "samples_seen": args.steps * len(payloads)},
-            "config": {"lr": args.lr, "temperature": args.temperature, "stage": "distill_multichar"},
+            "config": {"lr": args.lr, "weight_decay": args.weight_decay, "temperature": args.temperature, "stage": "distill_multichar"},
         }, args.out)
         print(f"Saved checkpoint -> {args.out}")
     return 0
@@ -289,11 +429,12 @@ def run_live_distill(args: argparse.Namespace) -> int:
     dev = torch.device(args.device)
     chars = [c.upper() for c in args.chars.split(",") if c.strip()]
     student, s_tok, s_extra = build_unified_student(
-        args.ckpt_dir / DEFAULT_TEACHERS_V01111["IRONCLAD"][0], args.vocab, args.catalog, args.device
+        args.ckpt_dir / DEFAULT_TEACHERS_V01111["IRONCLAD"][0], args.vocab, args.catalog, args.device,
+        config_path=args.config,
     )
     teachers = load_teachers(args.ckpt_dir, args.vocab, args.catalog, args.device, chars)
     ema_state = {k: v.detach().clone() for k, v in student.state_dict().items()}
-    opt = torch.optim.AdamW(student.parameters(), lr=args.lr, fused=(dev.type == "cuda"))
+    opt = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=args.weight_decay, fused=(dev.type == "cuda"))
 
     start_it = 1
     total_samples = 0
@@ -328,12 +469,22 @@ def run_live_distill(args: argparse.Namespace) -> int:
     # Keep each host slot permanently pinned to its character so batches are ALWAYS balanced!
     host_chars = [chars[i % len(chars)] for i in range(args.hosts)]
     host_s_cycs = [
-        CycleBan(s_tok.vocab, commit_select=False, mask_dominated_potion_discard=True, mask_reward_relic_before_card=True)
+        CycleBan(
+            s_tok.vocab,
+            commit_select=s_tok.config.commit_select,
+            mask_dominated_potion_discard=s_tok.config.mask_dominated_potion_discard,
+            mask_reward_relic_before_card=s_tok.config.mask_reward_relic_before_card,
+        )
         for _ in range(args.hosts)
     ]
     host_t_cycs = [
-        CycleBan(s_tok.vocab, commit_select=False, mask_dominated_potion_discard=True, mask_reward_relic_before_card=True)
-        for _ in range(args.hosts)
+        CycleBan(
+            teachers[host_chars[i]]["tok"].vocab,
+            commit_select=teachers[host_chars[i]]["tok"].config.commit_select,
+            mask_dominated_potion_discard=teachers[host_chars[i]]["tok"].config.mask_dominated_potion_discard,
+            mask_reward_relic_before_card=teachers[host_chars[i]]["tok"].config.mask_reward_relic_before_card,
+        )
+        for i in range(args.hosts)
     ]
     host_steps = [0] * args.hosts
     ep_done = 0
@@ -361,7 +512,7 @@ def run_live_distill(args: argparse.Namespace) -> int:
         frames[i] = f
 
     # Per-character ring replay buffers break temporal correlation and guarantee exact 20% char share
-    replay: dict[str, collections.deque[tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]] = {
+    replay: dict[str, collections.deque[tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]] = {
         ch: collections.deque(maxlen=args.replay_per_char) for ch in chars
     }
     min_lr = args.min_lr if args.min_lr is not None else args.lr * 0.15
@@ -376,24 +527,26 @@ def run_live_distill(args: argparse.Namespace) -> int:
             pg["lr"] = lr
         return lr
 
-    def _sample_balanced(bs: int) -> tuple[list[Any], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[str]]:
+    def _sample_balanced(bs: int) -> tuple[list[Any], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[str]]:
         per_c = bs // len(chars)
         rem = bs - per_c * len(chars)
-        s_list, tl_list, tv_list, tvl_list, tpw_list, ch_list = [], [], [], [], [], []
+        s_list, tl_list, tv_list, tvl_list, tpw_list, tfl_list, thp_list, ch_list = [], [], [], [], [], [], [], []
         for idx_c, ch in enumerate(chars):
             buf = replay[ch]
             if not buf:
                 continue
             want = per_c + (1 if idx_c < rem else 0)
             picks = random.choices(buf, k=want) if len(buf) < want else random.sample(buf, k=want)
-            for s_enc, tl, tv, tvl, tpw in picks:
+            for s_enc, tl, tv, tvl, tpw, tfl, thp in picks:
                 s_list.append(s_enc)
                 tl_list.append(tl)
                 tv_list.append(tv)
                 tvl_list.append(tvl)
                 tpw_list.append(tpw)
+                tfl_list.append(tfl)
+                thp_list.append(thp)
                 ch_list.append(ch)
-        return s_list, tl_list, tv_list, tvl_list, tpw_list, ch_list
+        return s_list, tl_list, tv_list, tvl_list, tpw_list, tfl_list, thp_list, ch_list
 
     try:
         t_start = time.perf_counter()
@@ -424,7 +577,7 @@ def run_live_distill(args: argparse.Namespace) -> int:
                         continue
                     ch = host_chars[i]
                     t_entry = teachers[ch]
-                    tf = parse_frame(trim_frame_payload(f.payload, t_entry["ntabs"], f))
+                    tf = parse_frame(sanitize_frame_payload(f.payload, t_entry["ntabs"], t_entry["rflags"], f))
                     s_enc = s_tok.encode(f)
                     t_enc = t_entry["tok"].encode(tf)
                     s_bans: tuple[int, ...] = ()
@@ -448,6 +601,8 @@ def run_live_distill(args: argparse.Namespace) -> int:
                             tv_all = to["value"].float().cpu()
                             tvl_all = to["value_logits"].float().cpu()
                             tpw_all = to["pwin_logit"].float().cpu()
+                            tfl_all = to["floors_pred"].float().cpu()
+                            thp_all = to["hp_pred"].float().cpu()
                             for k, (i, f, tf, s_enc, t_enc, s_bans) in enumerate(items):
                                 replay[ch].append((
                                     s_enc,
@@ -455,6 +610,8 @@ def run_live_distill(args: argparse.Namespace) -> int:
                                     tv_all[k].clone(),
                                     tvl_all[k].clone(),
                                     tpw_all[k].clone(),
+                                    tfl_all[k].clone(),
+                                    thp_all[k].clone(),
                                 ))
                                 collected += 1
                                 total_samples += 1
@@ -516,7 +673,7 @@ def run_live_distill(args: argparse.Namespace) -> int:
             m_last: dict[str, float] = {}
             per_char_agree_str = ""
             for gs in range(grad_steps):
-                buf_s, buf_tl, buf_tv, buf_tvl, buf_tpw, buf_ch = _sample_balanced(args.batch_size)
+                buf_s, buf_tl, buf_tv, buf_tvl, buf_tpw, buf_tfl, buf_thp, buf_ch = _sample_balanced(args.batch_size)
                 s_batch = to_device(s_tok.collate(buf_s), dev)
                 A = s_batch["act_mask"].shape[1]
                 t_logits = torch.full((len(buf_tl), A), -1e9, device=dev, dtype=torch.float32)
@@ -525,9 +682,11 @@ def run_live_distill(args: argparse.Namespace) -> int:
                 t_value = torch.stack(buf_tv).to(dev)
                 t_vlogits = torch.stack(buf_tvl).to(dev)
                 t_pwin = torch.stack(buf_tpw).to(dev)
+                t_floors = torch.stack(buf_tfl).to(dev)
+                t_hp = torch.stack(buf_thp).to(dev)
 
                 m_last = distill_step(student, opt, s_batch, t_logits, t_value, t_vlogits, t_pwin,
-                                      temperature=args.temperature)
+                                      t_floors, t_hp, temperature=args.temperature)
                 # Track per-character argmax agreement on the last grad step when logging
                 if gs == grad_steps - 1 and (it == 1 or it % args.log_every == 0 or it == args.iters):
                     with torch.inference_mode():
@@ -586,7 +745,7 @@ def _save_ckpt(path: Path, student: SpireNet, ema_state: dict[str, torch.Tensor]
         "optimizer": opt.state_dict(),
         "extra": extra,
         "counters": {"version": it, "updates": it, "samples_seen": total},
-        "config": {"lr": args.lr, "weight_decay": 0.01, "temperature": args.temperature, "stage": "distill_multichar"},
+        "config": {"lr": args.lr, "weight_decay": args.weight_decay, "temperature": args.temperature, "stage": "distill_multichar"},
     }, tmp)
     os.replace(tmp, path)
 
@@ -596,6 +755,7 @@ def main() -> int:
     ap.add_argument("--ckpt-dir", type=Path, default=ROOT / "checkpoints" / "v01111")
     ap.add_argument("--vocab", type=Path, default=ROOT / "host" / "vocab" / "vocab.json")
     ap.add_argument("--catalog", type=Path, default=ROOT / "host" / "vocab" / "catalog.json")
+    ap.add_argument("--config", type=Path, default=None, help="Optional spire.train run JSON config to align student tokenizer and model_config")
     ap.add_argument("--out", type=Path, default=ROOT / "checkpoints" / "coop" / "unified_stage1.pt")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--chars", default="IRONCLAD,SILENT,DEFECT,REGENT,NECROBINDER")
@@ -607,6 +767,7 @@ def main() -> int:
     ap.add_argument("--grad-steps", type=int, default=1, help="Balanced replay gradient steps per iter")
     ap.add_argument("--replay-per-char", type=int, default=3000)
     ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--min-lr", type=float, default=None)
     ap.add_argument("--warmup", type=int, default=40)
     ap.add_argument("--temperature", type=float, default=1.0)

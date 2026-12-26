@@ -7,7 +7,7 @@ and writes via Learner.save() so spire.train --resume --resume-from loads cleanl
 from __future__ import annotations
 
 import argparse
-import json
+from dataclasses import asdict
 import sys
 from pathlib import Path
 
@@ -17,9 +17,9 @@ sys.path.insert(0, str(ROOT / "py"))
 import torch
 
 from spire.learner import Learner
-from spire.model import ModelConfig, SpireNet
-from spire.tokenize import Tokenizer, TokenizerConfig
-from spire.train import build, load_config
+from spire.model import SpireNet, model_config_dict
+from spire.tokenize import Tokenizer
+from spire.train import load_config
 from spire.vocab import Catalog, Vocab
 
 
@@ -32,12 +32,14 @@ def main() -> int:
     args = ap.parse_args()
 
     cfg = load_config(args.config)
-    vocab = Vocab.load(ROOT / "host" / "vocab" / "vocab.json")
-    catalog = Catalog.load(ROOT / "host" / "vocab" / "catalog.json", vocab)
+    vocab_path = ROOT / "host" / "vocab" / "vocab.json"
+    catalog_path = ROOT / "host" / "vocab" / "catalog.json"
+    vocab = Vocab.load(vocab_path)
+    catalog = Catalog.load(catalog_path, vocab)
     tok = Tokenizer(vocab, cfg.tokenizer)
 
     src_ck = torch.load(args.src, map_location="cpu", weights_only=True)
-    mcfg = build(ModelConfig, src_ck["extra"]["model_config"])
+    mcfg = cfg.model.config()
     model = SpireNet(tok.layout, mcfg, catalog)
     weights = src_ck.get("ema") or src_ck["model"]
     missing, unexpected = model.load_state_dict(weights, strict=False)
@@ -46,8 +48,18 @@ def main() -> int:
 
     learner = Learner(model, tok, cfg.ppo, device=args.device, fast=False, graphs=False, compile_model=False)
     learner.ema.load_state_dict(weights, strict=True)
+    out_extra = {
+        **dict(src_ck.get("extra") or {}),
+        "tokenizer": asdict(cfg.tokenizer),
+        "model_config": model_config_dict(mcfg),
+        "vocab": str(vocab_path.resolve()),
+        "catalog": str(catalog_path.resolve()),
+        "vocab_hash": int(vocab.hash),
+        "catalog_hash": int(catalog.hash),
+        "actor_reset_flags": int(cfg.actor.reset_flags),
+    }
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    learner.save(args.out, extra=src_ck["extra"])
+    learner.save(args.out, extra=out_extra)
     print(f"Prepared native spire.train seed checkpoint -> {args.out} (from {args.src.name})")
     return 0
 

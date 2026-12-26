@@ -66,6 +66,8 @@ public static class LiveFrameAdapter
     private static ObsEncoder? _encoder;
     private static RunState? _cachedRun;
     private static RunContext? _cachedCtx;
+    private static FieldInfo? _seatMapOpenField;
+    private static FieldInfo? _seatFlagsField;
     private static int _episodeSeq = 1;
     private static int _stepSeq;
     private static string? _lastDiag;
@@ -164,6 +166,7 @@ public static class LiveFrameAdapter
         var cm = CombatManager.Instance;
         if (cm != null && cm.IsInProgress && run.CurrentRoom is CombatRoom)
         {
+            SyncRunContextState(ctx, run, localSeat, mapOpen: false, inCombat: true);
             return CaptureCombat(encoder, ctx, cm, rm!, run, localPlayer, localSeat);
         }
 
@@ -171,6 +174,7 @@ public static class LiveFrameAdapter
         var screen = ActiveScreenContext.Instance?.GetCurrentScreen();
         if (screen is NMapScreen mapScreen && mapScreen.IsTravelEnabled && !mapScreen.IsTraveling)
         {
+            SyncRunContextState(ctx, run, localSeat, mapOpen: true, inCombat: false);
             return CaptureMap(encoder, ctx, run, mapScreen, localPlayer, localSeat);
         }
 
@@ -600,6 +604,81 @@ public static class LiveFrameAdapter
         _episodeSeq++;
         _stepSeq = 0;
         return ctx;
+    }
+
+    private static void SyncRunContextState(RunContext ctx, RunState run, int localSeat, bool mapOpen, bool inCombat)
+    {
+        // Populate public win-history counters from RunState.MapPointHistory using the exact
+        // algorithm from SpireHost.Driver.RunDriver.PopulateCounters (read-only).
+        var counters = ctx.Counters;
+        counters.CombatsWon = 0;
+        counters.ElitesWon = 0;
+        counters.BossesWon = 0;
+        counters.LastWonRoomType = -1;
+        counters.LastWonTotalFloor = -1;
+
+        var history = run.MapPointHistory;
+        if (history != null)
+        {
+            var won = new List<(RoomType Type, int Floor)>();
+            var floor = 0;
+            foreach (var act in history)
+            {
+                if (act == null) continue;
+                foreach (var entry in act)
+                {
+                    floor++;
+                    if (entry?.Rooms == null) continue;
+                    foreach (var r in entry.Rooms)
+                    {
+                        if (r.RoomType == RoomType.Monster || r.RoomType == RoomType.Elite || r.RoomType == RoomType.Boss)
+                        {
+                            won.Add((r.RoomType, floor));
+                        }
+                    }
+                }
+            }
+            if (inCombat && won.Count > 0)
+            {
+                won.RemoveAt(won.Count - 1);
+            }
+            if (won.Count > 0)
+            {
+                foreach (var (type, _) in won)
+                {
+                    counters.CombatsWon++;
+                    if (type == RoomType.Elite) counters.ElitesWon++;
+                    else if (type == RoomType.Boss) counters.BossesWon++;
+                }
+                var last = won[^1];
+                counters.LastWonRoomType = (int)last.Type;
+                counters.LastWonTotalFloor = last.Floor;
+            }
+        }
+
+        // Sync co-op per-seat public status bits (GLOBAL[52..59]) from live MapSelectionSynchronizer.
+        if (run.Players.Count > 1)
+        {
+            _seatMapOpenField ??= typeof(RunContext).GetField("_seatMapOpen", BindingFlags.Instance | BindingFlags.NonPublic);
+            _seatFlagsField ??= typeof(RunContext).GetField("_seatFlags", BindingFlags.Instance | BindingFlags.NonPublic);
+            var seatMapOpen = _seatMapOpenField?.GetValue(ctx) as bool[];
+            var seatFlags = _seatFlagsField?.GetValue(ctx) as int[];
+            var sync = RunManager.Instance?.MapSelectionSynchronizer;
+            var count = Math.Min(run.Players.Count, seatFlags?.Length ?? 0);
+            for (var s = 0; s < count; s++)
+            {
+                var hasVote = sync?.GetVote(run.Players[s]) != null;
+                if (seatMapOpen != null && s < seatMapOpen.Length)
+                {
+                    seatMapOpen[s] = (s == localSeat && mapOpen) || hasVote;
+                }
+                if (seatFlags != null)
+                {
+                    const int votedMapBit = (int)SeatStatus.VotedMap;
+                    seatFlags[s] = hasVote ? (seatFlags[s] | votedMapBit) : (seatFlags[s] & ~votedMapBit);
+                }
+            }
+        }
     }
 
     private static void SetField(object target, string name, object value)

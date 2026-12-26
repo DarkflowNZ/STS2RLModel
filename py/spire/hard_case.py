@@ -118,6 +118,10 @@ class HardCaseConfig:
     rare_fork_max_replays: int | None = None  # optional override for rare_fork max replays (None -> max_replays)
     rare_window: int = 500  # per-act sliding window of recent normal snapshots for prevalence & score quantile
     rare_min_samples: int = 20  # min per-act normal snapshots before rare-fork admission activates
+    failure_stratified: bool = False  # True: weight fork sampling & eviction by empirical loss floor stratum
+    failure_window: int = 500  # sliding window of recent normal-episode losses for failure stratification
+    failure_stratum_width: int = 6  # floor width per stratum (e.g. 6 floors)
+    failure_min_samples: int = 20  # min normal losses before stratification activates
     fork_actors: int = 0  # 0 = all actors fork-capable; >0 = only slots [0, fork_actors) use --search/forks, rest use plain host + seed_replay
     fork_actor_p_hard: float = -1.0  # optional explicit fork-replay prob on fork actors when fork_actors > 0 (<0 = auto min(0.70, p_fork_total/frac))
     host_config: str = ""  # optional --search host launch spec for midrun_fork / mixed
@@ -172,6 +176,9 @@ class HardCaseConfig:
             ("rare_fork_bank_size", 1),
             ("rare_window", 1),
             ("rare_min_samples", 1),
+            ("failure_window", 1),
+            ("failure_stratum_width", 1),
+            ("failure_min_samples", 1),
             ("fork_actors", 0),
         ):
             v = getattr(self, name)
@@ -185,6 +192,10 @@ class HardCaseConfig:
                 f"hard_case.fork_actors ({self.fork_actors}) requires mode in ('midrun_fork', 'mixed'), got {self.mode!r}"
         assert self.rare_min_samples <= self.rare_window, \
             f"hard_case.rare_min_samples ({self.rare_min_samples}) > rare_window ({self.rare_window})"
+        assert isinstance(self.failure_stratified, bool), \
+            f"hard_case.failure_stratified {self.failure_stratified!r}"
+        assert self.failure_min_samples <= self.failure_window, \
+            f"hard_case.failure_min_samples ({self.failure_min_samples}) > failure_window ({self.failure_window})"
         if self.rare_fork_max_replays is not None:
             assert (isinstance(self.rare_fork_max_replays, int)
                     and not isinstance(self.rare_fork_max_replays, bool)
@@ -306,6 +317,7 @@ class HardCaseConfig:
             rare_fork_prob=0.0,
             rare_fork_top_frac=0.0,
             rare_fork_max_replays=None,
+            failure_stratified=False,
             fork_actors=0,
             fork_actor_p_hard=-1.0,
             host_config="",
@@ -553,6 +565,64 @@ class RarityTracker:
         return sc, thr, is_rare
 
 
+class FailureStratumTracker:
+    """Sliding-window tracker of normal-episode loss floors grouped into fixed-width strata.
+
+    Weights mid-run fork snapshot sampling and eviction proportionally to empirical failure density
+    in the snapshot's stratum ``s`` and the immediately following stratum ``s + 1`` (where runs
+    restarted at ``fork_floor`` next fight). Returns uniform weight ``1.0`` before ``min_samples``.
+    """
+
+    def __init__(self, *, window: int = 500, stratum_width: int = 6, min_samples: int = 20) -> None:
+        assert isinstance(window, int) and not isinstance(window, bool) and window >= 1, window
+        assert isinstance(stratum_width, int) and not isinstance(stratum_width, bool) and stratum_width >= 1, \
+            stratum_width
+        assert isinstance(min_samples, int) and not isinstance(min_samples, bool) and 1 <= min_samples <= window, \
+            (min_samples, window)
+        self.window = window
+        self.stratum_width = stratum_width
+        self.min_samples = min_samples
+        self._window: deque[int] = deque()
+        self._counts: dict[int, int] = {}
+
+    @property
+    def count(self) -> int:
+        return len(self._window)
+
+    @property
+    def ready(self) -> bool:
+        return len(self._window) >= self.min_samples
+
+    def stratum_of(self, floor: int) -> int:
+        return max(0, int(floor)) // self.stratum_width
+
+    def record_loss(self, floor: int) -> int:
+        s = self.stratum_of(floor)
+        self._window.append(s)
+        self._counts[s] = self._counts.get(s, 0) + 1
+        if len(self._window) > self.window:
+            old = self._window.popleft()
+            v = self._counts[old] - 1
+            if v <= 0:
+                del self._counts[old]
+            else:
+                self._counts[old] = v
+        return s
+
+    def weight_for_floor(self, fork_floor: int) -> float:
+        if not self.ready:
+            return 1.0
+        s = self.stratum_of(fork_floor)
+        n = len(self._window)
+        return (self._counts.get(s, 0) + 0.5 * self._counts.get(s + 1, 0) + 1.0) / (n + 2.0)
+
+    def distribution(self) -> dict[int, float]:
+        n = len(self._window)
+        if n == 0:
+            return {}
+        return {s: round(c / n, 4) for s, c in sorted(self._counts.items())}
+
+
 # =========================================================================== lost-seed pool
 
 
@@ -681,6 +751,7 @@ class ForkSnapshotBank:
         exclude: frozenset[str] = frozenset(),
         max_size: int | None = None,
         max_replays: int | None = None,
+        failure_tracker: FailureStratumTracker | None = None,
     ) -> None:
         self.cfg = cfg
         self.max_size: int = cfg.fork_bank_size if max_size is None else int(max_size)
@@ -688,6 +759,7 @@ class ForkSnapshotBank:
         self.max_replays: int = cfg.max_replays if max_replays is None else int(max_replays)
         assert self.max_replays >= 1, self.max_replays
         self.exclude: frozenset[str] = frozenset(_canon_seed(s) for s in exclude if s)
+        self.failure_tracker = failure_tracker
         self._entries: list[ForkBankEntry] = []
         self._seq: int = 0
         # Interval counters
@@ -736,7 +808,17 @@ class ForkSnapshotBank:
             candidates = [i for i, e in enumerate(self._entries) if not e.forking]
             if not candidates:
                 break
-            victim_i = min(candidates, key=lambda i: (-self._entries[i].replays, self._entries[i].seq))
+            if self.failure_tracker is not None and self.failure_tracker.ready:
+                victim_i = min(
+                    candidates,
+                    key=lambda i: (
+                        self.failure_tracker.weight_for_floor(self._entries[i].fork_floor),
+                        -self._entries[i].replays,
+                        self._entries[i].seq,
+                    ),
+                )
+            else:
+                victim_i = min(candidates, key=lambda i: (-self._entries[i].replays, self._entries[i].seq))
             evicted.append(self._entries.pop(victim_i).slot_idx)
             self.evicted_capacity += 1
         return True, evicted
@@ -775,7 +857,15 @@ class ForkSnapshotBank:
         avail = [i for i, e in enumerate(self._entries) if not e.forking]
         if not avail:
             return None, False, stale
-        pick_i = avail[int(rng.integers(len(avail)))]
+        if self.failure_tracker is not None and self.failure_tracker.ready and len(avail) > 1:
+            weights = np.array(
+                [self.failure_tracker.weight_for_floor(self._entries[i].fork_floor) for i in avail],
+                dtype=np.float64,
+            )
+            probs = weights / weights.sum()
+            pick_i = avail[int(rng.choice(len(avail), p=probs))]
+        else:
+            pick_i = avail[int(rng.integers(len(avail)))]
         entry = self._entries[pick_i]
         assert not entry.seed or entry.seed not in self.exclude, \
             f"eval-panel seed {entry.seed!r} leaked into ForkSnapshotBank"

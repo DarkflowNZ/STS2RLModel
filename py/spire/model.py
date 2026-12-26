@@ -54,6 +54,7 @@ from .relic_mech import MechSlots, RelicMech, build_mech_shared, build_orb_type_
 from .rules import removal_terms
 from .structured_obs import StructuredObsModule
 from .tactical_mech import TacticalMech
+from .schema import G
 from .vocab import Catalog
 
 OUTPUT_KEYS = ("logits", "value", "pwin_logit", "floors_pred", "hp_pred")
@@ -146,6 +147,8 @@ class ModelConfig:
     """Zero-init pure-Python Crystal Sphere geometric mechanism module (False = off, omitted from model_config_dict)."""
     class_deck_mech: bool = False
     """Zero-init pure-Python Class & Deck mechanism module (False = off, omitted from model_config_dict)."""
+    fight_win_head: bool = False
+    """Zero-init per-combat win prediction auxiliary head (False = off, omitted from model_config_dict)."""
 
     def __post_init__(self) -> None:
         if isinstance(self.critic, Mapping):  # ModelConfig(**asdict(...)) round trip (checkpoints, kickstart)
@@ -169,6 +172,7 @@ class ModelConfig:
         assert isinstance(self.fool_mech, bool), f"fool_mech {self.fool_mech!r}: bool"
         assert isinstance(self.crystal_mech, bool), f"crystal_mech {self.crystal_mech!r}: bool"
         assert isinstance(self.class_deck_mech, bool), f"class_deck_mech {self.class_deck_mech!r}: bool"
+        assert isinstance(self.fight_win_head, bool), f"fight_win_head {self.fight_win_head!r}: bool"
 
     def to_dict(self) -> dict[str, Any]:
         return model_config_dict(self)
@@ -209,6 +213,8 @@ def model_config_dict(config: ModelConfig) -> dict[str, Any]:
         del d["crystal_mech"]
     if not config.class_deck_mech:
         del d["class_deck_mech"]
+    if not config.fight_win_head:
+        del d["fight_win_head"]
     return d
 
 
@@ -625,6 +631,19 @@ class SpireNet(nn.Module):
                     c2e[vid] = real_slot % config.char_experts
                     real_slot += 1
         self.register_buffer("_char_to_expert", c2e, persistent=False)
+        dec_acting_seat_col = -1
+        for col_idx, id_spec in enumerate(layout.specs[Ent.DECISION].ids):
+            if id_spec.src == G.ACTING_SEAT:
+                dec_acting_seat_col = col_idx
+                break
+        assert dec_acting_seat_col >= 0, "Ent.DECISION layout is missing G.ACTING_SEAT"
+        self._decision_acting_seat_col = dec_acting_seat_col
+        self.fight_win_head: nn.Linear | None = None
+        if config.fight_win_head:
+            with torch.random.fork_rng(devices=[]):
+                self.fight_win_head = nn.Linear(d, 1)
+                nn.init.zeros_(self.fight_win_head.weight)
+                nn.init.zeros_(self.fight_win_head.bias)
 
     def reset_parameters(self) -> None:
         std = self.config.init_std
@@ -668,6 +687,9 @@ class SpireNet(nn.Module):
             self.crystal_mech.reset_deterministic(self.config.init_std)
         if self.class_deck_mech is not None:
             self.class_deck_mech.reset_deterministic(self.config.init_std)
+        if getattr(self, "fight_win_head", None) is not None:
+            nn.init.zeros_(self.fight_win_head.weight)
+            nn.init.zeros_(self.fight_win_head.bias)
 
     @property
     def n_params(self) -> int:
@@ -735,6 +757,12 @@ class SpireNet(nn.Module):
         # 1. entity embedding (unpadded rows), scattered into the padded layout: rows 0..N-1, zero
         #    row N ("none"), sink row N+1 for capacity padding (dropped)
         types, dest = batch["types"], batch["dest"]
+        dec_acting_seat: Tensor | None = None
+        if self.config.char_experts > 0:
+            is_dec = (types == int(Ent.DECISION)) & (dest < BT)
+            dec_b = torch.where(is_dec, dest // T, B)
+            dec_vals = torch.where(is_dec, batch["raw"][:, self._decision_acting_seat_col].long() + 1, 0)
+            dec_acting_seat = dec_vals.new_zeros(B + 1).index_add(0, dec_b, dec_vals)[:B] - 1
         dec_types = (
             types.masked_fill(types >= int(Ent.STRUCT_REF), 0)
             if (self.structured_obs is not None or self.public_inputs_v2 is not None)
@@ -1019,11 +1047,15 @@ class SpireNet(nn.Module):
             assert glob_tok_idx is not None
             h = h.reshape(BT, d).index_add(0, glob_tok_idx, pre_global_delta).view(B, T, d)
         attn_mask = tok_mask[:, None, None, :]
-        char_id = (
-            self._char_to_expert[cond[:, 2].clamp(0, self._char_to_expert.shape[0] - 1)]
-            if self.config.char_experts > 0
-            else None
-        )
+        if self.config.char_experts > 0:
+            assert dec_acting_seat is not None
+            use_acting = (cond[:, 1] > 1) & (dec_acting_seat >= 0) & (dec_acting_seat < 4)
+            slot = torch.where(use_acting, dec_acting_seat, torch.zeros_like(dec_acting_seat))
+            acting_char = cond[torch.arange(B, device=cond.device), 2 + slot]
+            raw_char = torch.where(acting_char > 0, acting_char, cond[:, 2])
+            char_id = self._char_to_expert[raw_char.clamp(0, self._char_to_expert.shape[0] - 1)]
+        else:
+            char_id = None
         for blk in self.blocks:
             h = blk(h, attn_mask, c, char_id) if char_id is not None else blk(h, attn_mask, c)
         h = self.out_norm(h)
@@ -1068,8 +1100,11 @@ class SpireNet(nn.Module):
         # 6. heads on the global token
         g = h[:, 0]
         aux = self.aux_head(g).float()
-        return {"logits": logits, **self._value_outputs(g),
-                "pwin_logit": aux[:, 0], "floors_pred": aux[:, 1], "hp_pred": aux[:, 2]}, h, c
+        out_d = {"logits": logits, **self._value_outputs(g),
+                 "pwin_logit": aux[:, 0], "floors_pred": aux[:, 1], "hp_pred": aux[:, 2]}
+        if self.fight_win_head is not None:
+            out_d["fight_win_logit"] = self.fight_win_head(g).squeeze(-1).float()
+        return out_d, h, c
 
     def _value_outputs(self, g: Tensor) -> dict[str, Tensor]:
         if self.val_dist is None:
@@ -1091,9 +1126,12 @@ class SpireNet(nn.Module):
         legal = keep if self.rules_mode == "free" else keep & ((only >= 0) | rule)
         score = self.act_score(a).view(B, A).float()
         aux = self.aux_head(g).float()
-        return {"logits": score.masked_fill(~legal, float("-inf")), **self._value_outputs(g),
-                "pwin_logit": aux[:, 0], "floors_pred": aux[:, 1], "hp_pred": aux[:, 2],
-                **removal_terms(score, keep, rule)}
+        out_d = {"logits": score.masked_fill(~legal, float("-inf")), **self._value_outputs(g),
+                 "pwin_logit": aux[:, 0], "floors_pred": aux[:, 1], "hp_pred": aux[:, 2],
+                 **removal_terms(score, keep, rule)}
+        if self.fight_win_head is not None:
+            out_d["fight_win_logit"] = self.fight_win_head(g).squeeze(-1).float()
+        return out_d
 
 
 # =========================================================================== CUDA-graph inference

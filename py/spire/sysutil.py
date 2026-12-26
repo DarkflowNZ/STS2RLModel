@@ -236,3 +236,15 @@ def gc_policy() -> GcPolicy:
     if _GC_POLICY is None:
         _GC_POLICY = GcPolicy(os.environ.get("SPIRE_GC_POLICY", "freeze"))
     return _GC_POLICY
+
+
+def trim_process_memory() -> bool:
+    """Run a full Python GC cycle and (on Linux/glibc) call ``malloc_trim(0)`` to release fragmented pages."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+            return True
+        except Exception:
+            return False
+    return False

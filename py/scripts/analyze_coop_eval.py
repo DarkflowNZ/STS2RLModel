@@ -1,0 +1,248 @@
+"""Failure, survival-funnel, and fight_win_head calibration analyzer for eval_coop_suite reports.
+
+Usage:
+    python scripts/analyze_coop_eval.py ../checkpoints/coop/v3_moe8_v1074_baseline.json
+    python scripts/analyze_coop_eval.py candidate.json --baseline baseline.json
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+from typing import Any
+
+ALL_CHARS = ("IRONCLAD", "SILENT", "DEFECT", "REGENT", "NECROBINDER")
+
+
+def _group_label(party_name: str) -> str:
+    n = len([p for p in str(party_name).split("+") if p])
+    return f"{n}p"
+
+
+def act_survival_funnel(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Compute Act 1/2/3/4 reach rates and win rate by seat count (1p, 2p, 3p, 4p)."""
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for r in report.get("results") or []:
+        grp = _group_label(str(r.get("party", "")))
+        buckets.setdefault(grp, []).extend(r.get("per_seed") or [])
+    out: dict[str, dict[str, Any]] = {}
+    for grp, seeds in sorted(buckets.items()):
+        n = len(seeds)
+        if n == 0:
+            continue
+        wins = sum(1 for s in seeds if s.get("win"))
+        out[grp] = {
+            "games": n,
+            "wins": wins,
+            "win_rate": round(wins / n, 4),
+            "reach_act1": round(sum(1 for s in seeds if int(s.get("act", 1)) >= 1) / n, 4),
+            "reach_act2": round(sum(1 for s in seeds if int(s.get("act", 1)) >= 2) / n, 4),
+            "reach_act3": round(sum(1 for s in seeds if int(s.get("act", 1)) >= 3) / n, 4),
+            "reach_act4": round(sum(1 for s in seeds if int(s.get("act", 1)) >= 4) / n, 4),
+        }
+    return out
+
+
+def character_marginals(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Aggregate win rates for every character across solo and co-op parties."""
+    stats: dict[str, dict[str, int]] = {}
+    for r in report.get("results") or []:
+        members = [p for p in str(r.get("party", "")).split("+") if p]
+        is_solo = len(members) == 1
+        wins = int(r.get("wins", 0))
+        games = int(r.get("games", 0))
+        for ch in set(members):
+            b = stats.setdefault(ch, {"solo_w": 0, "solo_g": 0, "coop_w": 0, "coop_g": 0})
+            if is_solo:
+                b["solo_w"] += wins
+                b["solo_g"] += games
+            else:
+                b["coop_w"] += wins
+                b["coop_g"] += games
+    out: dict[str, dict[str, Any]] = {}
+    ordered = [c for c in ALL_CHARS if c in stats] + sorted(c for c in stats if c not in ALL_CHARS)
+    for ch in ordered:
+        b = stats[ch]
+        tg = b["solo_g"] + b["coop_g"]
+        tw = b["solo_w"] + b["coop_w"]
+        out[ch] = {
+            "solo_games": b["solo_g"],
+            "solo_wins": b["solo_w"],
+            "solo_wr": round(b["solo_w"] / b["solo_g"], 4) if b["solo_g"] else None,
+            "coop_games": b["coop_g"],
+            "coop_wins": b["coop_w"],
+            "coop_wr": round(b["coop_w"] / b["coop_g"], 4) if b["coop_g"] else None,
+            "all_games": tg,
+            "all_wr": round(tw / tg, 4) if tg else None,
+        }
+    return out
+
+
+def death_hotspots(report: dict[str, Any], top_k: int = 5) -> dict[str, Any]:
+    """Identify boss-floor death concentrations overall and by seat count."""
+    def _bucket(seeds: list[dict[str, Any]]) -> dict[str, Any]:
+        losses = [s for s in seeds if not s.get("win")]
+        counts = Counter(int(s.get("floor", 0)) for s in losses)
+        n = len(losses)
+        a1_boss = sum(counts.get(f, 0) for f in (16, 17))
+        a2_boss = sum(counts.get(f, 0) for f in (31, 32, 33))
+        a3_boss = sum(counts.get(f, 0) for f in (45, 46))
+        return {
+            "losses": n,
+            "act1_boss": a1_boss,
+            "act2_boss": a2_boss,
+            "act3_double_boss": a3_boss,
+            "top_floors": [[fl, c] for fl, c in counts.most_common(top_k)],
+        }
+
+    all_seeds: list[dict[str, Any]] = []
+    by_grp_raw: dict[str, list[dict[str, Any]]] = {}
+    for r in report.get("results") or []:
+        grp = _group_label(str(r.get("party", "")))
+        seeds = r.get("per_seed") or []
+        all_seeds.extend(seeds)
+        by_grp_raw.setdefault(grp, []).extend(seeds)
+    return {
+        "overall": _bucket(all_seeds),
+        "by_group": {g: _bucket(s) for g, s in sorted(by_grp_raw.items())},
+    }
+
+
+def step_summary(report: dict[str, Any]) -> dict[str, Any]:
+    """Summarize episode steps on wins vs. losses and truncation counts."""
+    seeds = [s for r in (report.get("results") or []) for s in (r.get("per_seed") or [])]
+    win_steps = [int(s.get("steps", 0)) for s in seeds if s.get("win")]
+    loss_steps = [int(s.get("steps", 0)) for s in seeds if not s.get("win")]
+    trunc = sum(1 for s in seeds if s.get("truncated"))
+    return {
+        "games": len(seeds),
+        "wins": len(win_steps),
+        "losses": len(loss_steps),
+        "truncated": trunc,
+        "avg_steps_win": round(sum(win_steps) / len(win_steps), 1) if win_steps else None,
+        "avg_steps_loss": round(sum(loss_steps) / len(loss_steps), 1) if loss_steps else None,
+    }
+
+
+def fight_win_calibration(report: dict[str, Any]) -> dict[str, Any] | None:
+    """Compare predicted fight_win_prob on winning vs. losing runs when recorded."""
+    seeds = [s for r in (report.get("results") or []) for s in (r.get("per_seed") or [])]
+    has_last = any("fight_win_last" in s for s in seeds)
+    has_mean = any("fight_win_mean" in s for s in seeds)
+    if not (has_last or has_mean):
+        return None
+    out: dict[str, Any] = {}
+    for key in ("fight_win_last", "fight_win_mean"):
+        w = [float(s[key]) for s in seeds if s.get("win") and s.get(key) is not None]
+        l = [float(s[key]) for s in seeds if not s.get("win") and s.get(key) is not None]
+        if w or l:
+            wm = round(sum(w) / len(w), 4) if w else None
+            lm = round(sum(l) / len(l), 4) if l else None
+            out[key] = {
+                "win_n": len(w),
+                "loss_n": len(l),
+                "win_mean": wm,
+                "loss_mean": lm,
+                "delta": round(wm - lm, 4) if (wm is not None and lm is not None) else None,
+            }
+    return out or None
+
+
+def format_report_markdown(report: dict[str, Any], baseline: dict[str, Any] | None = None) -> str:
+    """Render full diagnostic Markdown report for one eval JSON (with optional baseline deltas)."""
+    title = f"## Coop Eval Diagnostics — `{Path(str(report.get('model', 'model'))).name}` (v{report.get('version', '?')}, A{report.get('ascension', 10)})"
+    lines = [title, ""]
+
+    # 1. Act Survival Funnel
+    funnel = act_survival_funnel(report)
+    base_funnel = act_survival_funnel(baseline) if baseline else {}
+    lines.append("### 1. Act Survival Funnel")
+    lines.append("| Seats | Games | Act 1 | Act 2 | Act 3 | Act 4 | Win % |" + (" Δ Win |" if baseline else ""))
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |" + (" ---: |" if baseline else ""))
+    for grp, f in funnel.items():
+        row = (
+            f"| `{grp}` | {f['games']} | {f['reach_act1']*100:.1f}% | {f['reach_act2']*100:.1f}% | "
+            f"{f['reach_act3']*100:.1f}% | {f['reach_act4']*100:.1f}% | {f['win_rate']*100:.1f}% |"
+        )
+        if baseline:
+            bf = base_funnel.get(grp)
+            row += f" {(f['win_rate'] - bf['win_rate'])*100:+.1f} pp |" if bf else " - |"
+        lines.append(row)
+    lines.append("")
+
+    # 2. Character Marginals
+    chars = character_marginals(report)
+    base_chars = character_marginals(baseline) if baseline else {}
+    lines.append("### 2. Per-Character Marginal Win Rate")
+    lines.append("| Character | Solo WR | Co-op WR | Overall WR |" + (" Δ Overall |" if baseline else ""))
+    lines.append("| --- | ---: | ---: | ---: |" + (" ---: |" if baseline else ""))
+    for ch, c in chars.items():
+        solo_s = f"{c['solo_wr']*100:.1f}% ({c['solo_wins']}/{c['solo_games']})" if c["solo_wr"] is not None else "-"
+        coop_s = f"{c['coop_wr']*100:.1f}% ({c['coop_wins']}/{c['coop_games']})" if c["coop_wr"] is not None else "-"
+        all_s = f"{c['all_wr']*100:.1f}% ({c['all_games']})" if c["all_wr"] is not None else "-"
+        row = f"| `{ch}` | {solo_s} | {coop_s} | {all_s} |"
+        if baseline:
+            bc = base_chars.get(ch)
+            row += f" {(c['all_wr'] - bc['all_wr'])*100:+.1f} pp |" if (bc and c["all_wr"] is not None and bc["all_wr"] is not None) else " - |"
+        lines.append(row)
+    lines.append("")
+
+    # 3. Death Floor Hotspots
+    hot = death_hotspots(report)
+    ov = hot["overall"]
+    lines.append("### 3. Death Floor Hotspots")
+    top_ov = ", ".join(f"f{fl}×{cnt}" for fl, cnt in ov["top_floors"]) or "-"
+    lines.append(
+        f"- **Overall ({ov['losses']} losses):** Act 1 boss (f16–17): `{ov['act1_boss']}` | "
+        f"Act 2 boss (f31–33): `{ov['act2_boss']}` | Act 3 double-boss (f45–46): `{ov['act3_double_boss']}` | "
+        f"Top floors: {top_ov}"
+    )
+    for grp, g in hot["by_group"].items():
+        gt = ", ".join(f"f{fl}×{cnt}" for fl, cnt in g["top_floors"]) or "-"
+        lines.append(
+            f"- **`{grp}` ({g['losses']} losses):** A1 `{g['act1_boss']}` | A2 `{g['act2_boss']}` | "
+            f"A3 `{g['act3_double_boss']}` | Top: {gt}"
+        )
+    lines.append("")
+
+    # 4. Steps & Truncations
+    st = step_summary(report)
+    ws = f"{st['avg_steps_win']:.1f}" if st["avg_steps_win"] is not None else "-"
+    ls = f"{st['avg_steps_loss']:.1f}" if st["avg_steps_loss"] is not None else "-"
+    lines.append("### 4. Episode Steps & Truncations")
+    lines.append(
+        f"- Games: `{st['games']}` (W `{st['wins']}` / L `{st['losses']}`) | "
+        f"Truncated: `{st['truncated']}` | Avg steps (win/loss): `{ws}` / `{ls}`"
+    )
+    lines.append("")
+
+    # 5. fight_win_head Calibration
+    cal = fight_win_calibration(report)
+    lines.append("### 5. `fight_win_head` Calibration")
+    if cal is None:
+        lines.append("- No `fight_win_*` telemetry in this eval report (checkpoint predates `fight_win_head` or eval did not record it).")
+    else:
+        for key, info in cal.items():
+            wm = f"{info['win_mean']*100:.1f}%" if info["win_mean"] is not None else "-"
+            lm = f"{info['loss_mean']*100:.1f}%" if info["loss_mean"] is not None else "-"
+            dl = f"{info['delta']*100:+.1f} pp" if info["delta"] is not None else "-"
+            lines.append(
+                f"- **`{key}`:** wins `{wm}` (n={info['win_n']}) vs. losses `{lm}` (n={info['loss_n']}) | separation `{dl}`"
+            )
+    return "\n".join(lines)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("report", type=Path, help="Eval JSON report produced by eval_coop_suite.py")
+    ap.add_argument("--baseline", type=Path, default=None, help="Optional baseline eval JSON for win-rate deltas")
+    args = ap.parse_args()
+    rep = json.loads(args.report.read_text(encoding="utf-8"))
+    base = json.loads(args.baseline.read_text(encoding="utf-8")) if args.baseline else None
+    print(format_report_markdown(rep, base))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

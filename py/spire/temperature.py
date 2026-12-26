@@ -32,17 +32,41 @@ def step_temperatures(combat: np.ndarray, combat_temperature: float) -> np.ndarr
     return np.where(combat, np.float32(combat_temperature), np.float32(1.0)).astype(np.float32)
 
 
+def partner_step_temperatures(
+    combat: np.ndarray,
+    combat_temperature: float,
+    partner_mask: np.ndarray | None,
+    partner_temp_max: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Per-step behaviour temperature with optional co-op partner jitter on non-seat-0 teammates."""
+    temps = step_temperatures(combat, combat_temperature)
+    if partner_temp_max > 0.0 and partner_mask is not None and bool(np.any(partner_mask)):
+        jitter = rng.uniform(1.0, float(partner_temp_max), size=int(np.count_nonzero(partner_mask))).astype(np.float32)
+        temps = temps.copy()
+        temps[partner_mask] = temps[partner_mask] * jitter
+    return temps
+
+
 def tempered_log_probs(logits: Tensor, beh_temp: Tensor, epsilon: Tensor | None = None,
                        reference: Tensor | None = None) -> Tensor:
     """log q of every row for q = (1 - eps) softmax(logits / beh_temp) + eps reference (0 at illegal rows)."""
     return legal_uniform_log_probs(logits / beh_temp[:, None], epsilon, reference)
 
 
-def check_temperature(combat_temperature: float, advice: tuple, taste_on: bool, decoupled_clip_anchor: bool) -> None:
-    """Start-up rules of ``ppo.combat_temperature`` (spec 3): > 0; with a value other than 1, no advice, no taste
-    (their terms were written for T = 1) and no decoupled clip anchor (it re-derives log q from the untempered z)."""
+def check_temperature(
+    combat_temperature: float,
+    advice: tuple,
+    taste_on: bool,
+    decoupled_clip_anchor: bool,
+    partner_temp_max: float = 0.0,
+) -> None:
+    """Start-up rules of ``ppo.combat_temperature`` and ``ppo.partner_temp_max`` (exact ``beh_temp`` PPO accounting)."""
     assert np.isfinite(combat_temperature) and combat_temperature > 0, "ppo.combat_temperature must be finite and > 0"
-    if combat_temperature != 1.0:
-        assert not advice, "ppo.combat_temperature != 1 requires ppo.advice to be empty"
-        assert not taste_on, "ppo.combat_temperature != 1 requires taste to be off"
-        assert not decoupled_clip_anchor, "ppo.combat_temperature != 1 requires ppo.decoupled_clip_anchor = false"
+    assert np.isfinite(partner_temp_max) and (partner_temp_max == 0.0 or partner_temp_max >= 1.0), (
+        f"ppo.partner_temp_max {partner_temp_max}: must be 0.0 (off) or finite >= 1.0"
+    )
+    if combat_temperature != 1.0 or partner_temp_max > 0.0:
+        assert not advice, "tempered sampling requires ppo.advice to be empty"
+        assert not taste_on, "tempered sampling requires taste to be off"
+        assert not decoupled_clip_anchor, "tempered sampling requires ppo.decoupled_clip_anchor = false"

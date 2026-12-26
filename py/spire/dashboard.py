@@ -352,11 +352,16 @@ def alarms(d: "RunData", run_dir: Path) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     tr, L = d.train, d.learner
     last = tr[-1] if tr else {}
-    if (run_dir / "FAILED.json").exists() or any(e.get("what") == "fatal" for e in d.events):
+    last_start_idx = max((i for i, e in enumerate(d.events) if e.get("what") == "start"), default=-1)
+    recent_fatal = next(
+        (e for e in reversed(d.events[last_start_idx + 1 :]) if e.get("what") == "fatal"),
+        None,
+    )
+    if (run_dir / "FAILED.json").exists() or recent_fatal is not None:
         try:
             reason = json.loads((run_dir / "FAILED.json").read_text(encoding="utf-8")).get("reason", "")
         except (OSError, json.JSONDecodeError):
-            reason = next((e.get("reason", "") for e in reversed(d.events) if e.get("what") == "fatal"), "")
+            reason = recent_fatal.get("reason", "") if recent_fatal is not None else ""
         out.append(("fatal", f"运行因错误停止：{reason}"))
     recent = tr[-6:]
     thr = [r.get("throttled_frac") or 0.0 for r in recent]

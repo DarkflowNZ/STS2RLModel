@@ -71,9 +71,11 @@ from .inputs2_migration import config_before, migrate_inputs2_optimizer, migrate
 from .forecast_migration import migrate_forecast_optimizer, migrate_forecast_weights
 from .kickstart import (A_ERR, A_ERR2, A_LOSS, A_RET, A_RET2, N_ACC, KickstartConfig, coefficients, distil_sums,
                         kick_loss, refade_after_resume, smooth_table, teacher_active)
+from .solo_anchor import N_ANCHOR_ACC, SoloAnchorBank, SoloAnchorConfig
 from . import rules as rules_mod
 from .rules import N_RULES_ACC, RulesConfig, teach_loss
 from .replica import Replica, normalize_replica_devices
+from .sysutil import trim_process_memory
 from .tokenize import CYCLE_BAN_SLOTS, Ent, SampleBlock, Tokenizer
 from .trainstep import C_ADV, C_HPM, C_POL, C_POTEPS, C_VALW, C_WINM, NF, NF_CRITIC, PF_COLS, MicroStepper, bucket_micros, critic_loss, ema_weight
 
@@ -118,6 +120,7 @@ class PPOConfig:
     aux_win: float = 0.1
     aux_floors: float = 0.1
     aux_hp: float = 0.1
+    aux_fight_win: float = 0.0
     floors_scale: float = 50.0
     # optimiser
     lr: float = 3e-4
@@ -146,11 +149,15 @@ class PPOConfig:
     plans: PlanConfig = field(default_factory=PlanConfig)
     # distillation toward a frozen teacher checkpoint that fades out (spire.kickstart); teacher "" = off
     kickstart: KickstartConfig = field(default_factory=KickstartConfig)
+    # multi-teacher per-character solo KL anchoring (spire.solo_anchor); teachers () = off
+    solo_anchor: SoloAnchorConfig = field(default_factory=SoloAnchorConfig)
     # spire.rules: the removal teach term while tokenizer.rules_mode is "teach" / "free" (unused in "mask")
     rules: RulesConfig = field(default_factory=RulesConfig)
     # behaviour temperature of combat steps (spire.temperature): the actor samples softmax(z / T) in fights and stores
     # T per step (rollout column beh_temp); the learner's log q(a) uses the stored value. 1.0 = off
     combat_temperature: float = 1.0
+    # co-op partner-diversity temperature jitter on non-seat-0 teammates (0.0 = off, >= 1.0 = U[1.0, max])
+    partner_temp_max: float = 0.0
     # unbiased combat potion exploration in configured enum:RoomType rooms (0.0 = off, omitted from config dicts)
     potion_exploration: float = 0.0
     potion_exploration_rooms: tuple[str, ...] = DEFAULT_POTION_EXPLORATION_ROOMS
@@ -206,7 +213,13 @@ class PPOConfig:
         # would replace values and bootstraps by the student's before build_batch (update(): _recompute -> build_batch)
         assert not (self.kickstart.on and self.kickstart.phase == 0 and self.recompute_values), \
             "kickstart phase 0 uses the teacher's stored values: set ppo.recompute_values = false"
-        check_temperature(self.combat_temperature, self.advice, self.taste.on, self.decoupled_clip_anchor)
+        check_temperature(
+            self.combat_temperature,
+            self.advice,
+            self.taste.on,
+            self.decoupled_clip_anchor,
+            partner_temp_max=self.partner_temp_max,
+        )
         if isinstance(self.critic, Mapping):  # PPOConfig(**saved) of a checkpoint / config round trip
             object.__setattr__(self, "critic", CriticPPOConfig(**{**self.critic, "coef": tuple(self.critic["coef"])}))
         if isinstance(self.plans, Mapping):
@@ -276,6 +289,8 @@ class PPOConfig:
             f"crystal_mech_lr_mult {self.crystal_mech_lr_mult}: must be finite > 0"
         assert math.isfinite(self.class_deck_mech_lr_mult) and self.class_deck_mech_lr_mult > 0.0, \
             f"class_deck_mech_lr_mult {self.class_deck_mech_lr_mult}: must be finite > 0"
+        assert math.isfinite(self.aux_fight_win) and self.aux_fight_win >= 0.0, \
+            f"aux_fight_win {self.aux_fight_win}: must be finite >= 0"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -283,6 +298,12 @@ class PPOConfig:
             del d["critic"]
         if self.kickstart.floor == 0.0:  # a kickstart without a floor has the config of tree p6
             del d["kickstart"]["floor"]
+        if not self.solo_anchor.on:
+            del d["solo_anchor"]
+        if self.aux_fight_win == 0.0:
+            del d["aux_fight_win"]
+        if self.partner_temp_max == 0.0:
+            del d["partner_temp_max"]
         if self.shaping_end_scale == 1.0:
             del d["shaping_end_scale"]
         if self.shaping_fade_updates == 0:
@@ -773,7 +794,8 @@ class Learner:
                  confident_policy_only: bool = False,
                  confident_unbiased_mode: Literal["off", "ipw_value", "state_only"] = "off",
                  rloo_alpha: float = 0.0,
-                 plan_k: int = 0) -> None:
+                 plan_k: int = 0,
+                 solo_anchor: SoloAnchorBank | None = None) -> None:
         """``fast`` (CUDA + a :class:`~spire.tokenize.Tokenizer`): the asynchronous C-collation path of
         :mod:`spire.trainstep` for segments whose samples are :class:`~spire.tokenize.SampleBlock` s;
         ``graphs``: in that path, replay one CUDA graph per padded micro-batch shape. Otherwise (CPU, stub
@@ -787,6 +809,13 @@ class Learner:
         ``confident_tau`` / ``confident_seed`` (notes/next/round21-1121.md): a taken sample whose behaviour probability
         exp(logp_b) is >= tau goes into the minibatches with probability keep (:meth:`_kept_rows`); keep 1 = all."""
         assert cfg.kickstart.on == (teacher is not None), "a teacher iff ppo.kickstart is on"
+        assert cfg.solo_anchor.on == (solo_anchor is not None), "a solo_anchor bank iff ppo.solo_anchor is on"
+        assert not (cfg.solo_anchor.on and fast and torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu")).type == "cuda" and isinstance(tokenizer, Tokenizer)), \
+            "solo_anchor currently requires fast=False (eager learner)"
+        assert cfg.aux_fight_win == 0.0 or getattr(model, "fight_win_head", None) is not None, \
+            "ppo.aux_fight_win > 0 requires model.fight_win_head = True"
+        assert not (cfg.aux_fight_win > 0.0 and fast and torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu")).type == "cuda" and isinstance(tokenizer, Tokenizer)), \
+            "ppo.aux_fight_win > 0 currently requires fast=False (eager learner)"
         assert acting_weights in ("online", "ema"), f"acting_weights {acting_weights!r}: 'online' or 'ema'"
         self.acting_weights = acting_weights
         assert 0.0 < confident_keep <= 1.0, f"confident_keep {confident_keep}: 0 < keep <= 1"
@@ -944,6 +973,10 @@ class Learner:
         self._kick_coef = (0.0, 0.0)
         self._kick_acc = torch.zeros(N_ACC, device=self.device)
         self._smooth = smooth_table(ks, self.device)
+        self.solo_anchor = solo_anchor
+        self._anchor_acc = torch.zeros(N_ANCHOR_ACC, device=self.device) if solo_anchor is not None else None
+        self._fw_acc = torch.zeros(3, device=self.device) if cfg.aux_fight_win > 0.0 else None
+        self._trim_every = max(0, int(os.environ.get("SPIRE_TRIM_EVERY_UPDATES", "0") or "0"))
         # spire.rules: the tokenizer's rules_mode (stub tokenizers of the tests have none: "mask"), the first update in
         # "free" (checkpoint counter; the fade counts from it), this update's coefficient (host float and the live
         # device scalar the captured graphs read) and the device sums of the row's rules block
@@ -1169,6 +1202,10 @@ class Learner:
         epochs_done = 0.0
         if cfg.kickstart.on:
             self._kick_begin()
+        if self._anchor_acc is not None:
+            self._anchor_acc.zero_()
+        if self._fw_acc is not None:
+            self._fw_acc.zero_()
         if self.rules_mode != "mask":
             self._rules_begin()
         self.model.train()
@@ -1263,6 +1300,17 @@ class Learner:
             metrics.update(exit_metrics)
         if cfg.kickstart.on:
             metrics["kickstart"] = self._kick_end()
+        if self._anchor_acc is not None:
+            a = self._anchor_acc.tolist()
+            akl, av2, aagree, an_pol, an_valid = a
+            metrics["anchor_kl"] = akl / max(1.0, an_pol)
+            metrics["anchor_v_mse"] = av2 / max(1.0, an_valid)
+            metrics["anchor_agree"] = aagree / max(1.0, an_pol)
+            metrics["anchor_steps"] = int(round(an_valid))
+        if self._fw_acc is not None:
+            fw_loss_sum, fw_correct_sum, fw_count_sum = self._fw_acc.tolist()
+            metrics["loss_fight_win"] = fw_loss_sum / max(1.0, fw_count_sum)
+            metrics["fight_win_acc"] = fw_correct_sum / max(1.0, fw_count_sum)
         if self.rules_mode != "mask":
             assert self._rules_acc is not None
             metrics["rules"] = rules_mod.row_metrics(self.rules_mode, self._rules_coef, self._rules_acc.tolist())
@@ -1349,6 +1397,8 @@ class Learner:
             metrics["crystal_mech_lr"] = float(lr * cfg.crystal_mech_lr_mult)
         if cfg.class_deck_mech_lr_mult != 1.0:
             metrics["class_deck_mech_lr"] = float(lr * cfg.class_deck_mech_lr_mult)
+        if self._trim_every > 0 and (self.updates % self._trim_every == 0):
+            trim_process_memory()
         return metrics
 
     def _confident_val_weights(self, rb: RolloutBatch, conf: np.ndarray) -> np.ndarray:
@@ -1416,11 +1466,15 @@ class Learner:
         """:meth:`_temperature` without writing the learner's state: (T(step), combat mask, tempered)."""
         combat = rb.in_combat & np.isin(rb.kinds, COMBAT_KINDS)
         if rb.beh_temp is None:
-            assert self.cfg.combat_temperature == 1.0, "ppo.combat_temperature != 1 needs segments with beh_temp records"
+            assert self.cfg.combat_temperature == 1.0 and self.cfg.partner_temp_max == 0.0, (
+                "tempered sampling needs segments with beh_temp records"
+            )
             temps = np.ones(len(rb), np.float32)
         else:
             temps = rb.beh_temp
-            assert ((temps == 1) | combat).all(), "a non-combat step carries a behaviour temperature != 1"
+            assert self.cfg.partner_temp_max > 0.0 or ((temps == 1) | combat).all(), (
+                "a non-combat step carries a behaviour temperature != 1"
+            )
         tempered = bool((temps != 1).any())
         assert not tempered or not (self._taste or self.cfg.decoupled_clip_anchor or self._advice or self._habits), \
             "tempered steps with taste, advice or the decoupled clip anchor"
@@ -2131,7 +2185,8 @@ class Learner:
         ok = True
         for micro in self._micro_batches(mb, sizes):
             i = torch.as_tensor(micro, device=self.device)
-            out = self._forward(self.model, [samples[k] for k in micro], self.teacher,
+            micro_samples = [samples[k] for k in micro]
+            out = self._forward(self.model, micro_samples, self.teacher,
                                 None if crit is None else crit[micro])
             logits = out["logits"]
             legal = torch.isfinite(logits)
@@ -2206,9 +2261,25 @@ class Learner:
             loss_hp = ((out["hp_pred"] - T.hp[i]).square() * hm).sum() / den["hp"]
             loss = (loss_pi - bonus + uniform_ce + cfg.vf_coef * loss_v + cfg.aux_win * loss_win
                     + cfg.aux_floors * loss_fl + cfg.aux_hp * loss_hp)
+            if cfg.aux_fight_win > 0.0:
+                assert self._fw_acc is not None
+                fw_tgt = (T.hp[i] > 0.0).float()
+                fw_logit = out["fight_win_logit"]
+                fw_bce = F.binary_cross_entropy_with_logits(fw_logit, fw_tgt, reduction="none")
+                loss_fw = (fw_bce * hm).sum() / den["hp"]
+                loss = loss + cfg.aux_fight_win * loss_fw
+                with torch.no_grad():
+                    fw_pred = (fw_logit > 0.0).float()
+                    self._fw_acc.add_(torch.stack([(fw_bce * hm).sum(), ((fw_pred == fw_tgt).float() * hm).sum(), hm.sum()]))
             if self.teacher is not None:
                 loss = loss + kick_loss(out, pmf, torch.ones_like(pmf), den["pol"], den["all"], *self._kick_coef,
                                         self._kick_acc, None if self._smooth is None else self._smooth[T.kinds[i]])
+            if self.solo_anchor is not None:
+                assert self._anchor_acc is not None
+                loss = loss + self.solo_anchor.compute_loss(
+                    micro_samples, logits, v, pmf, den["pol"], den["all"],
+                    T.kinds[i], self.tokenizer, cfg.solo_anchor, self._anchor_acc,
+                )
             if self.distil:
                 distil_sums(v, ret, torch.ones_like(pmf), loss, self._kick_acc)
             if self._rules_coef_dev is not None:  # spire.rules: the removal teach term

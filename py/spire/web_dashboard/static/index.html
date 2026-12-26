@@ -1,0 +1,525 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SpireNet Training Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">SN</div>
+        <div>
+          <div class="brand-title">SpireNet</div>
+          <div class="brand-sub">Training Control Center</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="nav-list">
+        <button class="nav-item active" data-view="overview"><span class="nav-dot"></span>Overview</button>
+        <button class="nav-item" data-view="ppo"><span class="nav-dot"></span>PPO Diagnostics</button>
+        <button class="nav-item" data-view="logs"><span class="nav-dot"></span>Live Output &amp; Logs</button>
+        <button class="nav-item" data-view="config"><span class="nav-dot"></span>Configure &amp; Launch</button>
+        <button class="nav-item" data-view="artifacts"><span class="nav-dot"></span>Checkpoints &amp; Evals</button>
+        <button class="nav-item" data-view="settings"><span class="nav-dot"></span>Settings</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div>Mode: <span id="sidebar-mode" class="mono">–</span></div>
+        <div>Repo: <span id="sidebar-repo" class="mono" style="word-break:break-all">–</span></div>
+      </div>
+    </aside>
+
+    <!-- Main -->
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="page-title" id="page-title">Overview</h1>
+          <span class="status-pill" id="global-status"><span class="pulse"></span><span id="global-status-text">Connecting</span></span>
+          <span class="sys-chip" id="chip-hosts" title="Running SpireHost processes">Hosts: –</span>
+          <span class="sys-chip" id="chip-ram" title="Memory usage">RAM: –</span>
+          <span class="sys-chip" id="chip-disk" title="Free disk space">Disk: –</span>
+        </div>
+        <div class="topbar-right">
+          <span class="mono" id="last-updated" style="font-size:11.5px;color:var(--ink-muted)">–</span>
+          <button class="btn sm active-toggle" id="btn-autorefresh" title="Toggle automatic polling">Auto: ON</button>
+          <button class="btn sm" id="btn-refresh">Refresh</button>
+          <button class="btn sm" id="btn-theme">Light</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- 1. OVERVIEW -->
+        <section class="view active" id="view-overview">
+          <div class="card" id="ov-process-card">
+            <div class="card-header">
+              <div>
+                <h3>Live Processes &amp; System Health</h3>
+                <p class="sub" id="ov-proc-sub">Inspecting training processes...</p>
+              </div>
+              <div class="toolbar">
+                <button class="btn sm" data-jump="config">Configure / Launch</button>
+                <button class="btn sm" data-jump="logs">Full Logs</button>
+              </div>
+            </div>
+            <div id="ov-proc-list" class="proc-list"><p class="empty">Loading...</p></div>
+          </div>
+
+          <div id="ov-alarms-wrap" style="display:none" class="card">
+            <div class="card-header"><h3>Active Alarms</h3></div>
+            <div id="ov-alarms" class="alarm-list"></div>
+          </div>
+
+          <!-- Active Distillation panel -->
+          <div id="ov-distill-section" style="display:none;flex-direction:column;gap:14px;">
+            <div class="toolbar">
+              <span class="section-title" style="margin:0">Stage 1 · Multi-Character Distillation</span>
+              <span class="spacer"></span>
+              <label style="font-size:12px;color:var(--ink-muted)">Log:</label>
+              <select id="ov-distill-select"></select>
+            </div>
+
+            <div class="card">
+              <div class="progress-wrap">
+                <div class="progress-meta">
+                  <span id="distill-prog-label" class="mono">–</span>
+                  <span id="distill-eta-label" class="mono">–</span>
+                </div>
+                <div class="progress-bar"><div class="progress-fill" id="distill-prog-fill" style="width:0%"></div></div>
+              </div>
+            </div>
+
+            <div class="tiles" id="ov-distill-tiles"></div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Per-Character Teacher Agreement</h3>
+                  <p class="sub" id="distill-teachers-sub">Argmax action match against each specialist teacher</p>
+                </div>
+              </div>
+              <div class="char-grid" id="ov-distill-chars"></div>
+            </div>
+
+            <div class="grid-2">
+              <div class="card" id="chart-distill-losses"></div>
+              <div class="card" id="chart-distill-agree"></div>
+              <div class="card" id="chart-distill-char-agree"></div>
+              <div class="card" id="chart-distill-sched"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Recent Distillation Output</h3>
+                  <p class="sub" id="ov-distill-log-name">–</p>
+                </div>
+                <button class="btn sm" data-jump="logs">Open in Log Viewer</button>
+              </div>
+              <pre class="log-box compact" id="ov-distill-tail"></pre>
+            </div>
+          </div>
+
+          <!-- Active PPO summary panel -->
+          <div id="ov-ppo-section" style="display:none;flex-direction:column;gap:14px;">
+            <div class="toolbar">
+              <span class="section-title" style="margin:0">Stage 2 · PPO Training Summary</span>
+              <span class="spacer"></span>
+              <button class="btn sm" data-jump="ppo">Open Full PPO Diagnostics</button>
+            </div>
+            <div class="tiles" id="ov-ppo-tiles"></div>
+            <div class="grid-2">
+              <div class="card" id="chart-ov-ppo-wr"></div>
+              <div class="card" id="chart-ov-ppo-loss"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. PPO DIAGNOSTICS -->
+        <section class="view" id="view-ppo">
+          <div class="toolbar">
+            <label style="font-size:12.5px;color:var(--ink-2)">Run:</label>
+            <select id="ppo-run-select"></select>
+            <span class="spacer"></span>
+            <button class="btn sm warn" id="ppo-btn-kick" style="display:none">Toggle KICK_RELEASE</button>
+            <button class="btn sm danger" id="ppo-btn-stop">Toggle STOP File</button>
+          </div>
+
+          <div id="ppo-alarms-wrap" style="display:none" class="card">
+            <div class="card-header"><h3>Run Alarms</h3></div>
+            <div id="ppo-alarms" class="alarm-list"></div>
+          </div>
+
+          <div class="tiles" id="ppo-tiles"></div>
+
+          <h4 class="section-title">Learning Curves</h4>
+          <div class="grid-2">
+            <div class="card" id="chart-ppo-wr-dec"></div>
+            <div class="card" id="chart-ppo-wr-hr"></div>
+            <div class="card" id="chart-ppo-floor"></div>
+            <div class="card" id="chart-ppo-eval"></div>
+          </div>
+
+          <h4 class="section-title">Learner Diagnostics</h4>
+          <div class="grid-2">
+            <div class="card" id="chart-ppo-loss-pi"></div>
+            <div class="card" id="chart-ppo-loss-v"></div>
+            <div class="card" id="chart-ppo-entropy"></div>
+            <div class="card" id="chart-ppo-kl"></div>
+            <div class="card" id="chart-ppo-clip"></div>
+            <div class="card" id="chart-ppo-ev"></div>
+            <div class="card" id="chart-ppo-stale"></div>
+            <div class="card" id="chart-ppo-time"></div>
+            <div class="card" id="chart-ppo-lag"></div>
+            <div class="card" id="chart-ppo-sps"></div>
+            <div class="card" id="chart-ppo-anchor"></div>
+            <div class="card" id="chart-ppo-fight-win"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h3>Entropy by Decision Kind (Latest Update)</h3></div>
+            <div id="ppo-entropy-table"></div>
+          </div>
+
+          <h4 class="section-title">Throughput, Latency &amp; GPU</h4>
+          <div class="grid-2">
+            <div class="card" id="chart-ppo-dps"></div>
+            <div class="card" id="chart-ppo-gph"></div>
+            <div class="card" id="chart-ppo-bp"></div>
+            <div class="card" id="chart-ppo-lat"></div>
+            <div class="card" id="chart-ppo-stage"></div>
+            <div class="card" id="chart-ppo-gpu"></div>
+          </div>
+
+          <h4 class="section-title">Outcomes &amp; Sampling Allocation</h4>
+          <div class="card">
+            <div class="card-header"><h3>Rolling Outcomes by Lineup | Ascension</h3></div>
+            <div id="ppo-outcomes-table"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>Sampling Weights vs Actual Decision Share</h3>
+                <p class="sub" id="ppo-sampling-meta">–</p>
+              </div>
+            </div>
+            <div id="ppo-sampling-table"></div>
+          </div>
+
+          <h4 class="section-title">Death Analysis</h4>
+          <div class="grid-2" id="ppo-deaths-grid"></div>
+
+          <h4 class="section-title">Recent Events &amp; Errors</h4>
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header"><h3>Recent Events</h3></div>
+              <div id="ppo-events-table"></div>
+            </div>
+            <div class="card">
+              <div class="card-header"><h3>Recent Errors (errors.jsonl)</h3></div>
+              <div id="ppo-errors-box" class="log-box compact"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. LIVE OUTPUT & LOGS -->
+        <section class="view" id="view-logs">
+          <div class="card">
+            <div class="toolbar">
+              <label style="font-size:12.5px;color:var(--ink-2)">Log file:</label>
+              <select id="log-file-select" style="max-width:420px;min-width:240px"></select>
+              <input type="text" id="log-filter" placeholder="Filter lines..." style="width:180px">
+              <select id="log-lines-select">
+                <option value="100">100 lines</option>
+                <option value="250" selected>250 lines</option>
+                <option value="500">500 lines</option>
+                <option value="1000">1000 lines</option>
+                <option value="2000">2000 lines</option>
+              </select>
+              <label class="toggle-item" style="padding:4px 8px">
+                <input type="checkbox" id="log-autoscroll" checked> Auto-scroll
+              </label>
+              <span class="spacer"></span>
+              <button class="btn sm" id="log-btn-copy">Copy</button>
+              <button class="btn sm" id="log-btn-reload">Reload</button>
+            </div>
+            <div style="margin-top:8px;font-size:12px;color:var(--ink-muted)" id="log-meta">–</div>
+          </div>
+          <pre class="log-box" id="log-viewer" style="min-height:460px;max-height:70vh"></pre>
+        </section>
+
+        <!-- 4. CONFIGURE & LAUNCH -->
+        <section class="view" id="view-config">
+          <div class="tabs">
+            <button class="tab-btn active" data-subtab="cfg-ppo">PPO Config &amp; Launch</button>
+            <button class="tab-btn" data-subtab="cfg-distill">Distillation Launch</button>
+            <button class="tab-btn" data-subtab="cfg-controls">Live Controls &amp; Sampling</button>
+          </div>
+
+          <!-- Sub-tab: PPO Config & Launch -->
+          <div class="subpanel active" id="subtab-cfg-ppo">
+            <div class="card">
+              <div class="toolbar">
+                <label style="font-size:12.5px;color:var(--ink-2)">Config file:</label>
+                <select id="cfg-file-select"></select>
+                <button class="btn sm" id="cfg-btn-load">Load</button>
+                <button class="btn sm" id="cfg-btn-mode">Raw JSON</button>
+                <span class="spacer"></span>
+                <input type="text" id="cfg-save-as" placeholder="save-as.json" style="width:190px">
+                <button class="btn sm primary" id="cfg-btn-save">Save Config</button>
+              </div>
+            </div>
+
+            <div id="cfg-visual-editor" style="display:flex;flex-direction:column;gap:14px">
+              <div class="card">
+                <div class="card-header"><h3>Run &amp; Topology</h3></div>
+                <div class="form-grid" id="cfg-sec-run"></div>
+              </div>
+              <div class="card">
+                <div class="card-header"><h3>Model Architecture &amp; Mechanism Encoders</h3></div>
+                <div class="form-grid" id="cfg-sec-model"></div>
+                <div class="toggle-grid" id="cfg-sec-model-toggles" style="margin-top:12px"></div>
+              </div>
+              <div class="card">
+                <div class="card-header"><h3>PPO Hyperparameters</h3></div>
+                <div class="form-grid" id="cfg-sec-ppo"></div>
+              </div>
+              <div class="card">
+                <div class="card-header"><h3>Rewards &amp; Shaping</h3></div>
+                <div class="form-grid" id="cfg-sec-rewards"></div>
+              </div>
+              <div class="card">
+                <div class="card-header"><h3>Actor &amp; SpireHost Settings</h3></div>
+                <div class="form-grid" id="cfg-sec-actor"></div>
+              </div>
+              <div class="card">
+                <div class="card-header"><h3>Learner Settings</h3></div>
+                <div class="form-grid" id="cfg-sec-learner"></div>
+                <div class="toggle-grid" id="cfg-sec-learner-toggles" style="margin-top:12px"></div>
+              </div>
+            </div>
+
+            <div id="cfg-raw-editor" class="card" style="display:none">
+              <div class="card-header">
+                <h3>Raw JSON Editor</h3>
+                <span class="sub">Changes sync back to the visual form when toggled.</span>
+              </div>
+              <textarea id="cfg-raw-textarea" class="code-editor" spellcheck="false"></textarea>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Launch PPO Training</h3>
+                  <p class="sub">Spawns detached process writing to runs/ppo_*.log</p>
+                </div>
+              </div>
+              <div class="form-grid">
+                <div class="field">
+                  <label>Resume from latest.pt</label>
+                  <label class="toggle-item"><input type="checkbox" id="launch-ppo-resume" checked> Pass --resume</label>
+                </div>
+                <div class="field">
+                  <label>Resume from checkpoint (optional)</label>
+                  <input type="text" id="launch-ppo-resume-from" placeholder="checkpoints/coop/...pt">
+                </div>
+                <div class="field">
+                  <label>Max Duration (s, optional)</label>
+                  <input type="number" id="launch-ppo-duration" placeholder="e.g. 3600">
+                </div>
+                <div class="field">
+                  <label>Max Updates (optional)</label>
+                  <input type="number" id="launch-ppo-max-updates" placeholder="e.g. 500">
+                </div>
+                <div class="field">
+                  <label>GPU Lock</label>
+                  <label class="toggle-item"><input type="checkbox" id="launch-ppo-gpulock" checked> SPIRE_GPU_LOCK=1</label>
+                </div>
+              </div>
+              <div style="margin-top:12px" class="toolbar">
+                <button class="btn primary" id="btn-launch-ppo">Launch PPO Run</button>
+                <span id="launch-ppo-status" class="mono" style="font-size:12px;color:var(--ink-2)"></span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-tab: Distillation Launch -->
+          <div class="subpanel" id="subtab-cfg-distill">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Stage 1 Multi-Character Distillation (distill_multichar.py)</h3>
+                  <p class="sub">Configure parameters, preview the exact command, and launch detached.</p>
+                </div>
+              </div>
+              <div class="form-grid">
+                <div class="field"><label>Output checkpoint</label><input type="text" id="dl-out" value="checkpoints/coop/coop_multichar_v2_stage1.pt"></div>
+                <div class="field"><label>Student config (optional)</label><select id="dl-config"></select></div>
+                <div class="field"><label>Characters</label><input type="text" id="dl-chars" value="IRONCLAD,SILENT,DEFECT,REGENT,NECROBINDER"></div>
+                <div class="field"><label>Ascension</label><input type="number" id="dl-asc" value="10" min="0" max="20"></div>
+                <div class="field"><label>Hosts</label><input type="number" id="dl-hosts" value="20" min="1" max="128"></div>
+                <div class="field"><label>Iterations</label><input type="number" id="dl-iters" value="800" min="1"></div>
+                <div class="field"><label>Batch size</label><input type="number" id="dl-batch" value="256" min="8"></div>
+                <div class="field"><label>Collect size (0=batch)</label><input type="number" id="dl-collect" value="256" min="0"></div>
+                <div class="field"><label>Grad steps / iter</label><input type="number" id="dl-grad-steps" value="2" min="1"></div>
+                <div class="field"><label>Replay / char</label><input type="number" id="dl-replay" value="3000" min="100"></div>
+                <div class="field"><label>Learning rate</label><input type="number" step="any" id="dl-lr" value="0.0002"></div>
+                <div class="field"><label>Min LR</label><input type="number" step="any" id="dl-min-lr" value="0.00003"></div>
+                <div class="field"><label>Warmup iters</label><input type="number" id="dl-warmup" value="40" min="0"></div>
+                <div class="field"><label>EMA decay</label><input type="number" step="any" id="dl-ema" value="0.995"></div>
+                <div class="field"><label>Teacher prob start</label><input type="number" step="0.01" id="dl-pt" value="1.0"></div>
+                <div class="field"><label>Teacher prob end</label><input type="number" step="0.01" id="dl-pt-end" value="0.15"></div>
+                <div class="field"><label>Log every</label><input type="number" id="dl-log-every" value="10" min="1"></div>
+                <div class="field"><label>Save every</label><input type="number" id="dl-save-every" value="50" min="0"></div>
+                <div class="field"><label>Resume</label><label class="toggle-item"><input type="checkbox" id="dl-resume" checked> Pass --resume</label></div>
+                <div class="field"><label>GPU Lock</label><label class="toggle-item"><input type="checkbox" id="dl-gpulock" checked> SPIRE_GPU_LOCK=1</label></div>
+              </div>
+              <div style="margin-top:14px">
+                <div style="font-size:11.5px;color:var(--ink-muted);margin-bottom:4px">Command preview</div>
+                <div class="cmd-preview" id="dl-cmd-preview"></div>
+              </div>
+              <div style="margin-top:12px" class="toolbar">
+                <button class="btn primary" id="btn-launch-distill">Launch Distillation</button>
+                <span id="launch-distill-status" class="mono" style="font-size:12px;color:var(--ink-2)"></span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-tab: Live Controls & Sampling -->
+          <div class="subpanel" id="subtab-cfg-controls">
+            <div class="card">
+              <div class="toolbar">
+                <label style="font-size:12.5px;color:var(--ink-2)">Target PPO run:</label>
+                <select id="ctrl-run-select"></select>
+                <button class="btn sm" id="ctrl-btn-reload">Reload</button>
+                <span class="spacer"></span>
+                <button class="btn sm warn" id="ctrl-btn-kick">Create KICK_RELEASE</button>
+                <button class="btn sm danger" id="ctrl-btn-stop">Create STOP</button>
+              </div>
+              <div id="ctrl-flags-info" style="margin-top:10px;font-size:12.5px;color:var(--ink-2)">–</div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Live Sampling Weights (sampling.json)</h3>
+                  <p class="sub">The supervisor polls and applies valid changes automatically (~30 s).</p>
+                </div>
+                <div class="toolbar">
+                  <button class="btn sm" id="samp-btn-add-lineup">+ Add Lineup</button>
+                  <button class="btn sm" id="samp-btn-add-asc">+ Add Ascension</button>
+                  <button class="btn sm primary" id="samp-btn-save">Save sampling.json</button>
+                </div>
+              </div>
+              <div class="grid-2">
+                <div>
+                  <div style="font-size:12px;font-weight:600;margin-bottom:6px;color:var(--ink-2)">Lineups</div>
+                  <div class="table-wrap">
+                    <table>
+                      <thead><tr><th>Lineup</th><th class="num">Weight</th><th>Share</th><th></th></tr></thead>
+                      <tbody id="samp-lineups-body"></tbody>
+                    </table>
+                  </div>
+                </div>
+                <div>
+                  <div style="font-size:12px;font-weight:600;margin-bottom:6px;color:var(--ink-2)">Ascensions</div>
+                  <div class="table-wrap">
+                    <table>
+                      <thead><tr><th>Ascension</th><th class="num">Weight</th><th>Share</th><th></th></tr></thead>
+                      <tbody id="samp-asc-body"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. CHECKPOINTS & EVALS -->
+        <section class="view" id="view-artifacts">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>Checkpoints Inventory</h3>
+                <p class="sub" id="ckpt-count-sub">–</p>
+              </div>
+              <input type="text" id="ckpt-search" placeholder="Filter checkpoints..." style="width:220px">
+            </div>
+            <div id="ckpt-table"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>Evaluation Results</h3>
+                <p class="sub">Normalized from checkpoints/coop/eval_*.json and eval/results/</p>
+              </div>
+            </div>
+            <div id="evals-container" style="display:flex;flex-direction:column;gap:14px"></div>
+          </div>
+        </section>
+
+        <!-- 6. SETTINGS -->
+        <section class="view" id="view-settings">
+          <div class="card" style="max-width:680px">
+            <div class="card-header">
+              <div>
+                <h3>Dashboard &amp; Execution Settings</h3>
+                <p class="sub">Persisted to runs/.dashboard_settings.json</p>
+              </div>
+            </div>
+            <div class="form-grid" style="grid-template-columns:1fr 1fr">
+              <div class="field">
+                <label>Execution mode</label>
+                <select id="set-exec-mode">
+                  <option value="wsl">WSL2 (Windows host -> WSL Python)</option>
+                  <option value="native">Native (local Python / Linux)</option>
+                </select>
+                <span class="hint">Controls how processes are inspected and launched.</span>
+              </div>
+              <div class="field">
+                <label>Poll interval (ms)</label>
+                <input type="number" id="set-poll-ms" min="1000" max="60000" step="500">
+                <span class="hint">Auto-refresh cadence (1000–60000 ms).</span>
+              </div>
+              <div class="field" style="grid-column:1 / -1">
+                <label>WSL Python path</label>
+                <input type="text" id="set-wsl-python">
+                <span class="hint">Python executable inside WSL2 used for ROCm/CUDA training.</span>
+              </div>
+              <div class="field">
+                <label>WSL Distro (optional)</label>
+                <input type="text" id="set-wsl-distro" placeholder="Default distro">
+              </div>
+            </div>
+            <div style="margin-top:16px" class="toolbar">
+              <button class="btn primary" id="set-btn-save">Save Settings</button>
+              <span id="set-status" class="mono" style="font-size:12px;color:var(--ink-2)"></span>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Confirmation modal -->
+  <div class="modal-backdrop" id="confirm-modal">
+    <div class="modal">
+      <h3 id="modal-title">Confirm Action</h3>
+      <p id="modal-body"></p>
+      <div class="modal-actions">
+        <button class="btn" id="modal-cancel">Cancel</button>
+        <button class="btn danger" id="modal-confirm">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toasts"></div>
+
+  <script src="/static/charts.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

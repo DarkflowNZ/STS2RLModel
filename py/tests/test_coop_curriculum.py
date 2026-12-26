@@ -1,0 +1,79 @@
+"""Unit tests for adaptive co-op curriculum and ``sysutil.trim_process_memory``."""
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+from spire.sysutil import trim_process_memory
+
+_SCRIPT_PATH = Path(__file__).resolve().parent.parent / "scripts" / "coop_curriculum.py"
+_SPEC = importlib.util.spec_from_file_location("coop_curriculum", _SCRIPT_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+_MOD = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_MOD)
+
+
+def test_rebalance_preserves_group_totals_and_boosts_weak_lineups() -> None:
+    sampling = {
+        "lineups": [
+            ["IRONCLAD", 0.24],
+            ["SILENT", 0.24],
+            ["IRONCLAD+SILENT", 0.26],
+            ["DEFECT+REGENT", 0.26],
+        ],
+    }
+    outcomes = {
+        "IRONCLAD|A10": {"n": 100, "win_rate": 0.47},
+        "SILENT|A10": {"n": 100, "win_rate": 0.10},
+        "IRONCLAD+SILENT|A10": {"n": 60, "win_rate": 0.12},
+        "DEFECT+REGENT|A10": {"n": 60, "win_rate": 0.40},
+    }
+    updated, _ = _MOD.compute_rebalanced_sampling(sampling, outcomes, min_games=30, min_mult=0.5, max_mult=2.0)
+    ws = {name: w for name, w in updated["lineups"]}
+    assert ws["IRONCLAD"] + ws["SILENT"] == pytest.approx(0.48, abs=1e-5)
+    assert ws["IRONCLAD+SILENT"] + ws["DEFECT+REGENT"] == pytest.approx(0.52, abs=1e-5)
+    assert ws["SILENT"] > 0.24 > ws["IRONCLAD"]
+    assert ws["IRONCLAD+SILENT"] > 0.26 > ws["DEFECT+REGENT"]
+    for name, orig_w in sampling["lineups"]:
+        ratio = ws[name] / orig_w
+        assert 0.5 - 1e-5 <= ratio <= 2.0 + 1e-5
+
+
+def test_rebalance_ignores_low_sample_lineups() -> None:
+    sampling = {
+        "lineups": [
+            ["IRONCLAD", 0.20],
+            ["SILENT", 0.20],
+            ["DEFECT", 0.20],
+        ],
+    }
+    outcomes = {
+        "IRONCLAD|A10": {"n": 100, "win_rate": 0.50},
+        "SILENT|A10": {"n": 100, "win_rate": 0.10},
+        "DEFECT|A10": {"n": 5, "win_rate": 0.00},  # below min_games -> neutral median
+    }
+    updated, _ = _MOD.compute_rebalanced_sampling(sampling, outcomes, min_games=30)
+    ws = {name: w for name, w in updated["lineups"]}
+    assert sum(ws.values()) == pytest.approx(0.60, abs=1e-5)
+    assert ws["SILENT"] > ws["DEFECT"] > ws["IRONCLAD"]
+
+
+def test_a10_ramp_on_strong_a5_winrate() -> None:
+    sampling = {
+        "lineups": [["DEFECT+IRONCLAD", 0.10]],
+        "lineup_ascensions": [["DEFECT+IRONCLAD", [[5, 0.25], [10, 0.75]]]],
+    }
+    outcomes = {
+        "DEFECT+IRONCLAD|A5": {"n": 50, "win_rate": 0.65},
+        "DEFECT+IRONCLAD|A10": {"n": 50, "win_rate": 0.20},
+    }
+    updated, lines = _MOD.compute_rebalanced_sampling(sampling, outcomes, min_games=30, a10_ramp_wr=0.55)
+    assert updated["lineup_ascensions"] == [["DEFECT+IRONCLAD", [[5, 0.1], [10, 0.9]]]]
+    assert any("ramp DEFECT+IRONCLAD" in ln for ln in lines)
+
+
+def test_trim_process_memory_smoke() -> None:
+    res = trim_process_memory()
+    assert isinstance(res, bool)

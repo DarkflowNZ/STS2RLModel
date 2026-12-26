@@ -670,7 +670,8 @@ class MicroStepper:
         # it if another entire reserved working set fits, including a process cap.
         free, total = torch.cuda.mem_get_info(self.device)
         reserved = torch.cuda.memory_reserved(self.device)
-        limit = torch.cuda.get_per_process_memory_fraction(self.device) * total
+        dev = self.device.index if self.device.index is not None else torch.cuda.current_device()
+        limit = torch.cuda.get_per_process_memory_fraction(dev) * total
         return min(free, limit - reserved) < reserved
 
     def stats(self) -> dict[str, Any]:

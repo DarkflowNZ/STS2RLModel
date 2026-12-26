@@ -1,0 +1,249 @@
+"""Adaptive co-op sampling curriculum for multi-character runs (e.g. ``coop-multichar-v2``).
+
+Reads the newest ``"kind": "train"`` row of ``runs/<run>/metrics.jsonl`` and rebalances lineup
+weights *within each seat-count group* (1p, 2p, 3p, 4p) inversely with recent win rate so weaker
+characters and pairings receive more training budget without distorting the overall seat-count mix.
+Optionally ramps ``lineup_ascensions`` from A5 -> A10 once A5 win rate crosses ``--a10-ramp-wr``.
+
+Usage (from ``py/``)::
+
+    python -B scripts/coop_curriculum.py --run coop-multichar-v2 --once --dry-run
+    python -B scripts/coop_curriculum.py --run coop-multichar-v2 --once
+    python -B scripts/coop_curriculum.py --run coop-multichar-v2 --interval 1200
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import statistics
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+RUNS = Path(os.environ.get("SPIRE_RUN_ROOT", "../runs"))
+
+
+def newest_train_row(path: Path) -> dict[str, Any] | None:
+    """Read the newest ``"kind": "train"`` JSONL row from the tail of ``path``."""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - 8_000_000))
+        lines = f.read().decode("utf-8", "replace").splitlines()
+    for line in reversed(lines):
+        if '"kind": "train"' in line:
+            return json.loads(line)
+    return None
+
+
+def _lineup_winrate(lineup: str, outcomes: dict[str, Any], *, min_games: int) -> tuple[float | None, int, str]:
+    """Return ``(win_rate, n, label)`` preferring A10 when ``n >= min_games``, else pooled across ascensions."""
+    a10 = outcomes.get(f"{lineup}|A10")
+    if isinstance(a10, dict) and int(a10.get("n", 0)) >= min_games:
+        return float(a10["win_rate"]), int(a10["n"]), "A10"
+    total_n = 0
+    total_w = 0.0
+    prefix = f"{lineup}|A"
+    for k, v in outcomes.items():
+        if k.startswith(prefix) and isinstance(v, dict):
+            n = int(v.get("n", 0))
+            total_n += n
+            total_w += float(v.get("win_rate", 0.0)) * n
+    if total_n >= min_games:
+        return total_w / total_n, total_n, "all"
+    return None, total_n, "low"
+
+
+def _clamp_renorm(base_ws: list[float], raw_mults: list[float], *, min_mult: float, max_mult: float) -> list[float]:
+    """Normalize ``base_ws * raw_mults`` to preserve ``sum(base_ws)`` while keeping ratios in ``[min_mult, max_mult]``."""
+    group_sum = sum(base_ws)
+    if group_sum <= 0.0 or not base_ws:
+        return list(base_ws)
+    # Initial proportional weights
+    unclamped = [w * m for w, m in zip(base_ws, raw_mults)]
+    u_sum = sum(unclamped)
+    if u_sum <= 0.0:
+        return list(base_ws)
+    scale = group_sum / u_sum
+    # Water-filling clamp so ratios stay inside [min_mult, max_mult] and sum == group_sum exactly.
+    lo = [w * min_mult for w in base_ws]
+    hi = [w * max_mult for w in base_ws]
+    fixed: dict[int, float] = {}
+    free = set(range(len(base_ws)))
+    for _ in range(len(base_ws) + 1):
+        rem_target = group_sum - sum(fixed.values())
+        rem_raw = sum(unclamped[i] for i in free)
+        if not free or rem_raw <= 0.0:
+            break
+        s = rem_target / rem_raw
+        changed = False
+        for i in list(free):
+            val = unclamped[i] * s
+            if val < lo[i]:
+                fixed[i] = lo[i]
+                free.remove(i)
+                changed = True
+            elif val > hi[i]:
+                fixed[i] = hi[i]
+                free.remove(i)
+                changed = True
+        if not changed:
+            break
+    out = [0.0] * len(base_ws)
+    rem_target = group_sum - sum(fixed.values())
+    rem_raw = sum(unclamped[i] for i in free)
+    s = (rem_target / rem_raw) if (free and rem_raw > 0.0) else 0.0
+    for i in range(len(base_ws)):
+        out[i] = fixed[i] if i in fixed else unclamped[i] * s
+    return out
+
+
+def compute_rebalanced_sampling(
+    sampling: dict[str, Any],
+    outcomes: dict[str, Any],
+    *,
+    min_games: int = 30,
+    power: float = 1.0,
+    smooth: float = 0.05,
+    min_mult: float = 0.5,
+    max_mult: float = 2.0,
+    a10_ramp_wr: float = 0.55,
+) -> tuple[dict[str, Any], list[str]]:
+    """Return ``(updated_sampling, log_lines)`` rebalancing weights within each seat-count group."""
+    assert 0.0 < min_mult <= 1.0 <= max_mult
+    assert min_games >= 1
+    out = copy.deepcopy(sampling)
+    lineups: list[list[Any]] = out.get("lineups", [])
+    groups: dict[int, list[int]] = defaultdict(list)
+    for idx, (name, _w) in enumerate(lineups):
+        groups[str(name).count("+") + 1].append(idx)
+
+    log_lines: list[str] = []
+    for n_seats in sorted(groups):
+        idxs = groups[n_seats]
+        names = [str(lineups[i][0]) for i in idxs]
+        base_ws = [float(lineups[i][1]) for i in idxs]
+        stats = [_lineup_winrate(nm, outcomes, min_games=min_games) for nm in names]
+        known_raws = [(1.0 - wr + smooth) ** power for wr, _n, _lbl in stats if wr is not None]
+        neutral = statistics.median(known_raws) if known_raws else 1.0
+        raw_mults = [
+            ((1.0 - wr + smooth) ** power) if wr is not None else neutral
+            for wr, _n, _lbl in stats
+        ]
+        new_ws = _clamp_renorm(base_ws, raw_mults, min_mult=min_mult, max_mult=max_mult)
+        for i, nm, bw, nw, (wr, n, lbl) in zip(idxs, names, base_ws, new_ws, stats):
+            lineups[i][1] = round(nw, 6)
+            wr_s = f"{wr:.3f}" if wr is not None else "n/a"
+            log_lines.append(f"{n_seats}p {nm}: {bw:.5f} -> {nw:.5f} (wr={wr_s}, n={n}, src={lbl})")
+
+    # Optional A5 -> A10 ramp for lineups with strong A5 win rate.
+    la = out.get("lineup_ascensions")
+    if isinstance(la, list):
+        for entry in la:
+            name, pairs = str(entry[0]), entry[1]
+            if not isinstance(pairs, list) or len(pairs) < 2:
+                continue
+            by_asc = {int(a): float(p) for a, p in pairs}
+            if 5 not in by_asc or 10 not in by_asc:
+                continue
+            a5 = outcomes.get(f"{name}|A5")
+            a10 = outcomes.get(f"{name}|A10")
+            a5_n = int(a5.get("n", 0)) if isinstance(a5, dict) else 0
+            a5_wr = float(a5.get("win_rate", 0.0)) if isinstance(a5, dict) else 0.0
+            a10_n = int(a10.get("n", 0)) if isinstance(a10, dict) else 0
+            a10_wr = float(a10.get("win_rate", 0.0)) if isinstance(a10, dict) else 0.0
+            cur_a10 = by_asc[10]
+            new_a10 = cur_a10
+            if a5_n >= min_games and a5_wr >= a10_ramp_wr:
+                if cur_a10 < 0.90:
+                    new_a10 = 0.90
+                elif cur_a10 < 1.0 and a10_n >= min_games and a10_wr >= 0.30:
+                    new_a10 = 1.0
+            if new_a10 > cur_a10:
+                if new_a10 >= 1.0:
+                    entry[1] = [[10, 1.0]]
+                else:
+                    entry[1] = [[5, round(1.0 - new_a10, 4)], [10, round(new_a10, 4)]]
+                log_lines.append(
+                    f"ramp {name}: A10 {cur_a10:.2f} -> {new_a10:.2f} (A5 wr={a5_wr:.3f} n={a5_n}, A10 wr={a10_wr:.3f} n={a10_n})"
+                )
+
+    return out, log_lines
+
+
+def step(
+    run: str,
+    *,
+    dry_run: bool = False,
+    min_games: int = 30,
+    power: float = 1.0,
+    smooth: float = 0.05,
+    min_mult: float = 0.5,
+    max_mult: float = 2.0,
+    a10_ramp_wr: float = 0.55,
+) -> list[str]:
+    rd = RUNS / run
+    row = newest_train_row(rd / "metrics.jsonl")
+    if row is None:
+        return ["no train row found"]
+    sampling = json.loads((rd / "sampling.json").read_text(encoding="utf-8"))
+    outcomes = row.get("outcomes") or {}
+    updated, lines = compute_rebalanced_sampling(
+        sampling,
+        outcomes,
+        min_games=min_games,
+        power=power,
+        smooth=smooth,
+        min_mult=min_mult,
+        max_mult=max_mult,
+        a10_ramp_wr=a10_ramp_wr,
+    )
+    stamp = time.strftime("%F %T", time.gmtime())
+    updated["comment"] = f"coop_curriculum.py {stamp} (train row version {row['version']})"
+    header = f"=== {stamp} v{row['version']} ({'DRY RUN' if dry_run else 'APPLIED'}) ==="
+    if not dry_run:
+        tmp = rd / "sampling.json.tmp"
+        tmp.write_text(json.dumps(updated, indent=1), encoding="utf-8")
+        os.replace(tmp, rd / "sampling.json")
+        with open(rd / "curriculum.log", "a", encoding="utf-8") as f:
+            f.write(header + "\n")
+            for ln in lines:
+                f.write(ln + "\n")
+    return [header, *lines]
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Adaptive co-op sampling curriculum.")
+    ap.add_argument("--run", default="coop-multichar-v2")
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--interval", type=float, default=1200.0)
+    ap.add_argument("--min-games", type=int, default=30)
+    ap.add_argument("--power", type=float, default=1.0)
+    ap.add_argument("--smooth", type=float, default=0.05)
+    ap.add_argument("--min-mult", type=float, default=0.5)
+    ap.add_argument("--max-mult", type=float, default=2.0)
+    ap.add_argument("--a10-ramp-wr", type=float, default=0.55)
+    args = ap.parse_args(argv)
+    while True:
+        lines = step(
+            args.run,
+            dry_run=args.dry_run,
+            min_games=args.min_games,
+            power=args.power,
+            smooth=args.smooth,
+            min_mult=args.min_mult,
+            max_mult=args.max_mult,
+            a10_ramp_wr=args.a10_ramp_wr,
+        )
+        print("\n".join(lines))
+        if args.once:
+            return 0
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

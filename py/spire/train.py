@@ -72,6 +72,7 @@ from .host import Host, HostConfig, HostProcess, real_host_spec
 from .inputs2_migration import KEYS as INPUTS2_KEYS, config_before
 from .ipc import Conn, RingSpec, ShmRing, take_ring_stats
 from .kickstart import load_teacher
+from .solo_anchor import SoloAnchorBank
 from .learner import FileWeightPublisher, FileWeightSource, Learner, PPOConfig, Prepared, _EXIT_CONFIG_DEFAULTS
 from .metrics import (
     COUNTED,
@@ -159,6 +160,7 @@ class ModelSection:
     fool_mech: bool = False  # zero-init pure-Python Fool mechanism completion module (False = off)
     crystal_mech: bool = False  # zero-init pure-Python Crystal Sphere geometric mechanism module (False = off)
     class_deck_mech: bool = False  # zero-init pure-Python Class & Deck mechanism module (False = off)
+    fight_win_head: bool = False  # zero-init per-combat win prediction aux head (False = off)
 
     def config(self) -> ModelConfig:
         config = self.override if self.override is not None else PRESETS[self.preset]
@@ -172,6 +174,7 @@ class ModelSection:
         config = dataclasses.replace(config, fool_mech=True) if self.fool_mech else config
         config = dataclasses.replace(config, crystal_mech=True) if self.crystal_mech else config
         config = dataclasses.replace(config, class_deck_mech=True) if self.class_deck_mech else config
+        config = dataclasses.replace(config, fight_win_head=True) if self.fight_win_head else config
         assert self.critic is None or config.critic is None, "model.critic and model.override.critic: set one"
         config = dataclasses.replace(config, critic=self.critic) if self.critic is not None else config
         if self.value_bins != 0:
@@ -811,6 +814,14 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
                 del d["hard_case"][k]
         elif hc.rare_fork_max_replays is None:
             del d["hard_case"]["rare_fork_max_replays"]
+        if not hc.failure_stratified:
+            for k in (
+                "failure_stratified",
+                "failure_window",
+                "failure_stratum_width",
+                "failure_min_samples",
+            ):
+                del d["hard_case"][k]
         if hc.fork_actors == 0:
             del d["hard_case"]["fork_actors"]
         if hc.fork_actor_p_hard < 0.0:
@@ -845,6 +856,8 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["model"]["crystal_mech"]
     if not cfg.model.class_deck_mech:
         del d["model"]["class_deck_mech"]
+    if not cfg.model.fight_win_head:
+        del d["model"]["fight_win_head"]
     if cfg.model.override is not None:
         if cfg.model.override.critic is None:
             del d["model"]["override"]["critic"]
@@ -874,6 +887,8 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
             del d["model"]["override"]["crystal_mech"]
         if not getattr(cfg.model.override, "class_deck_mech", False) and "class_deck_mech" in d["model"]["override"]:
             del d["model"]["override"]["class_deck_mech"]
+        if not getattr(cfg.model.override, "fight_win_head", False) and "fight_win_head" in d["model"]["override"]:
+            del d["model"]["override"]["fight_win_head"]
     if not cfg.tokenizer.mask_dominated_potion_discard:
         del d["tokenizer"]["mask_dominated_potion_discard"]
     if not cfg.tokenizer.mask_reward_relic_before_card:
@@ -942,6 +957,12 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["ppo"]["crystal_mech_lr_mult"]
     if cfg.ppo.class_deck_mech_lr_mult == 1.0:
         del d["ppo"]["class_deck_mech_lr_mult"]
+    if cfg.ppo.aux_fight_win == 0.0 and "aux_fight_win" in d["ppo"]:
+        del d["ppo"]["aux_fight_win"]
+    if cfg.ppo.partner_temp_max == 0.0 and "partner_temp_max" in d["ppo"]:
+        del d["ppo"]["partner_temp_max"]
+    if not cfg.ppo.solo_anchor.on and "solo_anchor" in d["ppo"]:
+        del d["ppo"]["solo_anchor"]
     for k, v in _EXIT_CONFIG_DEFAULTS:
         if d["ppo"].get(k) == v:
             del d["ppo"][k]
@@ -1214,6 +1235,7 @@ def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, dev
                        exploration_choice_uniform=cfg.ppo.exploration_choice_uniform,
                        exclude_discard_potion_uniform=cfg.ppo.exclude_discard_potion_uniform, compile_model=a.compile,
                        frozen=frozen, combat_temperature=cfg.ppo.combat_temperature,
+                       partner_temp_max=cfg.ppo.partner_temp_max,
                        critic=cfg.ppo.critic is not None, potion_exploration=cfg.ppo.potion_exploration,
                        potion_exploration_rooms=cfg.ppo.potion_exploration_rooms)
 
@@ -1478,6 +1500,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
         dynamo.config.recompile_limit = max(dynamo.config.recompile_limit, 64)
     teacher, teacher_sha256 = (load_teacher(ppo.kickstart.teacher, tok, catalog, cfg.model.config())
                                if ppo.kickstart.on else (None, ""))
+    solo_anchor = (SoloAnchorBank.load(ppo.solo_anchor, tok, catalog, device, autocast=ppo.bf16)
+                   if ppo.solo_anchor.on else None)
     learner = Learner(net, tok, ppo, device=device,
                       size_fn=lambda s: tok.config.bucket(s.n_tokens),
                       publisher=FileWeightPublisher(run_dir / "weights", keep=3), fast=ls.fast,
@@ -1490,7 +1514,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                       confident_unbiased_mode=ls.confident_unbiased_mode,
                       rloo_alpha=max(cfg.practice.rloo_alpha if cfg.practice.enabled else 0.0,
                                      cfg.constructed.rloo_alpha if cfg.constructed.enabled else 0.0),
-                      plan_k=plan_lib.k if plan_lib is not None else 0)
+                      plan_k=plan_lib.k if plan_lib is not None else 0,
+                      solo_anchor=solo_anchor)
     ckpt = run_dir / "ckpt" / "latest.pt"
     src = Path(cfg.resume_from) if cfg.resume_from else ckpt
     if resume and cfg.resume_from and not src.exists():
@@ -2323,6 +2348,8 @@ def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
             "conf_unbiased_mode", "conf_ipw_weight_mean",
             "potion_explore_frames", "potion_explore_uses", "potion_explore_share",
             "rloo_groups", "rloo_children", "rloo_shift_std", "shaping_scale",
+            "anchor_kl", "anchor_v_mse", "anchor_agree", "anchor_steps",
+            "loss_fight_win", "fight_win_acc",
             "exit_loss", "exit_buffer_n", "exit_ingested", "exit_evicted", "exit_corrupt_skipped",
             "exit_target_prob_mean", "exit_top1_acc", "exit_step_kl", "exit_grad_norm", "exit_lr_scale",
             "exit_step_ms", "exit_live_n", "exit_legacy_n", "exit_live_share", "exit_live_top1_acc",
