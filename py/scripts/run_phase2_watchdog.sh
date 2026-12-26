@@ -82,6 +82,7 @@ while true; do
         SPIRE_GPU_LOCK=1 MALLOC_ARENA_MAX=2 SPIRE_TRIM_EVERY_UPDATES=25 "$PY" -B -u -m spire.train \
             --config "$CONFIG_REL" \
             --resume \
+            --resume-from "$RUN_DIR/ckpt/latest.pt" \
             </dev/null >>"$RUN_LOG" 2>&1 &
     elif [ -f "$SEED_CKPT" ]; then
         echo "=== [$(date -Is)] Bootstrapping from seed checkpoint $SEED_CKPT ===" | tee -a "$WD_LOG"
