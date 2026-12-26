@@ -52,3 +52,7 @@ wsl -e bash -lc "touch /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/runs/c
 # Run targeted pytest suite
 wsl -e bash -lc "/home/ashlin/.rocm/runtimes/wheel/release-wheel-multi-arch-10-2-0-9e85cc82c2e62f88/bin/python -m pytest /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/py/tests/test_phase6_configs.py"
 ```
+
+## Code Style
+- Do not write inline comments, block comments, docstrings, or explanatory comments in generated or modified code.
+- Only include comments if explicitly asked in the prompt or if required by a compiler/linter directive (such as `// @ts-ignore` or `# noqa`).

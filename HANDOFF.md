@@ -1,14 +1,16 @@
 # SpireNet Co-op PPO Handoff (`coop-multichar-v3-moe8`)
 
-Last updated: `2026-12-26` (stopped cleanly at `v1074` after 150s live smoke test, ready for full run).
+Last updated: `2026-12-27` (live training running cleanly past `v1206`; `resume_from` recycle bug fixed in `1b1b27a`/`8f00ef9`; hybrid sidecar + expanded LiveAdapter ready).
 
 > For repo rules, generation boundaries, and checkpoint compatibility, see [AGENTS.md](AGENTS.md).
 > For full change history and rationale behind the v3 upgrade, see [docs/IMPROVEMENTS_LOG_2026_12_26.md](docs/IMPROVEMENTS_LOG_2026_12_26.md).
 
 ## 1. Active Run State & Key Paths
 
-- **Status:** `STOPPED` cleanly (`runs/coop-multichar-v3-moe8/STOP` is present; removed automatically on launch).
-- **Progress so far:** `v1074` (smoke tested `v1073 → v1074` in `2m47s`, `errors.jsonl: 0`, `nonfinite_skipped: 0`).
+- **Status:** `RUNNING` cleanly (watchdog PID `260,375`, train PID `374`, `SpireHost: 44/44`, `v1206` as of `2026-12-27 08:10`).
+- **Progress so far:** `v1206` (`7.46M` decisions, `5,702` games, `errors.jsonl: 1` transient `HostTimeout` at `v1199` under CPU test contention; auto-recovered to `44/44`). Overnight RAM-guard recycle bug (`resume_from` pointing to seed) was fixed in `1b1b27a` + `8f00ef9` (`milestone_every_updates=250`, explicit `latest.pt` resume in watchdog, config guard test).
+- **Hybrid sidecar & launcher:** `py/scripts/spirenet_sidecar.py` now supports hybrid mode (`--unified` + `--per-char`: `1p -> solo_specialist`, `>=2p`/unmapped -> `unified`), empty-body `POST /reload`, and `--watch-interval` hot-reload; launcher script at `scripts/start_spirenet_sidecar.ps1`. `slim_checkpoint.py` verified on `v3-moe8` (`681.8 MB -> 170.4 MB`).
+- **LiveAdapter coverage:** `host/SpireHost.LiveAdapter/` (`LiveFrameAdapter.cs` + `LiveFrameAdapter.Screens.cs`, built Release 0 warnings/0 errors) now covers Combat, Map, `NRewardsScreen`, `NCardRewardSelectionScreen` (fail-closed on non-SKIP alts), `NChooseACardSelectionScreen`, and `NRestSiteRoom` (fail-closed on co-op `MEND`), all zero-Harmony and strictly read-only with `UnmappedActionRefs`/`ActionOrderViolations` checks.
 - **Windows repo:** `c:\Users\ashlin\OneDrive\Documents\STS2RLModel`
 - **WSL repo:** `/mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel`
 - **WSL Python (ROCm, RX 7900 XT):** `/home/ashlin/.rocm/runtimes/wheel/release-wheel-multi-arch-10-2-0-9e85cc82c2e62f88/bin/python`
