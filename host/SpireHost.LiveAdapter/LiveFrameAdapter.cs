@@ -56,7 +56,7 @@ public sealed class LiveActionOption
 /// Unsupported screens, active overlays, or unmappable actions always return <c>null</c> so
 /// <c>STS2AIAgent</c> fails closed straight to the LLM fallback rather than risking a wrong index.
 /// </remarks>
-public static class LiveFrameAdapter
+public static partial class LiveFrameAdapter
 {
     /// <summary>Exact training reset flags from <c>coop_multichar_v1.json</c>.</summary>
     public const int TrainingResetFlags = 15131;
@@ -152,30 +152,35 @@ public static class LiveFrameAdapter
             return null;
         }
 
-        // Fail closed when any blocking overlay (card selection, rewards, modal, pause, etc.) is open.
+        var encoder = EnsureEncoder();
+        var ctx = EnsureRunContext(run);
+        var cm = CombatManager.Instance;
+        var inCombat = cm != null && cm.IsInProgress && run.CurrentRoom is CombatRoom;
+
         var overlayTop = NOverlayStack.Instance?.Peek();
         if (overlayTop != null)
         {
-            LogDiag($"null: overlayTop={overlayTop.GetType().FullName}");
-            return null;
+            SyncRunContextState(ctx, run, localSeat, mapOpen: false, inCombat: inCombat);
+            return CaptureOverlay(encoder, ctx, overlayTop, run, localPlayer, localSeat, inCombat);
         }
 
-        var encoder = EnsureEncoder();
-        var ctx = EnsureRunContext(run);
-
-        var cm = CombatManager.Instance;
-        if (cm != null && cm.IsInProgress && run.CurrentRoom is CombatRoom)
+        if (inCombat && cm != null)
         {
             SyncRunContextState(ctx, run, localSeat, mapOpen: false, inCombat: true);
             return CaptureCombat(encoder, ctx, cm, rm!, run, localPlayer, localSeat);
         }
 
-        // Map screen when no combat is running and the map is open with travel enabled.
         var screen = ActiveScreenContext.Instance?.GetCurrentScreen();
         if (screen is NMapScreen mapScreen && mapScreen.IsTravelEnabled && !mapScreen.IsTraveling)
         {
             SyncRunContextState(ctx, run, localSeat, mapOpen: true, inCombat: false);
             return CaptureMap(encoder, ctx, run, mapScreen, localPlayer, localSeat);
+        }
+
+        if (screen is MegaCrit.Sts2.Core.Nodes.Rooms.NRestSiteRoom restRoom)
+        {
+            SyncRunContextState(ctx, run, localSeat, mapOpen: false, inCombat: false);
+            return CaptureRestSite(encoder, ctx, run, restRoom, localPlayer, localSeat);
         }
 
         LogDiag($"null: unsupported screen={screen?.GetType().Name ?? "null"} room={run.CurrentRoom?.GetType().Name ?? "null"} combat={cm?.IsInProgress}");
@@ -224,24 +229,7 @@ public static class LiveFrameAdapter
             return null;
         }
 
-        var prevNetId = LocalContext.NetId;
-        try
-        {
-            encoder.EncodeDecision(decision, _episodeSeq, ++_stepSeq, autoSteps: 0);
-        }
-        finally
-        {
-            LocalContext.NetId = prevNetId;
-        }
-
-        var payload = encoder.Payload.ToArray();
-        LogDiag($"OK combat seat={localSeat} bytes={payload.Length} actions={options.Count}");
-        return new LiveFrameEnvelope
-        {
-            FrameBytes = payload,
-            ActionOptions = options,
-            Character = localPlayer.Character?.Id.Entry
-        };
+        return EncodeAndValidate(encoder, decision, options, localPlayer, $"combat seat={localSeat}");
     }
 
     private static LiveFrameEnvelope? CaptureMap(
@@ -336,22 +324,7 @@ public static class LiveFrameAdapter
             reordered.Add(options[uiIndex]);
         }
 
-        var prevNetId = LocalContext.NetId;
-        try
-        {
-            encoder.EncodeDecision(decision, _episodeSeq, ++_stepSeq, autoSteps: 0);
-        }
-        finally
-        {
-            LocalContext.NetId = prevNetId;
-        }
-
-        return new LiveFrameEnvelope
-        {
-            FrameBytes = encoder.Payload.ToArray(),
-            ActionOptions = reordered,
-            Character = localPlayer.Character?.Id.Entry
-        };
+        return EncodeAndValidate(encoder, decision, reordered, localPlayer, $"map seat={localSeat}");
     }
 
     private static List<LiveActionOption>? BuildCombatOptions(
