@@ -1,0 +1,714 @@
+{
+  "run_name": "coop-multichar-v3-moe8",
+  "run_root": "../runs",
+  "topology": "threads",
+  "seed": 20261225,
+  "duration_s": null,
+  "max_updates": null,
+  "vocab": "host",
+  "catalog": "host",
+  "tokenizer": {
+    "pool_children": true,
+    "token_buckets": [
+      20,
+      28,
+      40,
+      64,
+      80,
+      96,
+      128,
+      160,
+      192,
+      224,
+      256,
+      320,
+      384
+    ],
+    "action_align": 8,
+    "child_align": 64,
+    "public_history": false,
+    "cycle_ban": true,
+    "mend_target": true,
+    "coop_features": true,
+    "commit_select": true,
+    "forecast": true,
+    "calc": true,
+    "removal_rule": true,
+    "removal_ratings": "configs/removal-ratings-v01111.json",
+    "map_tokens": "no_combat",
+    "route_summary": true,
+    "second_boss_table": true,
+    "rules_mode": "free",
+    "mask_dominated_potion_discard": false,
+    "mask_reward_relic_before_card": true,
+    "known_draw_positions": true,
+    "structured_obs": true,
+    "public_inputs_v2": true
+  },
+  "model": {
+    "preset": "19m",
+    "override": null,
+    "seat_symmetry": true,
+    "value_bins": 51,
+    "value_vmin": -0.5,
+    "value_vmax": 2.5,
+    "value_sigma": 0.05,
+    "relic_mech": true,
+    "class_mech": true,
+    "tactical_mech": true,
+    "plan_slots": 0,
+    "structured_obs": true,
+    "public_inputs_v2": true,
+    "random_ban_input": false,
+    "char_experts": 8,
+    "char_expert_ff": 512,
+    "fight_win_head": true
+  },
+  "ppo": {
+    "epochs": 2,
+    "minibatch": 4096,
+    "micro_batch": 512,
+    "micro_tokens": 16384,
+    "clip": 0.2,
+    "adv_norm": true,
+    "ent_coef": 0.0028,
+    "ent_coef_by_kind": [
+      [
+        8,
+        0.03
+      ],
+      [
+        5,
+        0.03
+      ],
+      [
+        7,
+        0.03
+      ]
+    ],
+    "ent_coef_seat_scaled": true,
+    "exploration_by_kind": [
+      [
+        8,
+        0.025
+      ],
+      [
+        5,
+        0.025
+      ],
+      [
+        7,
+        0.025
+      ],
+      [
+        1,
+        0.01
+      ],
+      [
+        6,
+        0.025
+      ]
+    ],
+    "exploration_choice_uniform": true,
+    "uniform_kl_by_kind": [
+      [
+        8,
+        0.003
+      ],
+      [
+        5,
+        0.003
+      ],
+      [
+        7,
+        0.003
+      ],
+      [
+        1,
+        0.001
+      ],
+      [
+        2,
+        0.0005
+      ],
+      [
+        3,
+        0.0005
+      ],
+      [
+        6,
+        0.001
+      ]
+    ],
+    "ent_normalize": false,
+    "vf_coef": 0.5,
+    "value_clip": null,
+    "normalize_returns": false,
+    "aux_win": 0.25,
+    "aux_floors": 0.1,
+    "aux_hp": 0.1,
+    "floors_scale": 50.0,
+    "lr": 1.5e-05,
+    "lr_schedule": "constant",
+    "warmup_updates": 0,
+    "total_updates": 0,
+    "min_lr_frac": 0.25,
+    "weight_decay": 0.0001,
+    "betas": [
+      0.9,
+      0.999
+    ],
+    "adam_eps": 1e-05,
+    "grad_clip": 1.0,
+    "target_kl": 0.03,
+    "kl_lr_target": 0.004,
+    "ema_decay": 0.9985,
+    "bf16": true,
+    "recompute_values": false,
+    "decoupled_clip_anchor": false,
+    "advice": [],
+    "taste": {
+      "file": "",
+      "p_episode": 0.0,
+      "eps": 0.0,
+      "seed": 0,
+      "p_thin": 0.5,
+      "thin_deck": 24,
+      "start_floor": 0
+    },
+    "kickstart": {
+      "teacher": "",
+      "pi_coef": 1.0,
+      "v_coef": 0.5,
+      "updates": 4000,
+      "phase": 1,
+      "fade_updates": 1200,
+      "smooth": [
+        [
+          6,
+          0.05
+        ]
+      ]
+    },
+    "rules": {
+      "coef_removal": 0.0,
+      "fade_updates": 1000,
+      "floor_removal": 0.0
+    },
+    "combat_temperature": 0.85,
+    "gae": {
+      "gamma": 1.0,
+      "lam": 0.99,
+      "macro_micro": true,
+      "lam_macro": 0.99,
+      "lam_micro": 0.99,
+      "stitch_segments": true
+    },
+    "seed": 0,
+    "shaping_end_scale": 0.35,
+    "shaping_fade_updates": 12000,
+    "aux_fight_win": 0.2,
+    "solo_anchor": {
+      "teachers": [
+        [
+          "IRONCLAD",
+          "../checkpoints/v01111/IRONCLAD-S49-v41954-ema.pt"
+        ],
+        [
+          "DEFECT",
+          "../checkpoints/v01111/DEFECT-S48-v31332-ema.pt"
+        ],
+        [
+          "NECROBINDER",
+          "../checkpoints/v01111/NECROBINDER-S50-v43692-ema.pt"
+        ],
+        [
+          "REGENT",
+          "../checkpoints/v01111/REGENT-S58-v8515-ema.pt"
+        ]
+      ],
+      "pi_coef": 0.05,
+      "v_coef": 0.0,
+      "solo_only": true
+    }
+  },
+  "rewards": {
+    "floor": 0.01,
+    "elite": 0.02,
+    "boss": 0.1,
+    "win": 1.0,
+    "death": -0.1,
+    "hp_coef": 0.1,
+    "gamma": 1.0,
+    "kills": "counters",
+    "caps_as_failure": true
+  },
+  "rollout": {
+    "segment_len": 256,
+    "max_pending_steps": 4096,
+    "keep_bootstrap_sample": true
+  },
+  "episodes": {
+    "lineups": [
+      [
+        "IRONCLAD",
+        0.072
+      ],
+      [
+        "SILENT",
+        0.112
+      ],
+      [
+        "DEFECT",
+        0.096
+      ],
+      [
+        "REGENT",
+        0.096
+      ],
+      [
+        "NECROBINDER",
+        0.104
+      ],
+      [
+        "DEFECT+IRONCLAD",
+        0.0225
+      ],
+      [
+        "DEFECT+NECROBINDER",
+        0.0225
+      ],
+      [
+        "DEFECT+REGENT",
+        0.0225
+      ],
+      [
+        "DEFECT+SILENT",
+        0.0225
+      ],
+      [
+        "IRONCLAD+NECROBINDER",
+        0.0225
+      ],
+      [
+        "IRONCLAD+REGENT",
+        0.0225
+      ],
+      [
+        "IRONCLAD+SILENT",
+        0.0225
+      ],
+      [
+        "NECROBINDER+REGENT",
+        0.0225
+      ],
+      [
+        "NECROBINDER+SILENT",
+        0.0225
+      ],
+      [
+        "REGENT+SILENT",
+        0.0225
+      ],
+      [
+        "IRONCLAD+IRONCLAD",
+        0.01
+      ],
+      [
+        "SILENT+SILENT",
+        0.01
+      ],
+      [
+        "DEFECT+DEFECT",
+        0.01
+      ],
+      [
+        "REGENT+REGENT",
+        0.01
+      ],
+      [
+        "NECROBINDER+NECROBINDER",
+        0.01
+      ],
+      [
+        "DEFECT+IRONCLAD+SILENT",
+        0.0125
+      ],
+      [
+        "DEFECT+IRONCLAD+REGENT",
+        0.0125
+      ],
+      [
+        "DEFECT+IRONCLAD+NECROBINDER",
+        0.0125
+      ],
+      [
+        "DEFECT+REGENT+SILENT",
+        0.0125
+      ],
+      [
+        "DEFECT+NECROBINDER+SILENT",
+        0.0125
+      ],
+      [
+        "DEFECT+NECROBINDER+REGENT",
+        0.0125
+      ],
+      [
+        "IRONCLAD+REGENT+SILENT",
+        0.0125
+      ],
+      [
+        "IRONCLAD+NECROBINDER+SILENT",
+        0.0125
+      ],
+      [
+        "IRONCLAD+NECROBINDER+REGENT",
+        0.0125
+      ],
+      [
+        "NECROBINDER+REGENT+SILENT",
+        0.0125
+      ],
+      [
+        "DEFECT+IRONCLAD+REGENT+SILENT",
+        0.019
+      ],
+      [
+        "DEFECT+IRONCLAD+NECROBINDER+SILENT",
+        0.019
+      ],
+      [
+        "DEFECT+IRONCLAD+NECROBINDER+REGENT",
+        0.019
+      ],
+      [
+        "DEFECT+NECROBINDER+REGENT+SILENT",
+        0.019
+      ],
+      [
+        "IRONCLAD+NECROBINDER+REGENT+SILENT",
+        0.019
+      ],
+      [
+        "IRONCLAD+IRONCLAD+SILENT+SILENT",
+        0.005
+      ],
+      [
+        "DEFECT+DEFECT+REGENT+REGENT",
+        0.005
+      ],
+      [
+        "IRONCLAD+NECROBINDER+NECROBINDER+SILENT",
+        0.005
+      ],
+      [
+        "DEFECT+IRONCLAD+IRONCLAD+REGENT",
+        0.005
+      ],
+      [
+        "NECROBINDER+NECROBINDER+REGENT+SILENT",
+        0.005
+      ]
+    ],
+    "ascensions": [
+      [
+        10,
+        1.0
+      ]
+    ],
+    "seeds": "rng",
+    "lineup_ascensions": [
+      [
+        "DEFECT+IRONCLAD",
+        [
+          [
+            5,
+            0.25
+          ],
+          [
+            10,
+            0.75
+          ]
+        ]
+      ],
+      [
+        "DEFECT+NECROBINDER",
+        [
+          [
+            5,
+            0.25
+          ],
+          [
+            10,
+            0.75
+          ]
+        ]
+      ],
+      [
+        "DEFECT+REGENT",
+        [
+          [
+            5,
+            0.25
+          ],
+          [
+            10,
+            0.75
+          ]
+        ]
+      ],
+      [
+        "DEFECT+SILENT",
+        [
+          [
+            5,
+            0.25
+          ],
+          [
+            10,
+            0.75
+          ]
+        ]
+      ],
+      [
+        "IRONCLAD+IRONCLAD",
+        [
+          [
+            5,
+            0.25
+          ],
+          [
+            10,
+            0.75
+          ]
+        ]
+      ],
+      [
+        "IRONCLAD+NECROBINDER",
+        [
+          [
+            5,
+            0.25
+          ],
+          [
+            10,
+            0.75
+          ]
+        ]
+      ],
+      [
+        "IRONCLAD+REGENT",
+        [
+          [
+            5,
+            0.25
+          ],
+          [
+            10,
+            0.75
+          ]
+        ]
+      ],
+      [
+        "IRONCLAD+SILENT",
+        [
+          [
+            5,
+            0.25
+          ],
+          [
+            10,
+            0.75
+          ]
+        ]
+      ],
+      [
+        "NECROBINDER+REGENT",
+        [
+          [
+            5,
+            0.25
+          ],
+          [
+            10,
+            0.75
+          ]
+        ]
+      ],
+      [
+        "NECROBINDER+SILENT",
+        [
+          [
+            5,
+            0.25
+          ],
+          [
+            10,
+            0.75
+          ]
+        ]
+      ],
+      [
+        "REGENT+SILENT",
+        [
+          [
+            5,
+            0.25
+          ],
+          [
+            10,
+            0.75
+          ]
+        ]
+      ],
+      [
+        "SILENT+SILENT",
+        [
+          [
+            5,
+            0.25
+          ],
+          [
+            10,
+            0.75
+          ]
+        ]
+      ],
+      [
+        "DEFECT+DEFECT",
+        [
+          [
+            5,
+            0.25
+          ],
+          [
+            10,
+            0.75
+          ]
+        ]
+      ],
+      [
+        "REGENT+REGENT",
+        [
+          [
+            5,
+            0.25
+          ],
+          [
+            10,
+            0.75
+          ]
+        ]
+      ],
+      [
+        "NECROBINDER+NECROBINDER",
+        [
+          [
+            5,
+            0.25
+          ],
+          [
+            10,
+            0.75
+          ]
+        ]
+      ]
+    ]
+  },
+  "actor": {
+    "actors": 1,
+    "device": "cuda",
+    "devices": [
+      "cuda:0"
+    ],
+    "use_graphs": false,
+    "temperature": 1.0,
+    "max_batch": 44,
+    "max_wait_ms": 15.0,
+    "min_group": 44,
+    "max_inflight": 2,
+    "report_interval": 10.0,
+    "weight_poll_interval": 1.0,
+    "reset_flags": 15131,
+    "max_episode_decisions": 12000,
+    "pile_cap": 600,
+    "priority": "normal",
+    "cpus": "",
+    "gpu_priority": "",
+    "switch_interval_ms": 0.0,
+    "compile": false
+  },
+  "hosts": {
+    "command": [],
+    "real": true,
+    "real_config": "configs/hosts/linux_wsl.toml",
+    "extra_args": [],
+    "envs_per_actor": 44,
+    "start_timeout": 180.0,
+    "reset_timeout": 90.0,
+    "step_timeout": 180.0,
+    "max_restarts": 10,
+    "restart_window": 600.0,
+    "transport": "stdio",
+    "priority": "",
+    "cpus": ""
+  },
+  "learner": {
+    "device": "cuda:0",
+    "allow_ppo_config_change": true,
+    "iteration_samples": 24576,
+    "ring_capacity_samples": 131072,
+    "max_staleness": 32,
+    "checkpoint_interval_s": 180.0,
+    "milestone_every_updates": 500,
+    "micro_tokens": 16384,
+    "priority": "normal",
+    "cpus": "",
+    "gpu_priority": "",
+    "blocking_sync": true,
+    "fast": false,
+    "cuda_graphs": false,
+    "compile": false,
+    "bag_atomic": false,
+    "backpressure": "throttle",
+    "backlog_high_iterations": 1.25,
+    "backlog_low_iterations": 1.0,
+    "heartbeat_s": 1800.0,
+    "pipeline_prepare": false,
+    "replica_device": "",
+    "acting_weights": "online",
+    "confident_keep": 0.2,
+    "confident_tau": 0.9,
+    "confident_exempt_kinds": [
+      1,
+      5,
+      6,
+      7,
+      8
+    ]
+  },
+  "shm_mb": 128,
+  "metrics_interval_s": 30.0,
+  "gpu_interval_s": 15.0,
+  "outcome_window": 2000,
+  "heartbeat_timeout_s": 1800.0,
+  "max_actor_restarts": 20,
+  "eval": {
+    "enabled": false
+  },
+  "sampling_file": "sampling.json",
+  "sampling_poll_s": 30.0,
+  "dashboard_interval_s": 300.0,
+  "run_start": 1,
+  "resume_from": "../checkpoints/coop/coop_multichar_v3_moe8_seed.pt",
+  "migrate_public_history": false,
+  "migrate_seat_symmetry": false,
+  "migrate_coop_features": false,
+  "migrate_forecast": false,
+  "migrate_calc": false,
+  "migrate_inputs2": false,
+  "migrate_rules": false,
+  "rules_free": false,
+  "reset_seat_symmetry_optimizer": false
+}

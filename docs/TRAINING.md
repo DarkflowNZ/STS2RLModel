@@ -248,3 +248,27 @@ path of the teacher checkpoint and is empty in the published files.
   character: `*-a10-dev1000.json` was used to monitor training and is reported as such;
   `*-a10-blind1000.json` holds seeds that are in no dev panel; `*-a10-dread1000.json` holds seeds for
   Dread runs and is played on a host started with `--dread`.
+
+## Recent training extensions (2026-12-26)
+
+All extensions below are opt-in (default OFF) and omit their keys from serialized configs when disabled.
+See [IMPROVEMENTS_LOG_2026_12_26.md](IMPROVEMENTS_LOG_2026_12_26.md) for rationale and verification results.
+
+- **Multi-seat `char_experts` routing & migration** (`py/spire/model.py`, `py/spire/migrate_char_experts.py`):
+  in multi-seat games (`n_seats > 1`), `char_experts` routes by the **acting seat's** character (`G.ACTING_SEAT`
+  from `batch["raw"]`) rather than `cond[:, 2]` (seat 0), preserving `seat_symmetry`. `migrate_char_experts.py`
+  adds zero-output-delta expert blocks to existing checkpoints with bit-exact optimizer state preservation.
+- **Multi-teacher solo KL anchoring** (`py/spire/solo_anchor.py`, `ppo.solo_anchor`): anchors matched solo
+  decisions in multi-character / co-op runs toward frozen per-character solo specialist checkpoints (compatible
+  with `confident_keep < 1.0`, auto-adapts `coop_features`/`mend_target` differences). Logs `anchor_kl`,
+  `anchor_v_mse`, `anchor_agree`, and `anchor_steps`.
+- **Failure-stratified mid-run restarts** (`py/spire/hard_case.py`, `hard_case.failure_stratified`): tracks a
+  sliding window of normal-episode loss floors (`FailureStratumTracker`), weights fork-bank sampling toward
+  high-failure strata (`s` and lookahead `s + 1`), and evicts low-failure strata first on bank overflow.
+- **Per-combat win auxiliary head** (`model.fight_win_head`, `ppo.aux_fight_win`, `py/spire/migrate_fight_win_head.py`):
+  exact-zero `nn.Linear(d, 1)` head on the global token predicting per-combat survival (`hp_post > 0`, masked
+  by `hp_mask`) with no host/IPC wire changes. Logs `loss_fight_win` and `fight_win_acc`.
+- **Adaptive co-op sampling curriculum & RSS trimming** (`py/scripts/coop_curriculum.py`, `py/spire/sysutil.py`):
+  `coop_curriculum.py` rebalances lineup weights inside each seat-count group inversely with recent win rate
+  while preserving exact group sums; `SPIRE_TRIM_EVERY_UPDATES` triggers `gc.collect()` and Linux glibc
+  `malloc_trim(0)` periodically from `Learner.update_prepared()`.
