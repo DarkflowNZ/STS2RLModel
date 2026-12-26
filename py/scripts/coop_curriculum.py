@@ -111,9 +111,18 @@ def compute_rebalanced_sampling(
     min_mult: float = 0.5,
     max_mult: float = 2.0,
     a10_ramp_wr: float = 0.55,
+    rebalance_seat_groups: bool = False,
+    seat_min_mult: float = 0.7,
+    seat_max_mult: float = 1.5,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Return ``(updated_sampling, log_lines)`` rebalancing weights within each seat-count group."""
+    """Return ``(updated_sampling, log_lines)`` rebalancing weights within each seat-count group.
+
+    When ``rebalance_seat_groups=True``, also rebalances total weight across seat-count groups
+    (e.g. 1p/2p/3p/4p) inversely with sample-weighted group win rate, clamped to
+    ``[seat_min_mult, seat_max_mult]`` while preserving the overall weight sum.
+    """
     assert 0.0 < min_mult <= 1.0 <= max_mult
+    assert 0.0 < seat_min_mult <= 1.0 <= seat_max_mult
     assert min_games >= 1
     out = copy.deepcopy(sampling)
     lineups: list[list[Any]] = out.get("lineups", [])
@@ -122,6 +131,7 @@ def compute_rebalanced_sampling(
         groups[str(name).count("+") + 1].append(idx)
 
     log_lines: list[str] = []
+    group_stats: dict[int, tuple[float, float | None, int]] = {}
     for n_seats in sorted(groups):
         idxs = groups[n_seats]
         names = [str(lineups[i][0]) for i in idxs]
@@ -138,6 +148,37 @@ def compute_rebalanced_sampling(
             lineups[i][1] = round(nw, 6)
             wr_s = f"{wr:.3f}" if wr is not None else "n/a"
             log_lines.append(f"{n_seats}p {nm}: {bw:.5f} -> {nw:.5f} (wr={wr_s}, n={n}, src={lbl})")
+        known_n = sum(n for wr, n, _lbl in stats if wr is not None)
+        known_w = sum(wr * n for wr, n, _lbl in stats if wr is not None)
+        group_wr = (known_w / known_n) if known_n > 0 else None
+        group_stats[n_seats] = (sum(base_ws), group_wr, known_n)
+
+    if rebalance_seat_groups and len(groups) > 1:
+        seat_keys = sorted(groups)
+        grp_base_sums = [group_stats[k][0] for k in seat_keys]
+        known_grp_raws = [
+            (1.0 - group_stats[k][1] + smooth) ** power
+            for k in seat_keys
+            if group_stats[k][1] is not None
+        ]
+        grp_neutral = statistics.median(known_grp_raws) if known_grp_raws else 1.0
+        grp_raw_mults = [
+            ((1.0 - group_stats[k][1] + smooth) ** power) if group_stats[k][1] is not None else grp_neutral
+            for k in seat_keys
+        ]
+        grp_new_sums = _clamp_renorm(
+            grp_base_sums, grp_raw_mults, min_mult=seat_min_mult, max_mult=seat_max_mult
+        )
+        for k, old_sum, new_sum in zip(seat_keys, grp_base_sums, grp_new_sums):
+            idxs = groups[k]
+            cur_sum = sum(float(lineups[i][1]) for i in idxs)
+            if cur_sum > 0.0:
+                scale = new_sum / cur_sum
+                for i in idxs:
+                    lineups[i][1] = round(float(lineups[i][1]) * scale, 6)
+            _bs, gwr, gn = group_stats[k]
+            gwr_s = f"{gwr:.3f}" if gwr is not None else "n/a"
+            log_lines.append(f"seat-group {k}p: {old_sum:.5f} -> {new_sum:.5f} (wr={gwr_s}, n={gn})")
 
     # Optional A5 -> A10 ramp for lineups with strong A5 win rate.
     la = out.get("lineup_ascensions")
@@ -184,6 +225,9 @@ def step(
     min_mult: float = 0.5,
     max_mult: float = 2.0,
     a10_ramp_wr: float = 0.55,
+    rebalance_seat_groups: bool = False,
+    seat_min_mult: float = 0.7,
+    seat_max_mult: float = 1.5,
 ) -> list[str]:
     rd = RUNS / run
     row = newest_train_row(rd / "metrics.jsonl")
@@ -200,6 +244,9 @@ def step(
         min_mult=min_mult,
         max_mult=max_mult,
         a10_ramp_wr=a10_ramp_wr,
+        rebalance_seat_groups=rebalance_seat_groups,
+        seat_min_mult=seat_min_mult,
+        seat_max_mult=seat_max_mult,
     )
     stamp = time.strftime("%F %T", time.gmtime())
     updated["comment"] = f"coop_curriculum.py {stamp} (train row version {row['version']})"
@@ -217,7 +264,7 @@ def step(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Adaptive co-op sampling curriculum.")
-    ap.add_argument("--run", default="coop-multichar-v2")
+    ap.add_argument("--run", default="coop-multichar-v3-moe8")
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--interval", type=float, default=1200.0)
@@ -227,6 +274,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-mult", type=float, default=0.5)
     ap.add_argument("--max-mult", type=float, default=2.0)
     ap.add_argument("--a10-ramp-wr", type=float, default=0.55)
+    ap.add_argument("--rebalance-seat-groups", action="store_true")
+    ap.add_argument("--seat-min-mult", type=float, default=0.7)
+    ap.add_argument("--seat-max-mult", type=float, default=1.5)
     args = ap.parse_args(argv)
     while True:
         lines = step(
@@ -238,6 +288,9 @@ def main(argv: list[str] | None = None) -> int:
             min_mult=args.min_mult,
             max_mult=args.max_mult,
             a10_ramp_wr=args.a10_ramp_wr,
+            rebalance_seat_groups=args.rebalance_seat_groups,
+            seat_min_mult=args.seat_min_mult,
+            seat_max_mult=args.seat_max_mult,
         )
         print("\n".join(lines))
         if args.once:

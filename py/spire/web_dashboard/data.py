@@ -733,6 +733,31 @@ def load_ppo_run(repo: Path, run_name: str) -> dict[str, Any]:
             for r in gp_t
         ]
 
+        # Seat-count group rollout WR series (1p, 2p, 3p, 4p weighted by n)
+        seat_groups_seen: set[str] = set()
+        seat_buckets_per_t: list[dict[str, tuple[int, float]]] = []
+        for r in tr_t:
+            sb: dict[str, tuple[int, float]] = {}
+            for k, o in (r.get("outcomes") or {}).items():
+                n = int(o.get("n") or 0)
+                if n <= 0:
+                    continue
+                lu = str(k).rsplit("|", 1)[0]
+                grp = f"{lu.count('+') + 1}p"
+                seat_groups_seen.add(grp)
+                pn, pw = sb.get(grp, (0, 0.0))
+                sb[grp] = (pn + n, pw + float(o.get("win_rate") or 0.0) * n)
+            seat_buckets_per_t.append(sb)
+        seat_group_series = []
+        for grp in sorted(seat_groups_seen):
+            xs, ys = [], []
+            for r, sb in zip(tr_t, seat_buckets_per_t):
+                if grp in sb and sb[grp][0] > 0:
+                    xs.append(r.get("decisions", 0))
+                    ys.append(round(sb[grp][1] / sb[grp][0], 4))
+            if xs:
+                seat_group_series.append({"name": grp, "x": xs, "y": ys})
+
         # Eval series
         eval_keys = sorted({k for e in evals for k in (e.get("summary") or {}) if k != "all"})
         eval_series = [
@@ -762,6 +787,7 @@ def load_ppo_run(repo: Path, run_name: str) -> dict[str, Any]:
                 "win_rate_by_decisions": build_outcome_series(lambda r: r.get("decisions", 0), "win_rate", True),
                 "win_rate_by_hours": build_outcome_series(lambda r: float(r.get("elapsed") or 0) / 3600.0, "win_rate", True),
                 "mean_floor_by_decisions": build_outcome_series(lambda r: r.get("decisions", 0), "mean_floor", False),
+                "seat_group_win_rate": seat_group_series,
                 "eval_win_rate": eval_series,
                 "throughput": {
                     "hours": [float(r.get("elapsed") or 0) / 3600.0 for r in tr_t],
@@ -1131,10 +1157,10 @@ def list_checkpoints(repo: Path) -> list[dict[str, Any]]:
 def list_evaluations(repo: Path) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
 
-    # 1. checkpoints/coop/eval_*.json (eval_v01111_baseline.py format)
+    # 1. checkpoints/coop/*.json (eval_v01111_baseline.py / eval_coop_suite.py format)
     coop_dir = repo / "checkpoints" / "coop"
     if coop_dir.exists():
-        for p in sorted(coop_dir.glob("eval_*.json")):
+        for p in sorted(coop_dir.glob("*.json")):
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
                 st = p.stat()
@@ -1143,14 +1169,19 @@ def list_evaluations(repo: Path) -> list[dict[str, Any]]:
             if not isinstance(data, dict) or not isinstance(data.get("results"), list):
                 continue
             rows = []
+            grp_buckets: dict[str, list[int]] = {}
+            a3_db_losses = 0
+            fw_win_vals: list[float] = []
+            fw_loss_vals: list[float] = []
             for r in data["results"]:
                 if not isinstance(r, dict):
                     continue
+                party = str(r.get("party", "?"))
                 games = int(r.get("games") or 0)
                 wins = int(r.get("wins") or 0)
                 lo, hi = _wilson_interval(wins, games)
                 rows.append({
-                    "party": r.get("party", "?"),
+                    "party": party,
                     "games": games,
                     "wins": wins,
                     "win_rate": r.get("win_rate", wins / games if games else 0.0),
@@ -1161,14 +1192,53 @@ def list_evaluations(repo: Path) -> list[dict[str, Any]]:
                     "dec_per_s": r.get("dec_per_s"),
                     "truncated": r.get("truncated", 0),
                 })
+                grp = f"{len([m for m in party.split('+') if m])}p"
+                gb = grp_buckets.setdefault(grp, [0, 0])
+                gb[0] += wins
+                gb[1] += games
+                for s in (r.get("per_seed") or []):
+                    if not isinstance(s, dict):
+                        continue
+                    won = bool(s.get("win"))
+                    if not won and int(s.get("floor") or 0) in (45, 46):
+                        a3_db_losses += 1
+                    fw = s.get("fight_win_last")
+                    if isinstance(fw, (int, float)):
+                        (fw_win_vals if won else fw_loss_vals).append(float(fw))
+            groups_raw = data.get("groups")
+            if isinstance(groups_raw, dict) and groups_raw:
+                groups_summary = {
+                    str(g): round(float(info.get("win_rate") or 0.0), 4)
+                    for g, info in sorted(groups_raw.items())
+                    if isinstance(info, dict)
+                }
+            else:
+                groups_summary = {
+                    g: round(w / n, 4)
+                    for g, (w, n) in sorted(grp_buckets.items())
+                    if n > 0
+                }
+            fw_cal = None
+            if fw_win_vals or fw_loss_vals:
+                wm = round(sum(fw_win_vals) / len(fw_win_vals), 4) if fw_win_vals else None
+                lm = round(sum(fw_loss_vals) / len(fw_loss_vals), 4) if fw_loss_vals else None
+                fw_cal = {
+                    "win_mean": wm,
+                    "loss_mean": lm,
+                    "delta": round(wm - lm, 4) if (wm is not None and lm is not None) else None,
+                }
             out.append({
                 "file": p.relative_to(repo).as_posix(),
                 "label": p.stem,
                 "format": "coop_baseline",
                 "model": data.get("model"),
+                "version": data.get("version"),
                 "ascension": data.get("ascension"),
                 "mode": data.get("mode"),
                 "mtime": st.st_mtime,
+                "groups": groups_summary,
+                "act3_double_boss_losses": a3_db_losses,
+                "fight_win_calibration": fw_cal,
                 "rows": rows,
             })
 

@@ -77,3 +77,57 @@ def test_a10_ramp_on_strong_a5_winrate() -> None:
 def test_trim_process_memory_smoke() -> None:
     res = trim_process_memory()
     assert isinstance(res, bool)
+
+
+def test_rebalance_seat_groups_boosts_lagging_2p_within_bounds() -> None:
+    sampling = {
+        "lineups": [
+            ["IRONCLAD", 0.15],
+            ["SILENT", 0.15],
+            ["IRONCLAD+SILENT", 0.20],
+            ["DEFECT+NECROBINDER", 0.20],
+            ["IRONCLAD+SILENT+DEFECT", 0.30],
+        ],
+        "ascensions": [[10, 1.0]],
+    }
+    outcomes = {
+        "IRONCLAD|A10": {"n": 50, "win_rate": 0.56},
+        "SILENT|A10": {"n": 50, "win_rate": 0.44},
+        "IRONCLAD+SILENT|A10": {"n": 50, "win_rate": 0.30},
+        "DEFECT+NECROBINDER|A10": {"n": 50, "win_rate": 0.36},
+        "IRONCLAD+SILENT+DEFECT|A10": {"n": 50, "win_rate": 0.75},
+    }
+
+    def _group_sums(s: dict) -> dict[int, float]:
+        out: dict[int, float] = {}
+        for name, w in s["lineups"]:
+            k = str(name).count("+") + 1
+            out[k] = out.get(k, 0.0) + float(w)
+        return out
+
+    # Default keeps group sums intact
+    unchanged, lines_off = _MOD.compute_rebalanced_sampling(sampling, outcomes, min_games=30)
+    gs_base = _group_sums(sampling)
+    gs_off = _group_sums(unchanged)
+    for k in gs_base:
+        assert gs_off[k] == pytest.approx(gs_base[k], abs=1e-4)
+    assert not any(ln.startswith("seat-group ") for ln in lines_off)
+
+    # Opt-in boosts 2p (33% WR) and trims 3p (75% WR) within [0.7, 1.5]
+    updated, lines_on = _MOD.compute_rebalanced_sampling(
+        sampling,
+        outcomes,
+        min_games=30,
+        rebalance_seat_groups=True,
+        seat_min_mult=0.7,
+        seat_max_mult=1.5,
+    )
+    gs_new = _group_sums(updated)
+    assert sum(gs_new.values()) == pytest.approx(sum(gs_base.values()), abs=1e-4)
+    assert gs_new[2] > gs_base[2]
+    assert gs_new[3] < gs_base[3]
+    for k in gs_base:
+        ratio = gs_new[k] / gs_base[k]
+        assert 0.7 - 1e-4 <= ratio <= 1.5 + 1e-4
+    assert any(ln.startswith("seat-group 2p:") for ln in lines_on)
+    assert any(ln.startswith("seat-group 3p:") for ln in lines_on)

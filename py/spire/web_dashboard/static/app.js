@@ -603,6 +603,15 @@
       yLabel: "Floor",
       series: ser.mean_floor_by_decisions || [],
     });
+    C.renderLineChart($("chart-ppo-seat-groups"), {
+      key: "ppo-seat-groups",
+      title: "Training Win Rate by Seat Count (1p–4p)",
+      xLabel: "Decisions",
+      yFmt: C.pct,
+      yRange: [0, 1],
+      refs,
+      series: ser.seat_group_win_rate || [],
+    });
     C.renderLineChart($("chart-ppo-eval"), {
       key: "ppo-eval",
       title: "Periodic Panel Evaluation (EMA Greedy)",
@@ -1244,17 +1253,42 @@
       ec.innerHTML = `<p class="empty">No evaluation result JSON files found.</p>`;
       return;
     }
+    const baseEval = STATE.evaluationsCache.find(
+      (ev) => ev.format === "coop_baseline" && String(ev.label || "").includes("baseline")
+    );
     ec.innerHTML = STATE.evaluationsCache
-      .map(
-        (ev) => `
+      .map((ev) => {
+        const isBase = baseEval && ev.file === baseEval.file;
+        const grpBadges = ev.groups
+          ? Object.entries(ev.groups)
+              .map(([g, wr]) => {
+                let dTxt = "";
+                if (baseEval && !isBase && baseEval.groups && baseEval.groups[g] != null) {
+                  const dpp = (Number(wr) - Number(baseEval.groups[g])) * 100;
+                  dTxt = ` (${dpp >= 0 ? "+" : ""}${dpp.toFixed(1)} pp)`;
+                }
+                return `<span class="badge">${esc(g)} ${C.pct(wr)}${esc(dTxt)}</span>`;
+              })
+              .join(" ")
+          : "";
+        const dbBadge =
+          ev.act3_double_boss_losses != null && ev.act3_double_boss_losses > 0
+            ? `<span class="badge">A3 f45-46: ${ev.act3_double_boss_losses}</span>`
+            : "";
+        const fwBadge =
+          ev.fight_win_calibration && ev.fight_win_calibration.delta != null
+            ? `<span class="badge">FW cal: ${(ev.fight_win_calibration.delta * 100 >= 0 ? "+" : "")}${(ev.fight_win_calibration.delta * 100).toFixed(1)} pp</span>`
+            : "";
+        return `
       <div style="border:1px solid var(--border);border-radius:8px;padding:12px;background:var(--bg-well)">
         <div class="card-header" style="margin-bottom:8px">
           <div>
-            <h3 style="font-size:13.5px">${esc(ev.label)}</h3>
+            <h3 style="font-size:13.5px">${esc(ev.label)}${ev.version != null ? " (v" + ev.version + ")" : ""}</h3>
             <p class="sub">${esc(ev.file)}${ev.model ? " · " + esc(ev.model) : ""}${ev.ascension != null ? " · A" + ev.ascension : ""}</p>
           </div>
           <span class="badge">${esc(ev.format)}</span>
         </div>
+        ${grpBadges || dbBadge || fwBadge ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">${grpBadges} ${dbBadge} ${fwBadge}</div>` : ""}
         <div class="table-wrap"><table>
           <thead><tr><th>Party</th><th class="num">Games</th><th class="num">Wins</th><th class="num">Win Rate</th><th>Wilson 95%</th><th class="num">Avg Floor</th><th class="num">Dec/s</th></tr></thead>
           <tbody>
@@ -1269,8 +1303,8 @@
               .join("")}
           </tbody>
         </table></div>
-      </div>`
-      )
+      </div>`;
+      })
       .join("");
     STATE.artifactsLoadedOnce = true;
   }

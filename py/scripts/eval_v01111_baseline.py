@@ -33,10 +33,89 @@ from spire.cycle import CycleBan
 from spire.evalpanel import load_policy_net
 from spire.host import HostConfig, HostProcess
 from spire.proto import Frame, parse_frame
-from spire.schema import G, Kind, Result
+from spire.schema import CardCol, G, Kind, PotionCol, Result, SeatCol, Table, TerminalReason, Zone
 from spire.vocab import Vocab
 
 from distill_multichar import DEFAULT_TEACHERS_V01111, DOTNET, HOST_DLL, sanitize_frame_payload, to_device
+
+
+def _safe_enum_name(enum_cls: type[Any], value: int) -> str:
+    try:
+        return str(enum_cls(int(value)).name)
+    except ValueError:
+        return f"UNKNOWN_{int(value)}"
+
+
+def _safe_vocab_name(vocab: Vocab, cat: str, idx: int) -> str | None:
+    if idx <= 0:
+        return None
+    try:
+        return vocab.name(cat, int(idx))
+    except Exception:
+        return None
+
+
+def _extract_forensics(
+    final_f: Frame,
+    last_obs: Frame | None,
+    vocab: Vocab,
+    truncated: bool,
+    last_actions: list[tuple[str, int]],
+) -> dict[str, Any]:
+    """Extract non-breaking diagnostic fields from a finished episode."""
+    info: dict[str, Any] = {
+        "terminal_reason": (
+            _safe_enum_name(TerminalReason, int(final_f.gvals[G.TERMINAL_REASON]))
+            if final_f.is_terminal
+            else "MAX_STEPS"
+        ),
+    }
+    obs = last_obs if last_obs is not None else final_f
+    boss = _safe_vocab_name(vocab, "encounter", int(obs.gvals[G.BOSS_ENCOUNTER]))
+    if boss is not None:
+        info["boss"] = boss
+    second_boss = _safe_vocab_name(vocab, "encounter", int(obs.gvals[G.SECOND_BOSS_ENCOUNTER]))
+    if second_boss is not None:
+        info["second_boss"] = second_boss
+    info["last_kind"] = _safe_enum_name(Kind, int(obs.gvals[G.KIND]))
+    info["combat_round"] = int(obs.gvals[G.COMBAT_ROUND])
+
+    seats = obs.tables[Table.SEATS]
+    if seats is not None and seats.shape[0] > 0:
+        info["seat_hp"] = [
+            [int(seats[r, SeatCol.HP]), int(seats[r, SeatCol.MAX_HP])]
+            for r in range(seats.shape[0])
+        ]
+
+    cards = obs.tables[Table.CARDS]
+    if cards is not None and cards.shape[0] > 0:
+        # Prefer Zone.DECK if present (out of combat); otherwise sum combat zones to avoid double-counting.
+        has_deck_zone = any(int(cards[r, CardCol.ZONE]) == int(Zone.DECK) for r in range(cards.shape[0]))
+        if has_deck_zone:
+            info["deck_size"] = sum(
+                max(1, int(cards[r, CardCol.COUNT]))
+                for r in range(cards.shape[0])
+                if int(cards[r, CardCol.ZONE]) == int(Zone.DECK)
+            )
+        else:
+            combat_zones = (int(Zone.DRAW), int(Zone.HAND), int(Zone.DISCARD), int(Zone.EXHAUST))
+            info["deck_size"] = sum(
+                max(1, int(cards[r, CardCol.COUNT]))
+                for r in range(cards.shape[0])
+                if int(cards[r, CardCol.ZONE]) in combat_zones
+            )
+
+    pots = obs.tables[Table.POTIONS]
+    if pots is not None and pots.shape[0] > 0:
+        info["unused_potions"] = sum(
+            1 for r in range(pots.shape[0]) if int(pots[r, PotionCol.POTION_ID]) > 0
+        )
+    else:
+        info["unused_potions"] = 0
+
+    if truncated and last_actions:
+        info["last_actions"] = [[k, a] for k, a in last_actions]
+    return info
 
 
 def _run_party_batch(
@@ -76,6 +155,8 @@ def _run_party_batch(
     slot_seed: list[int | None] = [None] * n_hosts
     slot_steps: list[int] = [0] * n_hosts
     slot_frames: list[Frame | None] = [None] * n_hosts
+    slot_last_obs: list[Frame | None] = [None] * n_hosts
+    slot_last_actions: list[list[tuple[str, int]]] = [[] for _ in range(n_hosts)]
     slot_pwin_last: list[float | None] = [None] * n_hosts
     slot_fw_sum: list[float] = [0.0] * n_hosts
     slot_fw_n: list[int] = [0] * n_hosts
@@ -94,6 +175,8 @@ def _run_party_batch(
 
     def _reset(i: int, seed: int) -> tuple[int, Frame]:
         slot_cycs[i].clear()
+        slot_last_obs[i] = None
+        slot_last_actions[i] = []
         slot_pwin_last[i] = None
         slot_fw_sum[i] = 0.0
         slot_fw_n[i] = 0
@@ -144,6 +227,7 @@ def _run_party_batch(
                         row["fight_win_mean"] = round(slot_fw_sum[i] / slot_fw_n[i], 4)
                     if slot_fw_last[i] is not None:
                         row["fight_win_last"] = round(slot_fw_last[i], 4)
+                    row.update(_extract_forensics(f, slot_last_obs[i], vocab, truncated, slot_last_actions[i]))
                     results.append(row)
                     slot_frames[i] = None
                     if pending_seeds:
@@ -204,6 +288,11 @@ def _run_party_batch(
                         slot_cycs[i].record(tf, act)
                     elif enc.history is not None:
                         slot_cycs[i].observed = None
+                    slot_last_obs[i] = tf
+                    hist = slot_last_actions[i]
+                    hist.append((_safe_enum_name(Kind, int(tf.gvals[G.KIND])), act))
+                    if len(hist) > 8:
+                        del hist[:-8]
                     step_cmds.append((i, act))
                     slot_steps[i] += 1
                     total_decisions += 1

@@ -149,6 +149,69 @@ def fight_win_calibration(report: dict[str, Any]) -> dict[str, Any] | None:
     return out or None
 
 
+def loss_forensics(report: dict[str, Any], top_k: int = 5) -> dict[str, Any] | None:
+    """Aggregate boss deaths, terminal/truncation reasons, potions, and co-op wipe vs partial-alive stats."""
+    losses = [
+        (r, s)
+        for r in (report.get("results") or [])
+        for s in (r.get("per_seed") or [])
+        if not s.get("win")
+    ]
+    if not losses:
+        return None
+    forensic_keys = ("boss", "terminal_reason", "seat_hp", "unused_potions", "last_kind")
+    if not any(any(k in s for k in forensic_keys) for _, s in losses):
+        return None
+
+    boss_counts: Counter[str] = Counter()
+    a3_boss_counts: Counter[str] = Counter()
+    term_counts: Counter[str] = Counter()
+    trunc_kinds: Counter[str] = Counter()
+    potions: list[int] = []
+    decks: list[int] = []
+    coop_partial = 0
+    coop_wipe = 0
+
+    for r, s in losses:
+        tr = s.get("terminal_reason")
+        if tr is not None:
+            term_counts[str(tr)] += 1
+        if s.get("truncated") and s.get("last_kind") is not None:
+            trunc_kinds[str(s["last_kind"])] += 1
+        boss = s.get("boss")
+        if boss:
+            bname = str(boss)
+            sb = s.get("second_boss")
+            label = f"{bname} + {sb}" if (int(s.get("floor", 0)) in (45, 46) and sb) else bname
+            boss_counts[label] += 1
+            if int(s.get("floor", 0)) in (45, 46):
+                a3_boss_counts[label] += 1
+        if isinstance(s.get("unused_potions"), (int, float)):
+            potions.append(int(s["unused_potions"]))
+        if isinstance(s.get("deck_size"), (int, float)):
+            decks.append(int(s["deck_size"]))
+        seats = s.get("seat_hp")
+        n_members = len([p for p in str(r.get("party", "")).split("+") if p])
+        if n_members > 1 and isinstance(seats, list) and seats:
+            any_alive = any(isinstance(hp, (list, tuple)) and len(hp) >= 1 and int(hp[0]) > 0 for hp in seats)
+            if any_alive:
+                coop_partial += 1
+            else:
+                coop_wipe += 1
+
+    return {
+        "losses": len(losses),
+        "boss_deaths": [[b, c] for b, c in boss_counts.most_common(top_k)],
+        "act3_double_boss_names": [[b, c] for b, c in a3_boss_counts.most_common(top_k)],
+        "terminal_reasons": dict(term_counts.most_common()),
+        "truncation_kinds": dict(trunc_kinds.most_common()),
+        "avg_unused_potions_loss": round(sum(potions) / len(potions), 2) if potions else None,
+        "avg_deck_size_loss": round(sum(decks) / len(decks), 1) if decks else None,
+        "coop_partial_alive_losses": coop_partial,
+        "coop_full_wipe_losses": coop_wipe,
+    }
+
+
 def format_report_markdown(report: dict[str, Any], baseline: dict[str, Any] | None = None) -> str:
     """Render full diagnostic Markdown report for one eval JSON (with optional baseline deltas)."""
     title = f"## Coop Eval Diagnostics — `{Path(str(report.get('model', 'model'))).name}` (v{report.get('version', '?')}, A{report.get('ascension', 10)})"
@@ -229,6 +292,33 @@ def format_report_markdown(report: dict[str, Any], baseline: dict[str, Any] | No
             dl = f"{info['delta']*100:+.1f} pp" if info["delta"] is not None else "-"
             lines.append(
                 f"- **`{key}`:** wins `{wm}` (n={info['win_n']}) vs. losses `{lm}` (n={info['loss_n']}) | separation `{dl}`"
+            )
+    lines.append("")
+
+    # 6. Loss & Truncation Forensics
+    foren = loss_forensics(report)
+    lines.append("### 6. Loss & Truncation Forensics")
+    if foren is None:
+        lines.append("- No forensic telemetry in this eval report (checkpoint eval predates forensics).")
+    else:
+        tr_s = ", ".join(f"`{k}`×{v}" for k, v in foren["terminal_reasons"].items()) or "-"
+        lines.append(f"- **Terminal reasons:** {tr_s}")
+        if foren["truncation_kinds"]:
+            tk_s = ", ".join(f"`{k}`×{v}" for k, v in foren["truncation_kinds"].items())
+            lines.append(f"- **Truncation last kinds:** {tk_s}")
+        if foren["boss_deaths"]:
+            bd_s = ", ".join(f"`{b}`×{c}" for b, c in foren["boss_deaths"])
+            lines.append(f"- **Top boss encounters on loss:** {bd_s}")
+        if foren["act3_double_boss_names"]:
+            a3_s = ", ".join(f"`{b}`×{c}" for b, c in foren["act3_double_boss_names"])
+            lines.append(f"- **Act 3 double-boss (f45–46):** {a3_s}")
+        pot_s = f"{foren['avg_unused_potions_loss']:.2f}" if foren["avg_unused_potions_loss"] is not None else "-"
+        dk_s = f"{foren['avg_deck_size_loss']:.1f}" if foren["avg_deck_size_loss"] is not None else "-"
+        lines.append(f"- **Avg unused potions (loss):** `{pot_s}` | **Avg deck size (loss):** `{dk_s}`")
+        if foren["coop_partial_alive_losses"] or foren["coop_full_wipe_losses"]:
+            lines.append(
+                f"- **Co-op loss state:** partial-alive `{foren['coop_partial_alive_losses']}` | "
+                f"full-wipe `{foren['coop_full_wipe_losses']}`"
             )
     return "\n".join(lines)
 

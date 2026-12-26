@@ -269,6 +269,54 @@ class WebDashboardHttpTests(unittest.TestCase):
         self.assertEqual(len(ck["checkpoints"]), 1)
         self.assertEqual(len(ck["evaluations"]), 1)
 
+    def test_v3_eval_discovery_and_seat_group_series(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _make_fake_repo(Path(td))
+            (root / "checkpoints" / "coop" / "v3_moe8_v1074_baseline.json").write_text(
+                json.dumps({
+                    "mode": "unified-suite",
+                    "model": "runs/coop-multichar-v3-moe8/ckpt/latest.pt",
+                    "version": 1074,
+                    "ascension": 10,
+                    "results": [
+                        {
+                            "party": "IRONCLAD",
+                            "games": 2,
+                            "wins": 1,
+                            "win_rate": 0.5,
+                            "avg_floor": 42.0,
+                            "per_seed": [
+                                {"win": True, "floor": 51, "fight_win_last": 0.8},
+                                {"win": False, "floor": 45, "fight_win_last": 0.4},
+                            ],
+                        },
+                        {
+                            "party": "IRONCLAD+SILENT",
+                            "games": 2,
+                            "wins": 0,
+                            "win_rate": 0.0,
+                            "avg_floor": 45.5,
+                            "per_seed": [
+                                {"win": False, "floor": 45, "fight_win_last": 0.3},
+                                {"win": False, "floor": 46, "fight_win_last": 0.2},
+                            ],
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            evals = D.list_evaluations(root)
+            v3 = next(e for e in evals if e["label"] == "v3_moe8_v1074_baseline")
+            self.assertEqual(v3["version"], 1074)
+            self.assertEqual(v3["groups"], {"1p": 0.5, "2p": 0.0})
+            self.assertEqual(v3["act3_double_boss_losses"], 3)
+            self.assertIsNotNone(v3["fight_win_calibration"])
+            self.assertGreater(v3["fight_win_calibration"]["delta"], 0.4)
+
+            ppo = D.load_ppo_run(root, "test-run")
+            sg = ppo["series"]["seat_group_win_rate"]
+            self.assertTrue(any(s["name"] == "1p" for s in sg))
+
         code, body = self._get("/api/sampling?run=test-run")
         self.assertEqual(code, 200)
         self.assertTrue(json.loads(body)["exists"])
