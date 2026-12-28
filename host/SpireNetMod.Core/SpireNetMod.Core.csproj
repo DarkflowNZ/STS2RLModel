@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <SpireHostIsTool>true</SpireHostIsTool>
+    <OutputType>Library</OutputType>
+    <AssemblyName>SpireNetMod.Core</AssemblyName>
+    <RootNamespace>SpireNetMod.Core</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.22.0" />
+  </ItemGroup>
+
+</Project>

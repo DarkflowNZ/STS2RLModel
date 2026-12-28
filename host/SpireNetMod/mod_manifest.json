@@ -1,0 +1,13 @@
+{
+  "id": "SpireNetMod",
+  "pck_name": "SpireNetMod",
+  "name": "SpireNet",
+  "author": "SpireNet",
+  "description": "Pure-RL Slay the Spire 2 advisor, solo auto-play, and co-op bot mod.",
+  "version": "0.1.0",
+  "min_game_version": "0.111.1",
+  "has_pck": true,
+  "has_dll": true,
+  "dependencies": [],
+  "affects_gameplay": true
+}

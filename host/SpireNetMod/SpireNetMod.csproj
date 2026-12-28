@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <AssemblyName>SpireNetMod.Impl</AssemblyName>
+    <RootNamespace>SpireNetMod</RootNamespace>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <SpireHostRef Include="Core" />
+    <SpireHostRef Include="Driver" />
+    <SpireHostRef Include="Driver.Combat" />
+    <SpireHostRef Include="Obs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\SpireNetMod.Core\SpireNetMod.Core.csproj" />
+  </ItemGroup>
+
+</Project>

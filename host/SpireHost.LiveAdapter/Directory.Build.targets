@@ -1,3 +1,0 @@
-<Project>
-  <!-- Intentionally shadows host/Directory.Build.targets so LiveAdapter uses its explicit prebuilt references. -->
-</Project>

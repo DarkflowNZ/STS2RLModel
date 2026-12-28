@@ -53,6 +53,13 @@ wsl -e bash -lc "touch /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/runs/c
 wsl -e bash -lc "/home/ashlin/.rocm/runtimes/wheel/release-wheel-multi-arch-10-2-0-9e85cc82c2e62f88/bin/python -m pytest /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/py/tests/test_phase6_configs.py"
 ```
 
+## Standalone Mod (SpireNetMod)
+
+- **Projects:** `host/SpireNetMod.Loader/` (thin `SpireNetMod.dll` loader shim for `AssemblyLoadContext.Default` dependency resolution), `host/SpireNetMod/` (`SpireNetMod.Impl.dll` Godot/Harmony runtime, Advisor, Solo/Co-op Auto-Play, Virtual Bots), `host/SpireNetMod.Core/` (pure-C# ONNX inference & tokenizer), `host/SpireNetMod.Tests/` (offline xUnit suite).
+- **Build & install:** `powershell -ExecutionPolicy Bypass -File scripts/build-spirenet-mod.ps1 -Configuration Release` (add `-SkipInstall` while `SlayTheSpire2` is running).
+- **Offline tests:** `dotnet test host/SpireNetMod.Tests/SpireNetMod.Tests.csproj -c Release --no-restore -m:1 --disable-build-servers`.
+- **ONNX export:** `py/scripts/export_onnx.py` (parity dump: `py/scripts/dump_golden_parity.py`).
+
 ## Code Style
 - Do not write inline comments, block comments, docstrings, or explanatory comments in generated or modified code.
 - Only include comments if explicitly asked in the prompt or if required by a compiler/linter directive (such as `// @ts-ignore` or `# noqa`).

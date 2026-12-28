@@ -1,0 +1,490 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Godot;
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Map;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Nodes.Screens.Map;
+using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
+using MegaCrit.Sts2.Core.Runs;
+using SpireHost.Driver;
+using SpireHost.Obs.Encoding;
+
+namespace SpireNetMod.Capture;
+
+internal static partial class LiveFrameCapture
+{
+    public static LiveFrameSnapshot? CaptureRemoteSeatFrame(int seat, bool hasOpenedChestThisFloor)
+    {
+        var rm = RunManager.Instance;
+        var run = rm?.DebugOnlyGetState();
+        if (rm == null || run == null || seat < 0 || seat >= run.Players.Count)
+        {
+            return null;
+        }
+
+        var player = run.Players[seat];
+        var encoder = EnsureEncoder();
+        var ctx = EnsureRunContext(run);
+        var cm = CombatManager.Instance;
+        bool inCombat = cm != null && cm.IsInProgress && run.CurrentRoom is CombatRoom;
+
+        if (inCombat && cm != null)
+        {
+            if (cm.IsPlayerReadyToEndTurn(player))
+            {
+                return null;
+            }
+            SyncRunContextState(ctx, run, seat, mapOpen: false, inCombat: true);
+            return CaptureCombat(encoder, ctx, cm, rm, run, player, seat);
+        }
+
+        var rewardSnap = TryCaptureRemoteRewards(encoder, ctx, rm, run, player, seat);
+        if (rewardSnap != null)
+        {
+            return rewardSnap;
+        }
+
+        if (run.CurrentRoom is RestSiteRoom)
+        {
+            SyncRunContextState(ctx, run, seat, mapOpen: false, inCombat: false);
+            return TryCaptureRemoteRestSite(encoder, ctx, rm, run, player, seat);
+        }
+
+        if (run.CurrentRoom is EventRoom)
+        {
+            SyncRunContextState(ctx, run, seat, mapOpen: false, inCombat: false);
+            return TryCaptureRemoteEvent(encoder, ctx, rm, player, seat);
+        }
+
+        if (run.CurrentRoom is TreasureRoom treasureRoom)
+        {
+            SyncRunContextState(ctx, run, seat, mapOpen: false, inCombat: false);
+            return TryCaptureRemoteTreasure(encoder, ctx, rm, run, treasureRoom, player, seat, hasOpenedChestThisFloor);
+        }
+
+        var mapSync = rm.MapSelectionSynchronizer;
+        if (mapSync != null && mapSync.GetVote(player) == null && run.Map != null)
+        {
+            SyncRunContextState(ctx, run, seat, mapOpen: true, inCombat: false);
+            return TryCaptureRemoteMap(encoder, ctx, rm, run, player, seat);
+        }
+
+        return null;
+    }
+
+    private static LiveFrameSnapshot? TryCaptureRemoteRewards(
+        ObsEncoder encoder,
+        RunContext ctx,
+        RunManager rm,
+        RunState run,
+        Player player,
+        int seat)
+    {
+        var rewardState = rm.RewardsSetSynchronizer?.GetRewardStateForPlayer(player);
+        var stack = rewardState?.rewardsStack;
+        if (stack == null || stack.Count == 0)
+        {
+            return null;
+        }
+
+        var top = stack[^1];
+        if (top?.set?.Rewards == null || top.completionSource.Task.IsCompleted)
+        {
+            return null;
+        }
+
+        SyncRunContextState(ctx, run, seat, mapOpen: false, inCombat: false);
+
+        var set = top.set;
+        var decision = new Decision(DecisionKind.Reward, source: null, actingSeat: seat, context: new RewardContext
+        {
+            Set = set,
+            Terminal = false,
+        })
+        {
+            Episode = ctx,
+        };
+
+        var bindingByKey = new Dictionary<(Verb, int), LiveActionBinding>();
+        for (int i = 0; i < set.Rewards.Count; i++)
+        {
+            var rw = set.Rewards[i];
+            if (rw.SuccessfullySelected)
+            {
+                continue;
+            }
+            if (rw is PotionReward && !player.HasOpenPotionSlots)
+            {
+                continue;
+            }
+            decision.Add(Verb.ChooseOption, seat, GameRef.OfReward(rw, i));
+            bindingByKey[(Verb.ChooseOption, i)] = new LiveActionBinding
+            {
+                Kind = SpireActionKind.ClaimReward,
+                Seat = seat,
+                Label = $"Claim {rw.RewardType}",
+                OptionIndex = i,
+            };
+        }
+
+        if (!set.DisallowSkipping)
+        {
+            decision.Add(Verb.Proceed, seat);
+            bindingByKey[(Verb.Proceed, -1)] = new LiveActionBinding
+            {
+                Kind = SpireActionKind.Proceed,
+                Seat = seat,
+                Label = "Skip Rewards",
+                OptionIndex = set.Id,
+            };
+        }
+
+        if (decision.Actions.Count == 0)
+        {
+            return null;
+        }
+
+        decision.SealForTest(allowAbandon: false);
+        var ordered = OrderBindings(decision, bindingByKey);
+        return ordered == null ? null : EncodeAndValidate(encoder, decision, ordered, player, seat);
+    }
+
+    private static LiveFrameSnapshot? TryCaptureRemoteRestSite(
+        ObsEncoder encoder,
+        RunContext ctx,
+        RunManager rm,
+        RunState run,
+        Player player,
+        int seat)
+    {
+        var sync = rm.RestSiteSynchronizer;
+        if (sync == null || sync.GetChosenOptionIndex(player.NetId).HasValue)
+        {
+            return null;
+        }
+
+        var options = sync.GetOptionsForPlayer(player);
+        if (options == null || options.Count == 0)
+        {
+            return null;
+        }
+
+        var restCtx = new RestContext
+        {
+            Options = options,
+            Successes = 0,
+        };
+
+        var decision = new Decision(DecisionKind.Rest, source: null, actingSeat: seat, context: restCtx)
+        {
+            Episode = ctx,
+        };
+
+        var bindingByKey = new Dictionary<(Verb, int), LiveActionBinding>();
+        for (int i = 0; i < options.Count; i++)
+        {
+            var opt = options[i];
+            if (!opt.IsEnabled)
+            {
+                continue;
+            }
+            if (run.Players.Count > 1 && string.Equals(opt.OptionId, "MEND", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            decision.Add(Verb.ChooseOption, seat, GameRef.OfRestOption(opt, i));
+            bindingByKey[(Verb.ChooseOption, i)] = new LiveActionBinding
+            {
+                Kind = SpireActionKind.ChooseRestOption,
+                Seat = seat,
+                Label = opt.OptionId ?? $"Rest {i}",
+                OptionIndex = i,
+            };
+        }
+
+        decision.Add(Verb.Proceed, seat);
+        bindingByKey[(Verb.Proceed, -1)] = new LiveActionBinding
+        {
+            Kind = SpireActionKind.Proceed,
+            Seat = seat,
+            Label = "Skip Rest",
+            OptionIndex = -1,
+        };
+
+        decision.SealForTest(allowAbandon: false);
+        var ordered = OrderBindings(decision, bindingByKey);
+        return ordered == null ? null : EncodeAndValidate(encoder, decision, ordered, player, seat);
+    }
+
+    private static LiveFrameSnapshot? TryCaptureRemoteEvent(
+        ObsEncoder encoder,
+        RunContext ctx,
+        RunManager rm,
+        Player player,
+        int seat)
+    {
+        var sync = rm.EventSynchronizer;
+        var eventModel = sync?.GetEventForPlayer(player);
+        if (sync == null || eventModel == null || eventModel.IsFinished)
+        {
+            return null;
+        }
+
+        if (eventModel.IsShared && sync.GetPlayerVote(player).HasValue)
+        {
+            return null;
+        }
+
+        var options = eventModel.CurrentOptions;
+        if (options == null || options.Count == 0)
+        {
+            return null;
+        }
+
+        var eventCtx = new EventContext();
+        eventCtx.BeginPage(eventModel);
+
+        var decision = new Decision(DecisionKind.Event, source: null, actingSeat: seat, context: eventCtx)
+        {
+            Episode = ctx,
+        };
+
+        var bindingByKey = new Dictionary<(Verb, int), LiveActionBinding>();
+        for (int i = 0; i < options.Count; i++)
+        {
+            var opt = options[i];
+            var info = eventCtx.AddOption(opt, i, willKillPlayer: false);
+            if (opt.IsLocked)
+            {
+                continue;
+            }
+            info.Legal = true;
+            decision.Add(Verb.ChooseOption, seat, GameRef.OfEventOption(opt, i));
+            bindingByKey[(Verb.ChooseOption, i)] = new LiveActionBinding
+            {
+                Kind = SpireActionKind.ChooseEventOption,
+                Seat = seat,
+                Label = opt.TextKey ?? $"Option {i}",
+                OptionIndex = i,
+            };
+        }
+
+        if (decision.Actions.Count == 0)
+        {
+            return null;
+        }
+
+        decision.SealForTest(allowAbandon: false);
+        var ordered = OrderBindings(decision, bindingByKey);
+        return ordered == null ? null : EncodeAndValidate(encoder, decision, ordered, player, seat);
+    }
+
+    private static LiveFrameSnapshot? TryCaptureRemoteTreasure(
+        ObsEncoder encoder,
+        RunContext ctx,
+        RunManager rm,
+        RunState run,
+        TreasureRoom treasureRoom,
+        Player player,
+        int seat,
+        bool hasOpenedChestThisFloor)
+    {
+        if (!hasOpenedChestThisFloor)
+        {
+            var chestCtx = new TreasureContext
+            {
+                Room = treasureRoom,
+                Relics = Array.Empty<RelicModel>(),
+                GoldGained = 0,
+            };
+            var chestDecision = new Decision(
+                DecisionKind.Treasure,
+                source: null,
+                actingSeat: seat,
+                subKind: (int)TreasurePhase.Chest,
+                context: chestCtx)
+            {
+                Episode = ctx,
+            };
+            chestDecision.Add(Verb.OpenChest, seat);
+            chestDecision.SealForTest(allowAbandon: false);
+            return EncodeAndValidate(
+                encoder,
+                chestDecision,
+                new List<LiveActionBinding>
+                {
+                    new LiveActionBinding
+                    {
+                        Kind = SpireActionKind.OpenChest,
+                        Seat = seat,
+                        Label = "Open Chest",
+                    },
+                },
+                player,
+                seat);
+        }
+
+        var sync = rm.TreasureRoomRelicSynchronizer;
+        var relics = sync?.CurrentRelics;
+        if (sync == null || relics == null || relics.Count == 0 || sync.GetPlayerVote(player).voteReceived)
+        {
+            return null;
+        }
+
+        var relicCtx = new TreasureContext
+        {
+            Room = treasureRoom,
+            Relics = relics,
+            GoldGained = 0,
+            Finished = false,
+        };
+        if (run.Players.Count > 1)
+        {
+            for (int s = 0; s < run.Players.Count; s++)
+            {
+                var vote = sync.GetPlayerVote(run.Players[s]);
+                relicCtx.SeatVotes.Add(vote.voteReceived && vote.index.HasValue ? vote.index.Value : -1);
+            }
+        }
+
+        var decision = new Decision(
+            DecisionKind.Treasure,
+            source: null,
+            actingSeat: seat,
+            subKind: (int)TreasurePhase.Relic,
+            context: relicCtx)
+        {
+            Episode = ctx,
+        };
+
+        var bindingByKey = new Dictionary<(Verb, int), LiveActionBinding>();
+        for (int i = 0; i < relics.Count; i++)
+        {
+            decision.Add(Verb.ChooseOption, seat, GameRef.OfTreasureRelic(relics[i], i));
+            bindingByKey[(Verb.ChooseOption, i)] = new LiveActionBinding
+            {
+                Kind = SpireActionKind.ChooseTreasureRelic,
+                Seat = seat,
+                Label = $"Take {relics[i].Id.Entry}",
+                OptionIndex = i,
+            };
+        }
+
+        decision.SealForTest(allowAbandon: false);
+        var ordered = OrderBindings(decision, bindingByKey);
+        return ordered == null ? null : EncodeAndValidate(encoder, decision, ordered, player, seat);
+    }
+
+    private static LiveFrameSnapshot? TryCaptureRemoteMap(
+        ObsEncoder encoder,
+        RunContext ctx,
+        RunManager rm,
+        RunState run,
+        Player player,
+        int seat)
+    {
+        var map = run.Map;
+        if (map == null)
+        {
+            return null;
+        }
+
+        var travelable = new List<MapPoint>(8);
+        var seen = new HashSet<MapPoint>();
+
+        var mapScreen = NMapScreen.Instance;
+        if (mapScreen != null && GodotObject.IsInstanceValid(mapScreen) && mapScreen.IsTravelEnabled && !mapScreen.IsTraveling)
+        {
+            var stack = new Stack<Node>();
+            stack.Push(mapScreen);
+            while (stack.Count > 0)
+            {
+                var cur = stack.Pop();
+                if (cur is NMapPoint node && GodotObject.IsInstanceValid(node) && node.IsEnabled && node.Point != null)
+                {
+                    if (seen.Add(node.Point))
+                    {
+                        travelable.Add(node.Point);
+                    }
+                }
+                int count = cur.GetChildCount();
+                for (int c = 0; c < count; c++)
+                {
+                    var child = cur.GetChild(c);
+                    if (child != null)
+                    {
+                        stack.Push(child);
+                    }
+                }
+            }
+        }
+        else if (run.CurrentMapPoint?.Children != null)
+        {
+            foreach (var child in run.CurrentMapPoint.Children)
+            {
+                if (child != null && seen.Add(child))
+                {
+                    travelable.Add(child);
+                }
+            }
+        }
+
+        if (travelable.Count == 0)
+        {
+            return null;
+        }
+
+        travelable.Sort(static (a, b) =>
+        {
+            int r = a.coord.row.CompareTo(b.coord.row);
+            return r != 0 ? r : a.coord.col.CompareTo(b.coord.col);
+        });
+
+        var mapCtx = new MapContext { Map = map };
+        foreach (var pt in travelable)
+        {
+            mapCtx.Travelable.Add(pt);
+        }
+
+        if (run.Players.Count > 1)
+        {
+            var sync = rm.MapSelectionSynchronizer;
+            for (int s = 0; s < run.Players.Count; s++)
+            {
+                var coord = sync?.GetVote(run.Players[s])?.coord;
+                mapCtx.SeatVotes.Add(coord.HasValue ? map.GetPoint(coord.Value) : null);
+            }
+        }
+
+        var decision = new Decision(DecisionKind.Map, source: null, actingSeat: seat, context: mapCtx)
+        {
+            Episode = ctx,
+        };
+        for (int i = 0; i < travelable.Count; i++)
+        {
+            decision.Add(Verb.Travel, seat, GameRef.OfMapPoint(travelable[i]));
+        }
+
+        decision.SealForTest(allowAbandon: false);
+        var ordered = new List<LiveActionBinding>(decision.Actions.Count);
+        for (int i = 0; i < decision.Actions.Count; i++)
+        {
+            var mp = decision.Actions[i].Source.MapPoint;
+            ordered.Add(new LiveActionBinding
+            {
+                Index = i,
+                Kind = SpireActionKind.ChooseMapNode,
+                Seat = seat,
+                Label = $"{mp.PointType} ({mp.coord.row},{mp.coord.col})",
+                OptionIndex = i,
+                MapPoint = mp,
+            });
+        }
+
+        return EncodeAndValidate(encoder, decision, ordered, player, seat);
+    }
+}
