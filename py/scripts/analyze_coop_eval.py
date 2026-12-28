@@ -169,10 +169,40 @@ def loss_forensics(report: dict[str, Any], top_k: int = 5) -> dict[str, Any] | N
     trunc_kinds: Counter[str] = Counter()
     potions: list[int] = []
     decks: list[int] = []
+    death_potions_ps: list[float] = []
+    death_decks_ps: list[float] = []
+    grp_data: dict[str, dict[str, Any]] = {}
     coop_partial = 0
     coop_wipe = 0
 
+    for r in report.get("results") or []:
+        grp = _group_label(str(r.get("party", "")))
+        n_members = max(1, len([p for p in str(r.get("party", "")).split("+") if p]))
+        gd = grp_data.setdefault(
+            grp,
+            {
+                "losses": 0,
+                "deaths": 0,
+                "truncated": 0,
+                "death_potions_ps": [],
+                "death_decks_ps": [],
+                "win_decks_ps": [],
+            },
+        )
+        for s in r.get("per_seed") or []:
+            if s.get("win") and isinstance(s.get("deck_size"), (int, float)):
+                gd["win_decks_ps"].append(float(s["deck_size"]) / n_members)
+
     for r, s in losses:
+        grp = _group_label(str(r.get("party", "")))
+        n_members = max(1, len([p for p in str(r.get("party", "")).split("+") if p]))
+        gd = grp_data[grp]
+        gd["losses"] += 1
+        is_trunc = bool(s.get("truncated")) or str(s.get("terminal_reason")) == "MAX_STEPS"
+        if is_trunc:
+            gd["truncated"] += 1
+        else:
+            gd["deaths"] += 1
         tr = s.get("terminal_reason")
         if tr is not None:
             term_counts[str(tr)] += 1
@@ -188,16 +218,37 @@ def loss_forensics(report: dict[str, Any], top_k: int = 5) -> dict[str, Any] | N
                 a3_boss_counts[label] += 1
         if isinstance(s.get("unused_potions"), (int, float)):
             potions.append(int(s["unused_potions"]))
+            if not is_trunc:
+                pps = float(s["unused_potions"]) / n_members
+                death_potions_ps.append(pps)
+                gd["death_potions_ps"].append(pps)
         if isinstance(s.get("deck_size"), (int, float)):
             decks.append(int(s["deck_size"]))
+            if not is_trunc:
+                dps = float(s["deck_size"]) / n_members
+                death_decks_ps.append(dps)
+                gd["death_decks_ps"].append(dps)
         seats = s.get("seat_hp")
-        n_members = len([p for p in str(r.get("party", "")).split("+") if p])
         if n_members > 1 and isinstance(seats, list) and seats:
             any_alive = any(isinstance(hp, (list, tuple)) and len(hp) >= 1 and int(hp[0]) > 0 for hp in seats)
             if any_alive:
                 coop_partial += 1
             else:
                 coop_wipe += 1
+
+    by_group: dict[str, dict[str, Any]] = {}
+    for grp, gd in sorted(grp_data.items()):
+        dp = gd["death_potions_ps"]
+        dd = gd["death_decks_ps"]
+        wd = gd["win_decks_ps"]
+        by_group[grp] = {
+            "losses": gd["losses"],
+            "deaths": gd["deaths"],
+            "truncated": gd["truncated"],
+            "avg_unused_potions_death_per_seat": round(sum(dp) / len(dp), 2) if dp else None,
+            "avg_deck_size_death_per_seat": round(sum(dd) / len(dd), 1) if dd else None,
+            "avg_deck_size_win_per_seat": round(sum(wd) / len(wd), 1) if wd else None,
+        }
 
     return {
         "losses": len(losses),
@@ -207,6 +258,9 @@ def loss_forensics(report: dict[str, Any], top_k: int = 5) -> dict[str, Any] | N
         "truncation_kinds": dict(trunc_kinds.most_common()),
         "avg_unused_potions_loss": round(sum(potions) / len(potions), 2) if potions else None,
         "avg_deck_size_loss": round(sum(decks) / len(decks), 1) if decks else None,
+        "avg_unused_potions_death_per_seat": round(sum(death_potions_ps) / len(death_potions_ps), 2) if death_potions_ps else None,
+        "avg_deck_size_death_per_seat": round(sum(death_decks_ps) / len(death_decks_ps), 1) if death_decks_ps else None,
+        "by_group": by_group,
         "coop_partial_alive_losses": coop_partial,
         "coop_full_wipe_losses": coop_wipe,
     }
@@ -314,7 +368,21 @@ def format_report_markdown(report: dict[str, Any], baseline: dict[str, Any] | No
             lines.append(f"- **Act 3 double-boss (f45–46):** {a3_s}")
         pot_s = f"{foren['avg_unused_potions_loss']:.2f}" if foren["avg_unused_potions_loss"] is not None else "-"
         dk_s = f"{foren['avg_deck_size_loss']:.1f}" if foren["avg_deck_size_loss"] is not None else "-"
-        lines.append(f"- **Avg unused potions (loss):** `{pot_s}` | **Avg deck size (loss):** `{dk_s}`")
+        pot_ps = f"{foren['avg_unused_potions_death_per_seat']:.2f}" if foren.get("avg_unused_potions_death_per_seat") is not None else "-"
+        dk_ps = f"{foren['avg_deck_size_death_per_seat']:.1f}" if foren.get("avg_deck_size_death_per_seat") is not None else "-"
+        lines.append(
+            f"- **Avg unused potions (loss team / death per-seat):** `{pot_s}` / `{pot_ps}` | "
+            f"**Avg deck size (loss team / death per-seat):** `{dk_s}` / `{dk_ps}`"
+        )
+        if foren.get("by_group"):
+            lines.append("")
+            lines.append("| Seats | Deaths | Truncated | Death Potions/Seat | Death Deck/Seat | Win Deck/Seat |")
+            lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+            for grp, g in sorted(foren["by_group"].items()):
+                gp = f"{g['avg_unused_potions_death_per_seat']:.2f}" if g["avg_unused_potions_death_per_seat"] is not None else "-"
+                gd = f"{g['avg_deck_size_death_per_seat']:.1f}" if g["avg_deck_size_death_per_seat"] is not None else "-"
+                gw = f"{g['avg_deck_size_win_per_seat']:.1f}" if g["avg_deck_size_win_per_seat"] is not None else "-"
+                lines.append(f"| `{grp}` | {g['deaths']} | {g['truncated']} | {gp} | {gd} | {gw} |")
         if foren["coop_partial_alive_losses"] or foren["coop_full_wipe_losses"]:
             lines.append(
                 f"- **Co-op loss state:** partial-alive `{foren['coop_partial_alive_losses']}` | "

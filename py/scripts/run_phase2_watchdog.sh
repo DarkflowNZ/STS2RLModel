@@ -20,6 +20,18 @@ RAM_CHECK_INTERVAL_S=60
 RAM_GRACE_S=300
 KEEP_MILESTONES=6
 RECYCLE_FLAG="/tmp/spirenet_ram_recycle"
+EVAL_FLAG="/tmp/spirenet_eval_pause"
+ENABLE_AUTO_EVAL="${ENABLE_AUTO_EVAL:-1}"
+EVAL_EVERY="${EVAL_EVERY:-250}"
+EVAL_START="${EVAL_START:-1850}"
+EVAL_PARALLEL="${EVAL_PARALLEL:-16}"
+EVAL_SOLO_GAMES="${EVAL_SOLO_GAMES:-16}"
+EVAL_COOP_GAMES="${EVAL_COOP_GAMES:-12}"
+EVAL_ASCENSION="${EVAL_ASCENSION:-10}"
+EVAL_SEED_BASE="${EVAL_SEED_BASE:-2000}"
+EVAL_BASELINE="$REPO/checkpoints/coop/v3_moe8_v1074_baseline.json"
+EVAL_OUT_DIR="$REPO/checkpoints/coop"
+LAST_FAILED_EVAL_VER=""
 
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
@@ -29,7 +41,7 @@ fi
 
 echo "$$" > /tmp/spirenet_watchdog.pid
 cleanup_pid() {
-    rm -f /tmp/spirenet_watchdog.pid "$RECYCLE_FLAG"
+    rm -f /tmp/spirenet_watchdog.pid "$RECYCLE_FLAG" "$EVAL_FLAG"
 }
 trap cleanup_pid EXIT
 
@@ -49,14 +61,65 @@ prune_milestones() {
     fi
 }
 
+check_due_eval() {
+    [ "$ENABLE_AUTO_EVAL" = "1" ] || return 1
+    local due_ver
+    due_ver=$("$PY" -B "$REPO/py/scripts/auto_eval_milestones.py" \
+        --run coop-multichar-v3-moe8 \
+        --run-dir "$RUN_DIR" \
+        --out-dir "$EVAL_OUT_DIR" \
+        --every "$EVAL_EVERY" \
+        --start "$EVAL_START" \
+        --check-only 2>/dev/null) || return 1
+    if [ -n "$LAST_FAILED_EVAL_VER" ] && [ "$due_ver" = "$LAST_FAILED_EVAL_VER" ]; then
+        return 1
+    fi
+    echo "$due_ver"
+    return 0
+}
+
+run_gpu_eval() {
+    local due_ver="$1"
+    local eval_log="$REPO/runs/milestone_eval_v${due_ver}_$(date +%Y%m%d_%H%M%S).log"
+    echo "=== [$(date -Is)] Starting GPU greedy eval for milestone v${due_ver} (parallel=${EVAL_PARALLEL}, solo=${EVAL_SOLO_GAMES}, coop=${EVAL_COOP_GAMES}) -> $eval_log ===" | tee -a "$WD_LOG"
+    pkill -9 -f 'spire\.train' 2>/dev/null || true
+    pkill -9 -f 'SpireHost\.dll' 2>/dev/null || true
+    sleep 5
+    "$PY" -B -u "$REPO/py/scripts/auto_eval_milestones.py" \
+        --run coop-multichar-v3-moe8 \
+        --run-dir "$RUN_DIR" \
+        --out-dir "$EVAL_OUT_DIR" \
+        --baseline "$EVAL_BASELINE" \
+        --every "$EVAL_EVERY" \
+        --start "$EVAL_START" \
+        --device cuda \
+        --parallel "$EVAL_PARALLEL" \
+        --solo-games "$EVAL_SOLO_GAMES" \
+        --coop-games "$EVAL_COOP_GAMES" \
+        --ascension "$EVAL_ASCENSION" \
+        --seed-base "$EVAL_SEED_BASE" \
+        --stream \
+        --once </dev/null >>"$eval_log" 2>&1
+    local eval_rc=$?
+    pkill -9 -f 'SpireHost\.dll' 2>/dev/null || true
+    if [ "$eval_rc" -eq 0 ]; then
+        echo "=== [$(date -Is)] GPU greedy eval for milestone v${due_ver} completed successfully ===" | tee -a "$WD_LOG"
+        LAST_FAILED_EVAL_VER=""
+    else
+        echo "=== [$(date -Is)] GPU greedy eval for milestone v${due_ver} FAILED (rc=${eval_rc}); see $eval_log. Skipping retry for v${due_ver} and resuming training. ===" | tee -a "$WD_LOG"
+        LAST_FAILED_EVAL_VER="$due_ver"
+    fi
+}
+
 echo "=== [$(date -Is)] WATCHDOG START pid=$$ ===" | tee -a "$WD_LOG"
 echo "Config: $REPO/py/$CONFIG_REL" | tee -a "$WD_LOG"
 echo "Seed:   $SEED_CKPT" | tee -a "$WD_LOG"
 echo "STOP file: $STOP_FILE" | tee -a "$WD_LOG"
 echo "RAM guard: recycle if MemAvailable < ${RAM_MIN_AVAIL_MB} MiB (check every ${RAM_CHECK_INTERVAL_S}s after ${RAM_GRACE_S}s grace)" | tee -a "$WD_LOG"
+echo "Auto GPU eval: enabled=${ENABLE_AUTO_EVAL} every=${EVAL_EVERY} start=${EVAL_START} parallel=${EVAL_PARALLEL} solo=${EVAL_SOLO_GAMES} coop=${EVAL_COOP_GAMES}" | tee -a "$WD_LOG"
 echo "Milestones: keep newest ${KEEP_MILESTONES} (u*.pt); latest.pt is never pruned" | tee -a "$WD_LOG"
 
-rm -f "$RECYCLE_FLAG"
+rm -f "$RECYCLE_FLAG" "$EVAL_FLAG"
 cd "$REPO/py" || exit 1
 
 if [ -f "$STOP_FILE" ]; then
@@ -72,7 +135,12 @@ while true; do
     fi
 
     prune_milestones
-    rm -f "$RECYCLE_FLAG"
+    rm -f "$RECYCLE_FLAG" "$EVAL_FLAG"
+
+    if due_ver=$(check_due_eval); then
+        run_gpu_eval "$due_ver"
+        [ -f "$STOP_FILE" ] && exit 0
+    fi
 
     attempt=$((restarts + 1))
     RUN_LOG="$REPO/runs/phase2_resume_$(date +%Y%m%d_%H%M%S)_a${attempt}.log"
@@ -115,6 +183,12 @@ while true; do
                 kill -TERM "$TRAIN_PID" 2>/dev/null || true
                 exit 0
             fi
+            if due_ver=$(check_due_eval); then
+                echo "=== [$(date -Is)] Milestone v${due_ver} due; pausing training (SIGTERM pid=${TRAIN_PID}) for GPU greedy eval ===" | tee -a "$WD_LOG"
+                echo "$due_ver" > "$EVAL_FLAG"
+                kill -TERM "$TRAIN_PID" 2>/dev/null || true
+                exit 0
+            fi
             slept=0
             while [ "$slept" -lt "$RAM_CHECK_INTERVAL_S" ]; do
                 kill -0 "$TRAIN_PID" 2>/dev/null || exit 0
@@ -135,9 +209,26 @@ while true; do
     prune_milestones
 
     if [ -f "$STOP_FILE" ]; then
-        rm -f "$RECYCLE_FLAG"
+        rm -f "$RECYCLE_FLAG" "$EVAL_FLAG"
         echo "=== [$(date -Is)] STOP file present after exit; watchdog done. ===" | tee -a "$WD_LOG"
         exit 0
+    fi
+
+    if [ -f "$EVAL_FLAG" ]; then
+        due_ver=$(cat "$EVAL_FLAG" 2>/dev/null || true)
+        rm -f "$EVAL_FLAG" "$RECYCLE_FLAG"
+        if [ -z "$due_ver" ]; then
+            due_ver=$(check_due_eval || true)
+        fi
+        if [ -n "$due_ver" ]; then
+            run_gpu_eval "$due_ver"
+        fi
+        if [ -f "$STOP_FILE" ]; then
+            echo "=== [$(date -Is)] STOP file present after GPU eval; watchdog done. ===" | tee -a "$WD_LOG"
+            exit 0
+        fi
+        sleep "$BACKOFF_S"
+        continue
     fi
 
     if [ -f "$RECYCLE_FLAG" ]; then

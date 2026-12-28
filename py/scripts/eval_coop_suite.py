@@ -128,6 +128,10 @@ def format_diff_markdown(candidate: dict[str, Any], baseline: dict[str, Any] | N
     return "\n".join(lines)
 
 
+def effective_max_steps(base_max_steps: int, n_seats: int, *, scale_by_seats: bool = True) -> int:
+    return int(base_max_steps) * max(1, int(n_seats)) if scale_by_seats else int(base_max_steps)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--diff-only", nargs=2, metavar=("CANDIDATE", "BASELINE"), default=None)
@@ -141,6 +145,7 @@ def main() -> int:
     ap.add_argument("--ascension", type=int, default=10)
     ap.add_argument("--parallel", type=int, default=12)
     ap.add_argument("--max-steps", type=int, default=3500)
+    ap.add_argument("--no-scale-max-steps", action="store_true")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--out", type=Path, default=ROOT / "checkpoints" / "coop" / "eval_coop_suite.json")
     args = ap.parse_args()
@@ -176,10 +181,11 @@ def main() -> int:
     for party, seeds in plan:
         if not seeds:
             continue
+        eff_steps = effective_max_steps(args.max_steps, len(party), scale_by_seats=not args.no_scale_max_steps)
         s = _run_party_batch(
             net, tok, 27, vocab, party, seeds,
             ascension=args.ascension, parallel=args.parallel, device=device,
-            max_steps=args.max_steps, reset_flags=15131,
+            max_steps=eff_steps, reset_flags=15131,
         )
         s["deaths"] = death_floor_summary(s.get("per_seed") or [])
         results.append(s)
@@ -197,6 +203,8 @@ def main() -> int:
         "solo_games": args.solo_games,
         "coop_games": args.coop_games,
         "seed_base": args.seed_base,
+        "max_steps_per_seat": args.max_steps if not args.no_scale_max_steps else None,
+        "max_steps_flat": args.max_steps if args.no_scale_max_steps else None,
         "groups": summarize_by_group(results),
         "results": results,
     }

@@ -180,9 +180,24 @@ def compute_rebalanced_sampling(
             gwr_s = f"{gwr:.3f}" if gwr is not None else "n/a"
             log_lines.append(f"seat-group {k}p: {old_sum:.5f} -> {new_sum:.5f} (wr={gwr_s}, n={gn})")
 
-    # Optional A5 -> A10 ramp for lineups with strong A5 win rate.
     la = out.get("lineup_ascensions")
     if isinstance(la, list):
+        grp_a5: dict[int, tuple[int, float]] = {}
+        grp_a10: dict[int, tuple[int, float]] = {}
+        for k, v in outcomes.items():
+            if not isinstance(v, dict) or "|" not in k:
+                continue
+            lname, asc_s = k.rsplit("|", 1)
+            n_s = lname.count("+") + 1
+            n_v = int(v.get("n", 0))
+            wr_v = float(v.get("win_rate", 0.0))
+            if asc_s == "A5":
+                pn, pw = grp_a5.get(n_s, (0, 0.0))
+                grp_a5[n_s] = (pn + n_v, pw + wr_v * n_v)
+            elif asc_s == "A10":
+                pn, pw = grp_a10.get(n_s, (0, 0.0))
+                grp_a10[n_s] = (pn + n_v, pw + wr_v * n_v)
+
         for entry in la:
             name, pairs = str(entry[0]), entry[1]
             if not isinstance(pairs, list) or len(pairs) < 2:
@@ -190,12 +205,25 @@ def compute_rebalanced_sampling(
             by_asc = {int(a): float(p) for a, p in pairs}
             if 5 not in by_asc or 10 not in by_asc:
                 continue
+            n_s = name.count("+") + 1
             a5 = outcomes.get(f"{name}|A5")
             a10 = outcomes.get(f"{name}|A10")
             a5_n = int(a5.get("n", 0)) if isinstance(a5, dict) else 0
             a5_wr = float(a5.get("win_rate", 0.0)) if isinstance(a5, dict) else 0.0
             a10_n = int(a10.get("n", 0)) if isinstance(a10, dict) else 0
             a10_wr = float(a10.get("win_rate", 0.0)) if isinstance(a10, dict) else 0.0
+            src_tag = ""
+            if a5_n < min_games:
+                gn5, gw5 = grp_a5.get(n_s, (0, 0.0))
+                if gn5 >= min_games:
+                    a5_n = gn5
+                    a5_wr = gw5 / gn5
+                    src_tag = f" [pooled {n_s}p]"
+            if a10_n < min_games:
+                gn10, gw10 = grp_a10.get(n_s, (0, 0.0))
+                if gn10 >= min_games:
+                    a10_n = gn10
+                    a10_wr = gw10 / gn10
             cur_a10 = by_asc[10]
             new_a10 = cur_a10
             if a5_n >= min_games and a5_wr >= a10_ramp_wr:
@@ -209,7 +237,7 @@ def compute_rebalanced_sampling(
                 else:
                     entry[1] = [[5, round(1.0 - new_a10, 4)], [10, round(new_a10, 4)]]
                 log_lines.append(
-                    f"ramp {name}: A10 {cur_a10:.2f} -> {new_a10:.2f} (A5 wr={a5_wr:.3f} n={a5_n}, A10 wr={a10_wr:.3f} n={a10_n})"
+                    f"ramp {name}{src_tag}: A10 {cur_a10:.2f} -> {new_a10:.2f} (A5 wr={a5_wr:.3f} n={a5_n}, A10 wr={a10_wr:.3f} n={a10_n})"
                 )
 
     return out, log_lines
@@ -234,6 +262,15 @@ def step(
     if row is None:
         return ["no train row found"]
     sampling = json.loads((rd / "sampling.json").read_text(encoding="utf-8"))
+    if "lineup_ascensions" not in sampling:
+        active_path = rd / "sampling.active.json"
+        if active_path.exists():
+            try:
+                active = json.loads(active_path.read_text(encoding="utf-8"))
+                if isinstance(active.get("lineup_ascensions"), list) and active["lineup_ascensions"]:
+                    sampling["lineup_ascensions"] = active["lineup_ascensions"]
+            except (OSError, json.JSONDecodeError):
+                pass
     outcomes = row.get("outcomes") or {}
     updated, lines = compute_rebalanced_sampling(
         sampling,

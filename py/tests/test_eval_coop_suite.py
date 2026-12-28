@@ -8,7 +8,15 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from eval_coop_suite import death_floor_summary, format_diff_markdown, summarize_by_group
+from eval_coop_suite import death_floor_summary, effective_max_steps, format_diff_markdown, summarize_by_group
+
+
+def test_effective_max_steps_scales_by_seat_count() -> None:
+    assert effective_max_steps(3500, 1) == 3500
+    assert effective_max_steps(3500, 2) == 7000
+    assert effective_max_steps(3500, 3) == 10500
+    assert effective_max_steps(3500, 4) == 14000
+    assert effective_max_steps(3500, 4, scale_by_seats=False) == 3500
 
 
 def test_death_floor_summary_counts_double_boss() -> None:

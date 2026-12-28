@@ -103,6 +103,7 @@ def run_milestone_eval(
     seed_base: int,
     ascension: int,
     dry_run: bool = False,
+    stream: bool = False,
 ) -> tuple[bool, str]:
     ckpt = run_dir / "ckpt" / "latest.pt"
     out_json = out_dir / f"eval_{run_name}_v{milestone}.json"
@@ -131,37 +132,51 @@ def run_milestone_eval(
         return False, f"checkpoint missing: {ckpt}"
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(eval_cmd, capture_output=True, text=True, cwd=str(PY_DIR))
-    if proc.returncode != 0:
-        return False, f"eval_coop_suite failed (rc={proc.returncode}): {proc.stderr[-1000:]}"
+    if stream:
+        proc = subprocess.run(eval_cmd, cwd=str(PY_DIR))
+        if proc.returncode != 0:
+            return False, f"eval_coop_suite failed (rc={proc.returncode})"
+    else:
+        proc = subprocess.run(eval_cmd, capture_output=True, text=True, cwd=str(PY_DIR))
+        if proc.returncode != 0:
+            return False, f"eval_coop_suite failed (rc={proc.returncode}): {proc.stderr[-1000:]}"
+
+    ckpt_ver: int | str = "?"
+    try:
+        report_data = json.loads(out_json.read_text(encoding="utf-8"))
+        ckpt_ver = report_data.get("version", "?")
+    except Exception:
+        pass
 
     aproc = subprocess.run(analyze_cmd, capture_output=True, text=True, cwd=str(PY_DIR))
     report_md = aproc.stdout.strip() if aproc.returncode == 0 else f"(analyze failed rc={aproc.returncode})"
     stamp = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
     md_path = run_dir / "milestone_evals.md"
-    section = f"\n\n---\n\n<!-- milestone v{milestone} @ {stamp} -->\n\n{report_md}\n"
+    section = f"\n\n---\n\n<!-- milestone v{milestone} (ckpt v{ckpt_ver}) @ {stamp} -->\n\n{report_md}\n"
     with open(md_path, "a", encoding="utf-8") as f:
         f.write(section)
-    return True, f"Saved {out_json} and appended report to {md_path}"
+    return True, f"Saved {out_json} (ckpt v{ckpt_ver}) and appended report to {md_path}"
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--run", default="coop-multichar-v3-moe8")
     ap.add_argument("--run-dir", type=Path, default=None)
-    ap.add_argument("--milestones", default="1225,1375,1525")
+    ap.add_argument("--milestones", default="1850,2100,2350")
     ap.add_argument("--every", type=int, default=None)
     ap.add_argument("--start", type=int, default=None)
     ap.add_argument("--baseline", type=Path, default=ROOT / "checkpoints" / "coop" / "v3_moe8_v1074_baseline.json")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "checkpoints" / "coop")
-    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--device", default="cuda")
     ap.add_argument("--solo-games", type=int, default=16)
     ap.add_argument("--coop-games", type=int, default=12)
-    ap.add_argument("--parallel", type=int, default=6)
+    ap.add_argument("--parallel", type=int, default=16)
     ap.add_argument("--seed-base", type=int, default=2000)
     ap.add_argument("--ascension", type=int, default=10)
     ap.add_argument("--interval", type=float, default=300.0)
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--check-only", action="store_true")
+    ap.add_argument("--stream", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
 
@@ -172,11 +187,20 @@ def main(argv: list[str] | None = None) -> int:
     while True:
         ver = latest_run_version(run_dir)
         if ver is None:
+            if args.check_only:
+                print(f"[{args.run}] no version found in {run_dir / 'metrics.jsonl'}", file=sys.stderr, flush=True)
+                return 2
             print(f"[{args.run}] no version found in {run_dir / 'metrics.jsonl'}", flush=True)
         else:
             milestones = build_milestones(milestones_spec=ms_spec, every=args.every, start=args.start, version=ver)
             done = completed_milestones(args.out_dir, args.run)
             due = next_due_milestone(ver, milestones, done)
+            if args.check_only:
+                if due is None:
+                    print(f"[{args.run}] v{ver}: no milestone due (done={sorted(done)})", file=sys.stderr, flush=True)
+                    return 2
+                print(due, flush=True)
+                return 0
             if due is None:
                 print(f"[{args.run}] v{ver}: no milestone due (done={sorted(done)})", flush=True)
             else:
@@ -193,6 +217,7 @@ def main(argv: list[str] | None = None) -> int:
                     seed_base=args.seed_base,
                     ascension=args.ascension,
                     dry_run=args.dry_run,
+                    stream=args.stream,
                 )
                 print(msg, flush=True)
                 if not ok and args.once:

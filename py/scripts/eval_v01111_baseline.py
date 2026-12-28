@@ -61,6 +61,7 @@ def _extract_forensics(
     vocab: Vocab,
     truncated: bool,
     last_actions: list[tuple[str, int]],
+    n_seats: int = 1,
 ) -> dict[str, Any]:
     """Extract non-breaking diagnostic fields from a finished episode."""
     info: dict[str, Any] = {
@@ -80,7 +81,9 @@ def _extract_forensics(
     info["last_kind"] = _safe_enum_name(Kind, int(obs.gvals[G.KIND]))
     info["combat_round"] = int(obs.gvals[G.COMBAT_ROUND])
 
-    seats = obs.tables[Table.SEATS]
+    seats = final_f.tables[Table.SEATS]
+    if seats is None or seats.shape[0] == 0:
+        seats = obs.tables[Table.SEATS]
     if seats is not None and seats.shape[0] > 0:
         info["seat_hp"] = [
             [int(seats[r, SeatCol.HP]), int(seats[r, SeatCol.MAX_HP])]
@@ -112,6 +115,12 @@ def _extract_forensics(
         )
     else:
         info["unused_potions"] = 0
+
+    seats_div = max(1, int(n_seats))
+    if "deck_size" in info:
+        info["deck_size_per_seat"] = round(float(info["deck_size"]) / seats_div, 2)
+    if "unused_potions" in info:
+        info["unused_potions_per_seat"] = round(float(info["unused_potions"]) / seats_div, 2)
 
     if truncated and last_actions:
         info["last_actions"] = [[k, a] for k, a in last_actions]
@@ -227,7 +236,7 @@ def _run_party_batch(
                         row["fight_win_mean"] = round(slot_fw_sum[i] / slot_fw_n[i], 4)
                     if slot_fw_last[i] is not None:
                         row["fight_win_last"] = round(slot_fw_last[i], 4)
-                    row.update(_extract_forensics(f, slot_last_obs[i], vocab, truncated, slot_last_actions[i]))
+                    row.update(_extract_forensics(f, slot_last_obs[i], vocab, truncated, slot_last_actions[i], n_seats=len(party)))
                     results.append(row)
                     slot_frames[i] = None
                     if pending_seeds:
@@ -317,6 +326,7 @@ def _run_party_batch(
         "wins": wins,
         "win_rate": round(wins / max(1, n), 4),
         "truncated": sum(1 for r in results if r["truncated"]),
+        "max_steps": int(max_steps),
         "avg_act": round(sum(r["act"] for r in results) / max(1, n), 2),
         "avg_floor": round(sum(r["floor"] for r in results) / max(1, n), 2),
         "avg_steps": round(sum(r["steps"] for r in results) / max(1, n), 1),
@@ -340,6 +350,7 @@ def main() -> int:
     ap.add_argument("--ascension", type=int, default=10)
     ap.add_argument("--parallel", type=int, default=10)
     ap.add_argument("--max-steps", type=int, default=3500)
+    ap.add_argument("--no-scale-max-steps", action="store_true")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--out", type=Path, default=ROOT / "checkpoints" / "coop" / "baseline_v01111.json")
     args = ap.parse_args()
@@ -364,10 +375,11 @@ def main() -> int:
         report["version"] = int(ver)
         parties = [[c.upper() for c in args.party.split(",")]] if args.party else [[c.upper()] for c in args.chars.split(",")]
         for party in parties:
+            eff_max_steps = args.max_steps if args.no_scale_max_steps else args.max_steps * max(1, len(party))
             s = _run_party_batch(
                 net, tok, 27, vocab, party, seeds,
                 ascension=args.ascension, parallel=args.parallel, device=device,
-                max_steps=args.max_steps, reset_flags=15131,
+                max_steps=eff_max_steps, reset_flags=15131,
             )
             report["results"].append(s)
             print(

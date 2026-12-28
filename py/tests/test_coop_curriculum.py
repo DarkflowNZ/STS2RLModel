@@ -131,3 +131,27 @@ def test_rebalance_seat_groups_boosts_lagging_2p_within_bounds() -> None:
         assert 0.7 - 1e-4 <= ratio <= 1.5 + 1e-4
     assert any(ln.startswith("seat-group 2p:") for ln in lines_on)
     assert any(ln.startswith("seat-group 3p:") for ln in lines_on)
+
+
+def test_a10_ramp_uses_pooled_seat_group_when_per_lineup_n_is_low() -> None:
+    sampling = {
+        "lineups": [
+            ["DEFECT+IRONCLAD", 0.05],
+            ["IRONCLAD+SILENT", 0.05],
+            ["REGENT+SILENT", 0.05],
+        ],
+        "lineup_ascensions": [
+            ["DEFECT+IRONCLAD", [[5, 0.25], [10, 0.75]]],
+            ["IRONCLAD+SILENT", [[5, 0.25], [10, 0.75]]],
+            ["REGENT+SILENT", [[5, 0.25], [10, 0.75]]],
+        ],
+    }
+    outcomes = {
+        "DEFECT+IRONCLAD|A5": {"n": 12, "win_rate": 0.75},
+        "IRONCLAD+SILENT|A5": {"n": 10, "win_rate": 0.70},
+        "REGENT+SILENT|A5": {"n": 11, "win_rate": 0.80},
+    }
+    updated, lines = _MOD.compute_rebalanced_sampling(sampling, outcomes, min_games=30, a10_ramp_wr=0.55)
+    for _name, pairs in updated["lineup_ascensions"]:
+        assert pairs == [[5, 0.1], [10, 0.9]]
+    assert sum("[pooled 2p]" in ln for ln in lines) == 3

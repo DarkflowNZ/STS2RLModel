@@ -133,10 +133,17 @@ def test_loss_forensics_aggregates_boss_potions_and_coop_state() -> None:
     assert foren["truncation_kinds"] == {"COMBAT": 1}
     assert foren["avg_unused_potions_loss"] == 1.0
     assert foren["avg_deck_size_loss"] == 28.7
+    assert foren["avg_unused_potions_death_per_seat"] == 0.25
+    assert foren["avg_deck_size_death_per_seat"] == 15.5
+    assert foren["by_group"]["1p"]["truncated"] == 1
+    assert foren["by_group"]["1p"]["deaths"] == 0
+    assert foren["by_group"]["2p"]["deaths"] == 2
+    assert foren["by_group"]["2p"]["avg_deck_size_death_per_seat"] == 15.5
     assert foren["coop_partial_alive_losses"] == 1
     assert foren["coop_full_wipe_losses"] == 1
 
     md = ace.format_report_markdown(rep)
     assert "### 6. Loss & Truncation Forensics" in md
     assert "TIME_EATER + DECA_DONU" in md
+    assert "Death Potions/Seat" in md
     assert "partial-alive `1`" in md
