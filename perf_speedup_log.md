@@ -57,4 +57,17 @@
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Baseline | baseline | `5fa09a3` | — | `1862.7/s` (`23.62 ms`) | `9.3924 s` | `872.2` | `8112.0 MiB` | Eager, uncached 5-teacher anchor, `bmm` MoE (`bench_model` train mix: `2370/s`, `7.7 GB`) |
 | `#1` `char_experts` grouped GEMM | kept | `9697783` | f32 `2.38e-7` / bf16 `atol=3e-2` | `2818.6/s` (`15.61 ms`) | `9.5795 s` | `855.4` | `5380.0 MiB` | **-33.7% VRAM** (`bench_model` train mix: `3130/s`, `4.2 GB`, **+32.1%**); learner wall still dominated by uncached 5-teacher anchor |
-| `#2` Cache `SoloAnchorBank` outputs | kept | pending | `0.000e+00` (CPU f32, 2 epochs) | — | `4.9242 s` | `1663.7` | `5375.7 MiB` | **-48.6% learner time (1.95×)** vs `#1`; bit-exact parity across 2 epochs |
+| `#2` Cache `SoloAnchorBank` outputs | kept | `0bb35a9` | `0.000e+00` (CPU f32, 2 epochs) | — | `4.9242 s` | `1663.7` | `5375.7 MiB` | **-48.6% learner time (1.95×)** vs `#1`; bit-exact parity across 2 epochs |
+| `#3` Unlock `learner.fast=true` | reverted (stop rule) | — | `max_param_delta=3.32e-5`, `loss_fight_win=1.59e-7`, `anchor_kl=4.62e-9` (22/22 passed) | — | `5.1410 s` (`wall=5.5391 s`) | `1593.5` | `5146.4 MiB` | Reverted due to throughput regression vs `#2` (`wall_s` `+12.2%`, `SPS` `-4.2%`, `time_prep_s=0.3963 s` incl. anchor precompute on `SampleBlock`); VRAM dropped `-229.3 MiB` (`-4.3%`). Likely caused by `MicroStepper` per-bucket splitting + `pad_batch` + `round_dim` 25% headroom overhead on `19m-moe` when `graphs=false` |
+| `#8` `learner.pipeline_prepare=true` | paused | — | — | — | — | — | — | Paused pending user decision on `#3` |
+
+## Phase A Cumulative Summary (`Baseline` → `#2`)
+
+| Metric | Baseline (`5fa09a3`) | After `#1` (`9697783`) | After `#2` (`0bb35a9`) | Delta vs Baseline |
+| --- | --- | --- | --- | --- |
+| `bench_perf_v3_moe8.py` Infer `T=64 B=44` (eager) | `1862.7/s` (`23.62 ms`) | `2818.6/s` (`15.61 ms`) | `2818.6/s` (unchanged) | **+51.3%** (`-33.9%` ms) |
+| `bench_model.py` Train `mix` (`16384` tok) | `2370/s` (`7.7 GB`) | `3130/s` (`4.2 GB`) | — | **+32.1%** (`-45.5%` GB) |
+| `bench_perf_v3_moe8.py` Learner `time_train_s` | `9.3924 s` | `9.5795 s` | `4.9242 s` | **-47.6%** (`1.91×` faster) |
+| `bench_perf_v3_moe8.py` Learner `wall_s` | `9.4050 s` | `9.5917 s` | `4.9364 s` | **-47.5%** (`1.91×` faster) |
+| `bench_perf_v3_moe8.py` Learner SPS | `872.2` | `855.4` | `1663.7` | **+90.7%** |
+| `bench_perf_v3_moe8.py` Peak VRAM | `8112.0 MiB` | `5380.0 MiB` | `5375.7 MiB` | **-33.7%** (`-2736.3 MiB`) |
