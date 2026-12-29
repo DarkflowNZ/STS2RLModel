@@ -71,3 +71,43 @@
 | `bench_perf_v3_moe8.py` Learner `wall_s` | `9.4050 s` | `9.5917 s` | `4.9364 s` | **-47.5%** (`1.91×` faster) |
 | `bench_perf_v3_moe8.py` Learner SPS | `872.2` | `855.4` | `1663.7` | **+90.7%** |
 | `bench_perf_v3_moe8.py` Peak VRAM | `8112.0 MiB` | `5380.0 MiB` | `5375.7 MiB` | **-33.7%** (`-2736.3 MiB`) |
+
+## Phase B — Compiler, Graph & I/O Knobs
+
+### `#4` / `#5` ROCm Benchmarks (`19m` + `char_experts=8` + `fight_win_head`, `B=44`)
+
+| Item / Mode | Status | Parity Max Diff | `T=64 B=44` (ms / SPS / VRAM) | `T=128 B=44` (ms / SPS / VRAM) | Cold / Capture | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| Eager (post-`#1` grouped GEMM) | baseline | `0.0` (ref) | `15.03–29.76 ms` (`1479–2927/s`, `369.5 MiB`) | `24.41–30.28 ms` (`1453–1803/s`, `496.8 MiB`) | `0.024 s` | Post-`#1` eager ref; high WSL2 clock jitter across short loops (initial `bench_perf_v3_moe8.py` saw `15.61 ms` / `2818.6/s` at `T=64`, `20.78 ms` / `2117.2/s` at `T=128`) |
+| `#4a` `actor.compile=true` standalone | kept `false` (needs `actor.py` wiring) | `logits=0.00195`, `val=7.1e-5`, `fw=0.0` | **`9.094 ms` (`4838.5/s`, `306.9 MiB`)** | **`16.381 ms` (`2686.0/s`, `330.4 MiB`)** | `105.4 s` / `78.4 s` | **+65–72% faster `T=64`, +27% faster `T=128`, -17–33% VRAM.** Currently a no-op in `TorchPolicy` unless `use_graphs=true` (`py/spire/actor.py:657-661`). High-value follow-up: wire `torch.compile` directly into eager `TorchPolicy` |
+| `#4b` `learner.compile=true` | kept `false` (no-op with `fast=false`) | smoke test only (`-inf` from masked logits) | `T=64` fwd+bwd+opt: `70.64 → 30.74 ms` (**2.30×**), `1278 → 1401 MiB` | — | `145.4 s` | `py/spire/learner.py:995,1008` only pass `compile_model` to `MicroStepper` (`fast=true`). High-value follow-up: wire `torch.compile` directly into eager `Learner` |
+| `#5a` `actor.use_graphs=true` standalone | kept `false` | `logits=0.00195`, `val=3.7e-5`, `fw=0.0` | `17.735 ms` (`2481.0/s`, `674.8 MiB`) | `26.233 ms` (`1677.3/s`, `925.9 MiB`) | `0.225 s` / `0.220 s` | Slower and **+82–86% VRAM** vs best eager because `Block.forward` falls back to `bmm` during CUDA graph capture |
+| `#5b` `actor.use_graphs=true` + `actor.compile=true` | reverted (ROCm fault) | — | CRASH | — | — | First crashed with Dynamo guard break on `torch.cuda.is_current_stream_capturing()` (fixed in `0939fc6`); re-run hit `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` (`__amd_rocclr_copyBuffer`) + GPU stall. GPU recovered cleanly on health probe |
+
+### `#7` Checkpoint & Eval Cadence
+
+- **`py/configs/runs/coop_multichar_v3_moe8_perf.json`:** raised `learner.checkpoint_interval_s` from `180.0` to `600.0` (cuts 682 MiB 9p checkpoint writes by **3.3×** while capping crash rollback at ≤10 min).
+- **`py/scripts/run_phase2_watchdog.sh`:** verified `EVAL_EVERY="${EVAL_EVERY:-250}"` is already env-configurable with unchanged default `250`, and `bash -n` passes cleanly.
+
+#### Opt-In WSL2 Native ext4 (`~/spire_runs`) Migration & Sync Checklist (NOT Executed)
+
+1. **Stop live training cleanly:**
+   ```bash
+   touch /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/runs/coop-multichar-v3-moe8/STOP
+   ```
+   Confirm no `spire.train` or `run_phase2_watchdog` process remains.
+2. **Copy active run state to native WSL2 ext4:**
+   ```bash
+   mkdir -p ~/spire_runs/coop-multichar-v3-moe8/ckpt
+   rsync -ah --progress /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/runs/coop-multichar-v3-moe8/ckpt/latest.pt ~/spire_runs/coop-multichar-v3-moe8/ckpt/
+   rsync -ah /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/runs/coop-multichar-v3-moe8/metrics.jsonl ~/spire_runs/coop-multichar-v3-moe8/
+   rsync -ah /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/runs/coop-multichar-v3-moe8/train_state.json ~/spire_runs/coop-multichar-v3-moe8/
+   ```
+3. **Point run config / env var at ext4:**
+   - Set `"run_root": "/home/ashlin/spire_runs"` in the promoted run config (and `RUN_DIR="$HOME/spire_runs/coop-multichar-v3-moe8"` / `SPIRE_RUN_ROOT="$HOME/spire_runs"` for helper scripts like `coop_curriculum.py`).
+4. **Periodic backup back to Windows OneDrive (`/mnt/c/...`):**
+   ```bash
+   rsync -a --update ~/spire_runs/coop-multichar-v3-moe8/ckpt/latest.pt /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/runs/coop-multichar-v3-moe8/ckpt/
+   rsync -a --update ~/spire_runs/coop-multichar-v3-moe8/metrics.jsonl ~/spire_runs/coop-multichar-v3-moe8/train_state.json /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/runs/coop-multichar-v3-moe8/
+   ```
+5. **Rollback:** Touch `$RUN_DIR/STOP`, copy newest `latest.pt` + `metrics.jsonl` + `train_state.json` back to `/mnt/c/.../runs/coop-multichar-v3-moe8/`, and restore `"run_root": "../runs"`.
