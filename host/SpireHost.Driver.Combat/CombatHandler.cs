@@ -113,6 +113,10 @@ public sealed class CombatHandler : IRoomHandler
         }
         if (d.Actions.Count == 0)
         {
+            if (ctx.SeatCount > 1 && TryEndTurnForStuckDeadSeats(ctx, cm, rm, seats, info))
+            {
+                return HandlerStep.Progressed("dead_seat_end_turn");
+            }
             CombatStats.UnrecognisedStates++;
             return HandlerStep.Unrecognised("combat in progress but no seat can act: " + SeatReasons(info, seats.Count) + "; " + CombatReadiness.Describe(cm, rm, seats));
         }
@@ -208,6 +212,42 @@ public sealed class CombatHandler : IRoomHandler
                 actingSeat = s;
             }
         }
+    }
+
+    private static bool TryEndTurnForStuckDeadSeats(RunContext ctx, CombatManager cm, RunManager rm, IReadOnlyList<Player> seats, CombatContext info)
+    {
+        int aliveCount = 0;
+        List<int>? stuck = null;
+        for (int s = 0; s < seats.Count; s++)
+        {
+            Player p = seats[s];
+            if (p.Creature.IsAlive)
+            {
+                aliveCount++;
+                if (info.Seats[s].State != NotReady.ReadyToEndTurn)
+                {
+                    return false;
+                }
+            }
+            else if (p.PlayerCombatState != null && !cm.IsPlayerReadyToEndTurn(p))
+            {
+                stuck ??= new List<int>(seats.Count);
+                stuck.Add(s);
+            }
+        }
+        if (aliveCount == 0 || stuck == null || stuck.Count == 0)
+        {
+            return false;
+        }
+        for (int i = 0; i < stuck.Count; i++)
+        {
+            int s = stuck[i];
+            Player p = seats[s];
+            VirtualClient? client = ctx.Mp != null && ctx.IsRemoteSeat(s) ? ctx.Mp.Client(s) : null;
+            CombatStats.EndTurns++;
+            Submit(rm, client, new EndPlayerTurnAction(p, p.PlayerCombatState!.TurnNumber));
+        }
+        return true;
     }
 
     private static string SeatReasons(CombatContext info, int seatCount)

@@ -45,16 +45,19 @@ def newest_train_row(path: Path) -> dict[str, Any] | None:
 def _lineup_winrate(lineup: str, outcomes: dict[str, Any], *, min_games: int) -> tuple[float | None, int, str]:
     """Return ``(win_rate, n, label)`` preferring A10 when ``n >= min_games``, else pooled across ascensions."""
     a10 = outcomes.get(f"{lineup}|A10")
-    if isinstance(a10, dict) and int(a10.get("n", 0)) >= min_games:
+    if isinstance(a10, dict) and int(a10.get("n", 0)) >= min_games and a10.get("win_rate") is not None:
         return float(a10["win_rate"]), int(a10["n"]), "A10"
     total_n = 0
     total_w = 0.0
     prefix = f"{lineup}|A"
     for k, v in outcomes.items():
         if k.startswith(prefix) and isinstance(v, dict):
+            wr_raw = v.get("win_rate")
+            if wr_raw is None:
+                continue
             n = int(v.get("n", 0))
             total_n += n
-            total_w += float(v.get("win_rate", 0.0)) * n
+            total_w += float(wr_raw) * n
     if total_n >= min_games:
         return total_w / total_n, total_n, "all"
     return None, total_n, "low"
@@ -193,7 +196,10 @@ def compute_rebalanced_sampling(
             lname, asc_s = k.rsplit("|", 1)
             n_s = lname.count("+") + 1
             n_v = int(v.get("n", 0))
-            wr_v = float(v.get("win_rate", 0.0))
+            wr_raw = v.get("win_rate")
+            if n_v <= 0 or wr_raw is None:
+                continue
+            wr_v = float(wr_raw)
             if asc_s == "A5":
                 pn, pw = grp_a5.get(n_s, (0, 0.0))
                 grp_a5[n_s] = (pn + n_v, pw + wr_v * n_v)
@@ -211,10 +217,12 @@ def compute_rebalanced_sampling(
             n_s = name.count("+") + 1
             a5 = outcomes.get(f"{name}|A5")
             a10 = outcomes.get(f"{name}|A10")
-            a5_n = int(a5.get("n", 0)) if isinstance(a5, dict) else 0
-            a5_wr = float(a5.get("win_rate", 0.0)) if isinstance(a5, dict) else 0.0
-            a10_n = int(a10.get("n", 0)) if isinstance(a10, dict) else 0
-            a10_wr = float(a10.get("win_rate", 0.0)) if isinstance(a10, dict) else 0.0
+            a5_wr_raw = a5.get("win_rate") if isinstance(a5, dict) else None
+            a5_n = int(a5.get("n", 0)) if isinstance(a5, dict) and a5_wr_raw is not None else 0
+            a5_wr = float(a5_wr_raw) if a5_wr_raw is not None else 0.0
+            a10_wr_raw = a10.get("win_rate") if isinstance(a10, dict) else None
+            a10_n = int(a10.get("n", 0)) if isinstance(a10, dict) and a10_wr_raw is not None else 0
+            a10_wr = float(a10_wr_raw) if a10_wr_raw is not None else 0.0
             src_tag = ""
             if a5_n < min_games:
                 gn5, gw5 = grp_a5.get(n_s, (0, 0.0))
