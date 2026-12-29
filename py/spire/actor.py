@@ -654,8 +654,10 @@ class TorchPolicy:
         # compile_model: the graphs replay a torch.compile'd forward (dynamic shapes; GraphRunner warms up eagerly
         # before every capture, so compilation never happens inside one). Weights still load into ``net``. A critic
         # policy compiles its graphs' entry ``forward_critic`` (torch.compile wraps ``forward`` only; tree p7).
-        fwd = torch.compile(net, dynamic=True).eval() if compile_model and not critic else net
-        critic_fwd = torch.compile(net.forward_critic, dynamic=True) if compile_model and critic else None
+        fwd = torch.compile(net, dynamic=True).eval() if compile_model and self.cuda and not critic else net
+        critic_fwd = torch.compile(net.forward_critic, dynamic=True) if compile_model and self.cuda and critic else None
+        self._fwd = fwd
+        self._critic_fwd = critic_fwd
         self.runner = (GraphRunner(fwd, tokenizer, max_graphs=max_graphs, critic=critic,  # type: ignore[arg-type]
                                    critic_forward=critic_fwd, include_pwin=include_pwin)
                        if use_graphs and self.cuda else None)
@@ -856,7 +858,8 @@ class TorchPolicy:
         from ._gpu_lock import gpu_guard
         with gpu_guard(sync_cuda=False), torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.cuda):
             b = batch_to(batch, self.device)
-            o = self.net(b) if crit is None else self.net.forward_critic(b, torch.from_numpy(crit).to(self.device))
+            o = (self._fwd(b) if crit is None else
+                 (self._critic_fwd if self._critic_fwd is not None else self.net.forward_critic)(b, torch.from_numpy(crit).to(self.device)))
             cols = [o["logits"].float(), o["value"].float()[:, None]]
             if crit is not None:
                 cols.append(o["vc"].float())
