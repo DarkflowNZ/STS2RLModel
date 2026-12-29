@@ -264,6 +264,7 @@ def main() -> None:
     ap.add_argument("--micro-batch", type=int, default=512)
     ap.add_argument("--micro-tokens", type=int, default=16384)
     ap.add_argument("--fast", choices=("on", "off"), default="off")
+    ap.add_argument("--compile", action="store_true")
     ap.add_argument("--pipeline-prepare", action="store_true")
     ap.add_argument("--warmup", type=int, default=1)
     ap.add_argument("--reps", type=int, default=2)
@@ -299,6 +300,7 @@ def main() -> None:
         "micro_batch": args.micro_batch,
         "micro_tokens": args.micro_tokens,
         "fast": args.fast == "on",
+        "compile": args.compile,
         "pipeline_prepare": args.pipeline_prepare,
         "pool_build_s": round(pool_s, 3),
     }
@@ -327,6 +329,9 @@ def main() -> None:
         bf16=True,
         seed=args.seed,
     )
+    if args.compile:
+        import torch._dynamo as dynamo
+        dynamo.config.recompile_limit = max(dynamo.config.recompile_limit, 64)
     learner = Learner(
         net,
         tok,
@@ -335,12 +340,14 @@ def main() -> None:
         size_fn=lambda s: tok.config.bucket(s.n_tokens),
         fast=args.fast == "on",
         graphs=False,
+        compile_model=args.compile,
         confident_keep=0.2,
         confident_tau=0.9,
         confident_exempt_kinds=(1, 5, 6, 7, 8),
         solo_anchor=bank,
     )
 
+    warmup_wall_s: list[float] = []
     runs: list[dict[str, Any]] = []
     if args.pipeline_prepare:
         prep_box: list[Any] = [None]
@@ -409,7 +416,10 @@ def main() -> None:
                     "approx_kl": round(float(m["approx_kl"]), 6),
                     "peak_vram_mb": round(torch.cuda.max_memory_allocated() / 2**20, 1),
                 })
+            else:
+                warmup_wall_s.append(round(w1 - w0, 4))
 
+    out["warmup_wall_s"] = warmup_wall_s
     out["learner_runs"] = runs
     out["learner_mean"] = {
         "time_prep_s": round(float(np.mean([r["time_prep_s"] for r in runs])), 4),

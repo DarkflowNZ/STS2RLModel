@@ -996,6 +996,11 @@ class Learner:
                                         kick_acc=self._kick_acc, rules_coef=self._rules_coef_dev,
                                         rules_acc=self._rules_acc, critic_acc=self._critic_acc,
                                         ipw_value=self._ipw_value)
+        self._eager_model: nn.Module = (
+            torch.compile(self.model, dynamic=True)
+            if compile_model and cuda and self.stepper is None and cfg.critic is None
+            else self.model
+        )
         self.replica: Replica | None = None
         rdevs = normalize_replica_devices(replica_device)
         if rdevs:
@@ -2205,7 +2210,7 @@ class Learner:
         for micro in self._micro_batches(mb, sizes):
             i = torch.as_tensor(micro, device=self.device)
             micro_samples = [samples[k] for k in micro]
-            out = self._forward(self.model, micro_samples, self.teacher,
+            out = self._forward(self._eager_model, micro_samples, self.teacher,
                                 None if crit is None else crit[micro])
             logits = out["logits"]
             legal = torch.isfinite(logits)
