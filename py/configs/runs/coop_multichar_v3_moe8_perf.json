@@ -641,7 +641,7 @@
     "cpus": "",
     "gpu_priority": "",
     "switch_interval_ms": 0.0,
-    "compile": true
+    "compile": false
   },
   "hosts": {
     "command": [],
