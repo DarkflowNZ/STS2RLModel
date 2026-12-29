@@ -111,3 +111,82 @@
    rsync -a --update ~/spire_runs/coop-multichar-v3-moe8/metrics.jsonl ~/spire_runs/coop-multichar-v3-moe8/train_state.json /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/runs/coop-multichar-v3-moe8/
    ```
 5. **Rollback:** Touch `$RUN_DIR/STOP`, copy newest `latest.pt` + `metrics.jsonl` + `train_state.json` back to `/mnt/c/.../runs/coop-multichar-v3-moe8/`, and restore `"run_root": "../runs"`.
+
+## Phase C — Opt-In Sample-Efficiency Experiments (Prepared-Only, NOT Enabled)
+
+None of the items below are enabled in `py/configs/runs/coop_multichar_v3_moe8_perf.json`. Each should be tested independently as a controlled A/B run against the current baseline using `py/scripts/auto_eval_milestones.py`:
+
+```bash
+PY=/home/ashlin/.rocm/runtimes/wheel/release-wheel-multi-arch-10-2-0-9e85cc82c2e62f88/bin/python
+$PY -B py/scripts/auto_eval_milestones.py \
+  --run coop-multichar-v3-moe8 \
+  --run-dir /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/runs/coop-multichar-v3-moe8 \
+  --out-dir /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/checkpoints/coop \
+  --baseline /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/checkpoints/coop/v3_moe8_v1074_baseline.json \
+  --device cuda --parallel 16 --solo-games 16 --coop-games 12 --ascension 10 --seed-base 2000 --once
+```
+
+### `#6` Confident-Step Downsampling (`learner.confident_keep` / `learner.confident_tau`)
+
+- **Current baseline:** `"confident_keep": 0.2, "confident_tau": 0.9, "confident_exempt_kinds": [1, 5, 6, 7, 8]`
+- **Candidate A/B diffs (test one at a time; keep exempt kinds intact):**
+  ```json
+  { "learner": { "confident_tau": 0.85, "confident_keep": 0.2, "confident_exempt_kinds": [1, 5, 6, 7, 8] } }
+  ```
+  or
+  ```json
+  { "learner": { "confident_tau": 0.9, "confident_keep": 0.1, "confident_exempt_kinds": [1, 5, 6, 7, 8] } }
+  ```
+- **Watch metrics:** `kept / iteration_samples`, `loss_pi`, `approx_kl`, greedy solo/co-op win rate across 2 milestones.
+
+### `#11` Failure-Stratified Hard-Case Forks (`hard_case.failure_stratified`, `hard_case.fork_floor_max`)
+
+- **Prerequisite (`py/spire/train.py:739`):** `mode` in `("midrun_fork", "mixed")` requires a `--search` host launch spec via `hard_case.host_config` or `hosts.real_config` (never with `--allow-debug-options`).
+- **Schema verified from `py/spire/hard_case.py` (`HardCaseConfig`):**
+  ```json
+  {
+    "hard_case": {
+      "mode": "midrun_fork",
+      "p_hard": 0.25,
+      "failure_stratified": true,
+      "fork_floor_min": 6,
+      "fork_floor_max": 48,
+      "fork_bank_size": 4,
+      "max_pending_forks": 4,
+      "max_replays": 3,
+      "max_age_updates": 3000,
+      "fork_on_card_reward": true,
+      "max_snapshots_per_ep": 2,
+      "fork_min_floor_gap": 1
+    }
+  }
+  ```
+- **Watch metrics:** `hard_case` outcome bucket win rates (kept separate from `normal` outcomes), RAM usage (~5.5 MiB COW per parked snapshot), and greedy eval win rate on Act 2/3 floors.
+
+### `#12` Adaptive Co-op Curriculum (`py/scripts/coop_curriculum.py`)
+
+- Polls newest `"kind": "train"` row in `runs/<run>/metrics.jsonl` and rebalances `sampling.json` (re-read live every `sampling_poll_s: 30.0 s` without restarting training).
+- **Dry-run preview:**
+  ```bash
+  cd /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/py
+  python3 -B scripts/coop_curriculum.py --run coop-multichar-v3-moe8 --once --dry-run
+  ```
+- **Live loop (every 20 min):**
+  ```bash
+  cd /mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/py
+  python3 -B scripts/coop_curriculum.py --run coop-multichar-v3-moe8 --interval 1200
+  ```
+- **Watch metrics:** per-lineup win rates within 1p/2p/3p/4p seat groups (seat-group totals remain fixed by default).
+
+### `#13` PPO Epochs & LR Sweep (`ppo.epochs=3` / `ppo.lr`)
+
+- **Calibration context:** observed `approx_kl` is `0.0039–0.0062` vs `target_kl=0.03` and `kl_lr_target=0.006`. After `#1` + `#2` cut learner wall time by `47.5%` (`9.4050 → 4.9364 s`), a 3rd PPO epoch (~`+50%` learner compute) is now affordable if sample efficiency improves.
+- **Candidate A/B diffs (test separately):**
+  ```json
+  { "ppo": { "epochs": 3 } }
+  ```
+  or conservative LR bump (still below `target_kl=0.03`):
+  ```json
+  { "ppo": { "lr": 2.0e-5, "kl_lr_target": 0.008 } }
+  ```
+- **Watch metrics:** `approx_kl` (abort/revert if sustained `> 0.02`), `clipfrac`, `anchor_kl`, and greedy milestone win rate.
