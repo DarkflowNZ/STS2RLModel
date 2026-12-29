@@ -60,7 +60,7 @@ public sealed partial class ObsEncoder
             bool wasVisited = Contains(visited, p.coord);
             row[MapNodeC.State] = isCur ? MapNodeState.Current : wasVisited ? MapNodeState.Visited : _reachable.Contains(p) ? MapNodeState.Reachable : MapNodeState.Normal;
             // a visited '?' shows the room it turned out to be: MapPointHistory[act][row].Rooms[0] (Nodes.Screens.Map/NNormalMapPoint.cs:327-335)
-            if ((isCur || wasVisited) && p.PointType == MapPointType.Unknown && act < history.Count && p.coord.row >= 0 && p.coord.row < history[act].Count)
+            if ((isCur || wasVisited) && p.PointType == MapPointType.Unknown && act >= 0 && act < history.Count && p.coord.row >= 0 && p.coord.row < history[act].Count)
             {
                 List<MapPointRoomHistoryEntry> rooms = history[act][p.coord.row].Rooms;
                 if (rooms.Count > 0)

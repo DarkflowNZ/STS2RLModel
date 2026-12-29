@@ -2183,6 +2183,11 @@ class Learner:
         self.opt.zero_grad(set_to_none=True)
         kl_sum = torch.zeros((), device=self.device)
         ok = True
+        fw_acc_tmp = torch.zeros_like(self._fw_acc) if self._fw_acc is not None else None
+        anchor_acc_tmp = torch.zeros_like(self._anchor_acc) if self._anchor_acc is not None else None
+        kick_acc_tmp = torch.zeros_like(self._kick_acc) if self._kick_acc is not None else None
+        rules_acc_tmp = torch.zeros_like(self._rules_acc) if self._rules_acc is not None else None
+        critic_acc_tmp = torch.zeros_like(self._critic_acc) if self._critic_acc is not None else None
         for micro in self._micro_batches(mb, sizes):
             i = torch.as_tensor(micro, device=self.device)
             micro_samples = [samples[k] for k in micro]
@@ -2262,7 +2267,7 @@ class Learner:
             loss = (loss_pi - bonus + uniform_ce + cfg.vf_coef * loss_v + cfg.aux_win * loss_win
                     + cfg.aux_floors * loss_fl + cfg.aux_hp * loss_hp)
             if cfg.aux_fight_win > 0.0:
-                assert self._fw_acc is not None
+                assert self._fw_acc is not None and fw_acc_tmp is not None
                 fw_tgt = (T.hp[i] > 0.0).float()
                 fw_logit = out["fight_win_logit"]
                 fw_bce = F.binary_cross_entropy_with_logits(fw_logit, fw_tgt, reduction="none")
@@ -2270,27 +2275,29 @@ class Learner:
                 loss = loss + cfg.aux_fight_win * loss_fw
                 with torch.no_grad():
                     fw_pred = (fw_logit > 0.0).float()
-                    self._fw_acc.add_(torch.stack([(fw_bce * hm).sum(), ((fw_pred == fw_tgt).float() * hm).sum(), hm.sum()]))
+                    fw_acc_tmp.add_(torch.stack([(fw_bce * hm).sum(), ((fw_pred == fw_tgt).float() * hm).sum(), hm.sum()]))
             if self.teacher is not None:
+                assert kick_acc_tmp is not None
                 loss = loss + kick_loss(out, pmf, torch.ones_like(pmf), den["pol"], den["all"], *self._kick_coef,
-                                        self._kick_acc, None if self._smooth is None else self._smooth[T.kinds[i]])
+                                        kick_acc_tmp, None if self._smooth is None else self._smooth[T.kinds[i]])
             if self.solo_anchor is not None:
-                assert self._anchor_acc is not None
+                assert self._anchor_acc is not None and anchor_acc_tmp is not None
                 loss = loss + self.solo_anchor.compute_loss(
                     micro_samples, logits, v, pmf, den["pol"], den["all"],
-                    T.kinds[i], self.tokenizer, cfg.solo_anchor, self._anchor_acc,
+                    T.kinds[i], self.tokenizer, cfg.solo_anchor, anchor_acc_tmp,
                 )
             if self.distil:
-                distil_sums(v, ret, torch.ones_like(pmf), loss, self._kick_acc)
-            if self._rules_coef_dev is not None:  # spire.rules: the removal teach term
-                assert self._rules_acc is not None
+                assert kick_acc_tmp is not None
+                distil_sums(v, ret, torch.ones_like(pmf), loss, kick_acc_tmp)
+            if self._rules_coef_dev is not None:
+                assert self._rules_acc is not None and rules_acc_tmp is not None
                 loss = loss + teach_loss(out, torch.ones_like(pmf), den["all"], self._rules_coef_dev,
-                                         1.0 if epoch == 0 else 0.0, self._rules_acc)
-            if cfg.critic is not None:  # the tower's losses (spire.trainstep.critic_loss, the captured step's terms)
-                assert ret_c is not None and self._critic_acc is not None
+                                         1.0 if epoch == 0 else 0.0, rules_acc_tmp)
+            if cfg.critic is not None:
+                assert ret_c is not None and self._critic_acc is not None and critic_acc_tmp is not None
                 rc = ret_c[i]
                 loss = loss + critic_loss(out, rc[:, 0], rc[:, 1], rc[:, 2], torch.ones_like(pmf), den["all"],
-                                          cfg.critic.coef, self._critic_acc)
+                                          cfg.critic.coef, critic_acc_tmp)
             if not torch.isfinite(loss):
                 ok = False
                 break
@@ -2325,6 +2332,16 @@ class Learner:
             with torch.no_grad():
                 acc.critic_gn += gn_c.reshape(()) if ok else 0.0
         if ok:
+            if self._fw_acc is not None and fw_acc_tmp is not None:
+                self._fw_acc.add_(fw_acc_tmp)
+            if self._anchor_acc is not None and anchor_acc_tmp is not None:
+                self._anchor_acc.add_(anchor_acc_tmp)
+            if self._kick_acc is not None and kick_acc_tmp is not None:
+                self._kick_acc.add_(kick_acc_tmp)
+            if self._rules_acc is not None and rules_acc_tmp is not None:
+                self._rules_acc.add_(rules_acc_tmp)
+            if self._critic_acc is not None and critic_acc_tmp is not None:
+                self._critic_acc.add_(critic_acc_tmp)
             self._minibatch_lr(kl_sum / den["pol"], acc)
             self.opt.step()
             self._ema_step()

@@ -87,7 +87,7 @@ def test_multiseat_acting_seat_routing_and_symmetry(vocab: Vocab, catalog: Catal
     assert ea != eb, (ea, eb)
 
     # Locate Ent.DECISION row in base_batch["raw"] and set ACTING_SEAT column.
-    acting_col = next(i for i, spec in enumerate(tok.layout.specs[Ent.DECISION].ids) if spec.src == G.ACTING_SEAT)
+    acting_col = tok.layout.slot(Ent.DECISION, G.ACTING_SEAT)
     dec_pos = (base_batch["types"] == int(Ent.DECISION)).nonzero(as_tuple=False)
     assert dec_pos.numel() == 1
     dec_row = int(dec_pos.item())

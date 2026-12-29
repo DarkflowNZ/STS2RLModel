@@ -207,10 +207,7 @@ internal static partial class LiveFrameCapture
             if (string.Equals(alts[k].OptionId, "SKIP", StringComparison.OrdinalIgnoreCase))
             {
                 skipAltIdx = k;
-            }
-            else
-            {
-                return null;
+                break;
             }
         }
 
@@ -459,7 +456,7 @@ internal static partial class LiveFrameCapture
             }
             if (run.Players.Count > 1 && string.Equals(opt.OptionId, "MEND", StringComparison.OrdinalIgnoreCase))
             {
-                return null;
+                continue;
             }
 
             Node? btn = room.GetButtonForOption(opt);
@@ -780,7 +777,6 @@ internal static partial class LiveFrameCapture
         LiveActionBinding binding;
         if (!alreadyOpened && invScreen != null && GodotObject.IsInstanceValid(invScreen))
         {
-            _lastOpenedShop = key;
             decision.Add(Verb.Proceed, seat);
             binding = new LiveActionBinding
             {
@@ -1141,11 +1137,9 @@ internal static partial class LiveFrameCapture
         var requireConfirm = prefs?.RequireManualConfirmation ?? false;
         var cancelable = prefs?.Cancelable ?? false;
 
-        var confirmBtn = (requireConfirm || minSelect < maxSelect)
-            ? hand.GetNodeOrNull<NConfirmButton>("%SelectModeConfirmButton")
-                ?? hand.GetNodeOrNull<NConfirmButton>("SelectModeConfirmButton")
-            : null;
-        var canConfirm = confirmBtn != null && GodotObject.IsInstanceValid(confirmBtn) && confirmBtn.Visible && confirmBtn.IsEnabled;
+        var confirmBtn = hand.GetNodeOrNull<NConfirmButton>("%SelectModeConfirmButton")
+            ?? hand.GetNodeOrNull<NConfirmButton>("SelectModeConfirmButton");
+        var canConfirm = confirmBtn != null && GodotObject.IsInstanceValid(confirmBtn) && confirmBtn.IsVisibleInTree() && confirmBtn.IsEnabled;
 
         if (cards.Count == 0 && !canConfirm)
         {

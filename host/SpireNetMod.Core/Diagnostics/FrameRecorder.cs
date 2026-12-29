@@ -248,6 +248,11 @@ public sealed class FrameRecorder : IDisposable
                 throw new EndOfStreamException($"Truncated frame header in {binPath}.");
             }
             uint len = BinaryPrimitives.ReadUInt32LittleEndian(lenBuf);
+            const uint MaxFrameBytes = 64u * 1024u * 1024u;
+            if (len > MaxFrameBytes)
+            {
+                throw new InvalidDataException($"Corrupt frame length {len} exceeds maximum {MaxFrameBytes} in {binPath}.");
+            }
             var payload = new byte[len];
             int bodyRead = ReadExactOrEof(fs, payload, 0, (int)len);
             if (bodyRead < len)

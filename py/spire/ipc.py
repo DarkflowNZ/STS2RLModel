@@ -352,6 +352,8 @@ class ShmRing:
         return seg
 
     def close(self) -> None:
+        if not hasattr(self, "ctr"):
+            return
         del self.ctr
         self.data.release()
         self.shm.close()

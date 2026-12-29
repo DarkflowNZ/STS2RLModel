@@ -114,6 +114,10 @@ internal static partial class LiveFrameCapture
         var screen = ActiveScreenContext.Instance?.GetCurrentScreen();
         if (screen is NMapScreen mapScreen && mapScreen.IsTravelEnabled && !mapScreen.IsTraveling)
         {
+            if (run.Players.Count > 1 && rm.MapSelectionSynchronizer?.GetVote(player) != null)
+            {
+                return null;
+            }
             SyncRunContextState(ctx, run, seat, mapOpen: true, inCombat: false);
             return CaptureMap(encoder, ctx, run, mapScreen, player, seat);
         }
@@ -166,13 +170,14 @@ internal static partial class LiveFrameCapture
             Episode = ctx,
         };
 
-        var ready = CombatHandler.Enumerate(cm, rm, run.Players, player, combatContext, decision, out _);
+        var localPlayer = LocalContext.GetMe(run) ?? run.Players[0];
+        var ready = CombatHandler.Enumerate(cm, rm, run.Players, localPlayer, combatContext, decision, out _);
         if (ready != NotReady.Ready || combatContext.State == null)
         {
             return null;
         }
 
-        decision.Actions.RemoveAll(a => a.Seat != seat);
+        decision.Actions.RemoveAll(a => a.Seat != seat || a.Verb == Verb.UndoEndTurn);
         if (decision.Actions.Count == 0)
         {
             return null;

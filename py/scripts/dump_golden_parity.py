@@ -35,7 +35,7 @@ def _load_frames(path: Path) -> list[bytes]:
         length = struct.unpack_from("<I", data, pos)[0]
         pos += 4
         if length == 0 or pos + length > len(data):
-            break
+            raise ValueError(f"invalid or truncated frame at offset {pos - 4}: length={length}, remaining={len(data) - pos}")
         out.append(data[pos : pos + length])
         pos += length
     return out
@@ -169,6 +169,8 @@ def main() -> int:
             "history_i16_b64": _b64(batch["history"].numpy().astype(np.int16)),
             "logits_f32_b64": _b64(logits),
         }
+        if "ban_card_ids" in batch:
+            expected["ban_card_ids_i16_b64"] = _b64(batch["ban_card_ids"].numpy().astype(np.int16))
         (args.out / f"{name}.expected.json").write_text(json.dumps(expected), encoding="utf-8")
         cases_meta.append(
             {
@@ -191,6 +193,7 @@ def main() -> int:
         "width": int(tok.width),
         "history_width": int(history_width(tok.width)),
         "tokenizer": extra.get("tokenizer", {}),
+        "has_ban_card_ids": bool(getattr(net, "ban_cond_proj", None) is not None),
         "cases": cases_meta,
     }
     (args.out / "index.json").write_text(json.dumps(index, indent=2), encoding="utf-8")

@@ -575,7 +575,7 @@ public sealed class FrameWriter
         {
             throw new InvalidOperationException("STRUCT_REF rows in a frame without the structuredRefs trailer");
         }
-        if (!publicInputsV2 && (_pubRunRows | _pubCardMetaRows | _pubFoePassiveRows | _pubCardRowExtraRows) != 0)
+        if (!publicInputsV2 && (_pubRunRows | _pubCardMetaRows | _pubFoePassiveRows | _pubCardRowExtraRows | _pubMapNodeOddsRows | _pubParentMenuRows) != 0)
         {
             throw new InvalidOperationException("PUB_* rows in a frame without the publicInputsV2 trailer");
         }

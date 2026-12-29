@@ -631,13 +631,7 @@ class SpireNet(nn.Module):
                     c2e[vid] = real_slot % config.char_experts
                     real_slot += 1
         self.register_buffer("_char_to_expert", c2e, persistent=False)
-        dec_acting_seat_col = -1
-        for col_idx, id_spec in enumerate(layout.specs[Ent.DECISION].ids):
-            if id_spec.src == G.ACTING_SEAT:
-                dec_acting_seat_col = col_idx
-                break
-        assert dec_acting_seat_col >= 0, "Ent.DECISION layout is missing G.ACTING_SEAT"
-        self._decision_acting_seat_col = dec_acting_seat_col
+        self._decision_acting_seat_col = layout.slot(Ent.DECISION, G.ACTING_SEAT)
         self.fight_win_head: nn.Linear | None = None
         if config.fight_win_head:
             with torch.random.fork_rng(devices=[]):

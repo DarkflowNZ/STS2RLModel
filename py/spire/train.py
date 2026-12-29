@@ -2454,12 +2454,14 @@ class Supervisor:
                           actors=cfg.actor.actors, envs_per_actor=cfg.hosts.envs_per_actor)
         gpu = GpuSampler(lambda rows: void(self.metrics.emit("gpu", gpus=rows)), cfg.gpu_interval_s).start()
         main = threading.current_thread() is threading.main_thread()
-        prev = signal.signal(signal.SIGINT, self._on_sigint) if main else None
+        prev_int = signal.signal(signal.SIGINT, self._on_sigint) if main else None
+        prev_term = signal.signal(signal.SIGTERM, self._on_sigint) if main else None
         try:
             code = self._run_processes() if cfg.topology == "processes" else self._run_threads()
         finally:
             if main:
-                signal.signal(signal.SIGINT, prev)
+                signal.signal(signal.SIGINT, prev_int)
+                signal.signal(signal.SIGTERM, prev_term)
             gpu.stop()
         self.agg.maybe_emit(force=True)
         self.agg.write_state()
@@ -2674,6 +2676,10 @@ class Supervisor:
         try:
             while not self._should_stop(t_start) and not errors:
                 self._drain(msg_q, 0.25)
+                if learner.is_alive() and cfg.learner.heartbeat_s > 0 and time.time() - lbeat.value > cfg.learner.heartbeat_s:
+                    self.stop_reason = self.stop_reason or f"learner heartbeat stalled ({time.time() - lbeat.value:.0f}s)"
+                    stop.set()
+                    return 1
                 self.agg.maybe_emit()
         finally:
             stop.set()

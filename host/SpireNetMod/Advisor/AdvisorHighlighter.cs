@@ -42,6 +42,10 @@ internal sealed class AdvisorHighlighter
         {
             inst.TearDown();
         }
+        else
+        {
+            _ = GameThread.InvokeAsync(inst.TearDown);
+        }
     }
 
     private void TryBuildOrRetry()

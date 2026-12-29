@@ -646,7 +646,7 @@
     "extra_args": [],
     "envs_per_actor": 56,
     "start_timeout": 180.0,
-    "reset_timeout": 90.0,
+    "reset_timeout": 180.0,
     "step_timeout": 180.0,
     "max_restarts": 10,
     "restart_window": 600.0,

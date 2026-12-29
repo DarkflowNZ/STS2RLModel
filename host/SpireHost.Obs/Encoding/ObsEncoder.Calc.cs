@@ -393,6 +393,7 @@ public sealed partial class ObsEncoder
         _kHdThresh = new int[SchemaX1.CalcMaxItems],
         _kSelfHpLoss = new int[SchemaX1.CalcMaxItems],
         _kKtShivCount = new int[SchemaX1.CalcMaxItems],
+        _kKtShivOff = new int[SchemaX1.CalcMaxItems],
         _kKtAvgOrTop = new int[SchemaX1.CalcMaxItems],
         _kOnceG = new int[SchemaX1.CalcMaxItems],
         _kOnceA = new int[SchemaX1.CalcMaxItems],
@@ -432,7 +433,7 @@ public sealed partial class ObsEncoder
         _mSecondWind = new int[1 << SchemaX1.CalcMaxItems], _mNonAtk = new int[1 << SchemaX1.CalcMaxItems],
         _mSelfLoss = new int[1 << SchemaX1.CalcMaxItems], _mTheMoon = new int[1 << SchemaX1.CalcMaxItems];
     private readonly bool[] _mUsedAttack = new bool[1 << SchemaX1.CalcMaxItems];
-    private readonly int[] _ktShivDmgBuf = new int[64];
+    private int[] _ktShivDmgBuf = new int[64];
     private int _ktShivDmgCount;
     private readonly List<int> _paying = new List<int>(16);
     private readonly List<long> _payKeys = new List<long>(16);
@@ -635,7 +636,7 @@ public sealed partial class ObsEncoder
                 continue;
             }
             // BeforeDamageReceived: ThornsPower hits attacker before ApplyDamageResults (current hit still lands; subsequent hits stop if attacker dies).
-            if (doThornsReflect && Options.UseThornsTruncCalc && thorns > 0 && _hitPowered[i] && sf >= 0 && foeCanDie[sf] && !simDead[sf])
+            if (doThornsReflect && Options.UseThornsTruncCalc && thorns > 0 && _hitPowered[i] && sf >= 0 && foeCanDie[sf] && !simDead[sf] && totalLoss < playerHp)
             {
                 int td = thorns;
                 int tb = Math.Min(simBlk[sf], td);
@@ -2670,7 +2671,9 @@ public sealed partial class ObsEncoder
                         || (useOnceBlk && (c.OnceBlkSlot0Bonus > 0 || c.OnceBlk2xBonus > 0 || (swHasBlk && c.SecondWindSlot0Per > 0)))
                         || c.IsOstySacrifice
                         || c.IsRepeatableParticleWall
-                        || hasAnySecondWindCand;
+                        || hasAnySecondWindCand
+                        || cloakClasp
+                        || (rippleBasin && attacksPlayedTurn == 0 && c.IsAttack);
                     if (!mustOptimize && c.Cost == 0 && c.Star == 0 && !c.UsesArrow)
                     {
                         bFreeSum += c.Block;
@@ -2933,9 +2936,17 @@ public sealed partial class ObsEncoder
                         continue;
                     }
                     CalcLimits baseLim = limits;
+                    if (cc.IsSkill && baseLim.MaxSkills <= 0)
+                    {
+                        continue;
+                    }
                     if (baseLim.MaxCards < int.MaxValue)
                     {
                         baseLim.MaxCards = Math.Max(0, baseLim.MaxCards - 1);
+                    }
+                    if (cc.IsSkill && baseLim.MaxSkills < int.MaxValue)
+                    {
+                        baseLim.MaxSkills = Math.Max(0, baseLim.MaxSkills - 1);
                     }
                     if (cc.Cost <= energy && cc.Star <= stars)
                     {
@@ -2961,6 +2972,14 @@ public sealed partial class ObsEncoder
                                 foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive,
                                 vitalSparkSources[..nVitalSpark], witherCardsLeft[..nWitherPw]);
                         }
+                        if ((cc.FreeMask & FreeBitSkill) != 0 && cc.IsSkill && baseLim.FreeSkl > 0 && cc.Star <= stars)
+                        {
+                            CalcLimits wLim = baseLim;
+                            wLim.FreeSkl--;
+                            TryEscapeOption(ci, energy, stars - cc.Star, in wLim,
+                                foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive,
+                                vitalSparkSources[..nVitalSpark], witherCardsLeft[..nWitherPw]);
+                        }
                         if ((cc.FreeMask & FreeBitEthereal) != 0 && baseLim.FreeEth > 0 && cc.Star <= stars)
                         {
                             CalcLimits wLim = baseLim;
@@ -2971,10 +2990,6 @@ public sealed partial class ObsEncoder
                         }
                     }
                 }
-            }
-            if (!emitFoe)
-            {
-                lossMin = sandpitEscapeLossMin;
             }
         }
         int turnRowIdx = _w.CalcCount(FrameWriter.CalcTurn);
@@ -3048,40 +3063,6 @@ public sealed partial class ObsEncoder
         int bestJudgementStar = 0;
         int bestJudgementFreeMask = 0;
         bool judgementAffordableAlone = false;
-        if (Options.CalcClassTruthMisc && limits.MaxCards > 0 && limits.MaxSkills > 0)
-        {
-            for (int ci = 0; ci < nCand; ci++)
-            {
-                ref CalcCard cc = ref _calcCards[ci];
-                continue; // v0.111.1 has no Judgement card.
-                int jEffC = cc.Cost;
-                int jEffS = cc.Star;
-                if (cc.FreeMask != 0)
-                {
-                    if ((cc.FreeMask & FreeBitAnyBoth) != 0)
-                    {
-                        jEffC = 0;
-                        jEffS = 0;
-                    }
-                    else if ((cc.FreeMask & (FreeBitAnyEng | FreeBitSkill | FreeBitEthereal)) != 0)
-                    {
-                        jEffC = 0;
-                    }
-                }
-                if (jEffC <= energy && jEffS <= stars)
-                {
-                    int thresh = 0; // v0.111.1 has no Judgement card (unreachable).
-                    if (thresh > bestJudgementThresh || (thresh == bestJudgementThresh && jEffC + jEffS < bestJudgementCost + bestJudgementStar))
-                    {
-                        bestJudgementThresh = thresh;
-                        bestJudgementCost = cc.Cost;
-                        bestJudgementStar = cc.Star;
-                        bestJudgementFreeMask = cc.FreeMask;
-                        judgementAffordableAlone = true;
-                    }
-                }
-            }
-        }
         bool bindCalcShivs = hasAnyShivCand && nFoe > 0;
         if (bindCalcShivs)
         {
@@ -3101,7 +3082,7 @@ public sealed partial class ObsEncoder
                 int ehp = _w.Get(T.Creatures, e, CreatureC.Hp);
                 int eBlock = _w.Get(T.Creatures, e, CreatureC.Block);
                 int toKill = ehp >= 0 ? ehp + eBlock : -1;
-                if (toKill != -1)
+                if (toKill > 0)
                 {
                     CalcCheck(toKill, 1, "FOE.TO_KILL");
                 }
@@ -3217,6 +3198,18 @@ public sealed partial class ObsEncoder
                     killBeforeAct = hpAfterDmg <= 0 || judgementKills || (playerSide && !skipEnemyTurn && hpAfterDmg <= poison);
                     kill = killBeforeAct
                         || (playerSide && !skipEnemyTurn && doom > 0 && !foeHeals[f] && hpAfterDmg - poison <= doom);
+                    if (kill || killBeforeAct)
+                    {
+                        int eiDie = e - allyCount;
+                        bool canDieChk = diesBeforeEnemyActsNow[f]
+                            || ((Options.CalcClassTruthMisc || Options.Calc4Truth) && diesToOrbAtEnd[f])
+                            || (eiDie >= 0 && eiDie < _cs._enemies.Count && Hook.ShouldDie(_run, _cs, _cs._enemies[eiDie], out _));
+                        if (!canDieChk)
+                        {
+                            kill = false;
+                            killBeforeAct = false;
+                        }
+                    }
                     if (Options.PublicInputsV2 && e < _calcFoePhaseFlags.Length)
                     {
                         bool diesOrbNow = (Options.CalcClassTruthMisc || Options.Calc4Truth) && diesToOrbAtEnd[f];
@@ -3741,6 +3734,8 @@ public sealed partial class ObsEncoder
         Span<int> fiendPerArr = stackalloc int[nCand];
         Span<int> selfLossArr = stackalloc int[nCand];
         Span<int> ktCountArr = stackalloc int[nCand];
+        Span<int> ktOffArr = stackalloc int[nCand];
+        _ktShivDmgCount = 0;
         Span<int> onceGArr = stackalloc int[nCand];
         Span<int> onceAArr = stackalloc int[nCand];
         Span<int> onceGAArr = stackalloc int[nCand];
@@ -3953,6 +3948,7 @@ public sealed partial class ObsEncoder
                     int ktNoBaseSum = 0;
                     int ktPbMax = 0, ktGMax = 0, ktGSMax = 0, ktGigMax = 0, ktVigMax = 0;
                     int ktCnt = 0;
+                    int ktOff = _ktShivDmgCount;
                     for (int ei = 0; ei < exhaust.Count; ei++)
                     {
                         CardModel ex = exhaust[ei];
@@ -4006,20 +4002,24 @@ public sealed partial class ObsEncoder
                         if (exGS > ktGSMax) ktGSMax = exGS;
                         if (exGig > ktGigMax) ktGigMax = exGig;
                         if (exVig > ktVigMax) ktVigMax = exVig;
-                        if (Options.CalcClassTruthMisc && limits.MaxCards < int.MaxValue && ktCnt < _ktShivDmgBuf.Length)
+                        if (Options.CalcClassTruthMisc && limits.MaxCards < int.MaxValue)
                         {
-                            _ktShivDmgBuf[ktCnt++] = exNoBase;
+                            int writeIdx = ktOff + ktCnt;
+                            if (writeIdx >= _ktShivDmgBuf.Length)
+                            {
+                                Array.Resize(ref _ktShivDmgBuf, Math.Max(_ktShivDmgBuf.Length * 2, writeIdx + 16));
+                            }
+                            _ktShivDmgBuf[writeIdx] = exNoBase;
+                            ktCnt++;
                         }
                     }
                     if (ktCnt > 1)
                     {
-                        Array.Sort(_ktShivDmgBuf, 0, ktCnt);
-                        Array.Reverse(_ktShivDmgBuf, 0, ktCnt);
+                        Array.Sort(_ktShivDmgBuf, ktOff, ktCnt);
+                        Array.Reverse(_ktShivDmgBuf, ktOff, ktCnt);
                     }
-                    if (ktCnt > _ktShivDmgCount)
-                    {
-                        _ktShivDmgCount = ktCnt;
-                    }
+                    _ktShivDmgCount = ktOff + ktCnt;
+                    ktOffArr[i] = ktOff;
                     ktCountArr[i] = ktCnt;
                     v = ktNoBaseSum * effReplay;
                     directDup = ktNoBaseSum;
@@ -4120,6 +4120,7 @@ public sealed partial class ObsEncoder
             _kTheMoon[k] = c.IsTheMoon;
             _kIsKnifeTrap[k] = c.ShivKind == CalcShivKind.KnifeTrap;
             _kKtShivCount[k] = ktCountArr[i];
+            _kKtShivOff[k] = ktOffArr[i];
             _kHandConsumed[k] = c.HandConsumed;
             _kGenShivs[k] = genShivsArr[i];
             _kGenShivDmg[k] = genShivDmgArr[i];
@@ -5251,9 +5252,10 @@ public sealed partial class ObsEncoder
                         else if (capAutoAndExtra && _kIsKnifeTrap[k] && activeKtShivsPerK[k] > 0)
                         {
                             int ktPlays = _kPlays[k] + extraPlaysPerK[k];
+                            int ktBase = _kKtShivOff[k];
                             for (int j = 0; j < _kKtShivCount[k]; j++)
                             {
-                                allGenDmg += ktPlays * _ktShivDmgBuf[j];
+                                allGenDmg += ktPlays * _ktShivDmgBuf[ktBase + j];
                             }
                         }
                         else if (_kPbBonus[k] > nonGenPb)
@@ -5292,7 +5294,7 @@ public sealed partial class ObsEncoder
                             }
                             else if (capAutoAndExtra && _kIsKnifeTrap[k] && ktNextJ[k] < _kKtShivCount[k])
                             {
-                                int dmg = _ktShivDmgBuf[ktNextJ[k]];
+                                int dmg = _ktShivDmgBuf[_kKtShivOff[k] + ktNextJ[k]];
                                 int cnt = _kPlays[k] + extraPlaysPerK[k];
                                 if (bestK < 0 || dmg > bestDmg || (dmg == bestDmg && _kPbBonus[k] > _kPbBonus[bestK]))
                                 {
@@ -5457,7 +5459,15 @@ public sealed partial class ObsEncoder
             }
             if (hasParticleWall)
             {
-                maxTaintedPlays += 12;
+                int maxPwTainted = 0;
+                for (int k = 0; k < nk; k++)
+                {
+                    if (_kParticleWall[k] && _kIsTainted[k] && _kTaintedPlays[k] > maxPwTainted)
+                    {
+                        maxPwTainted = _kTaintedPlays[k];
+                    }
+                }
+                maxTaintedPlays += 20 * maxPwTainted;
             }
             int needBuf = (maxTaintedPlays + 1) * stride;
             if (_taintedHitBuf.Length < needBuf)

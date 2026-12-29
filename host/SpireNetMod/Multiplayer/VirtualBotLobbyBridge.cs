@@ -17,10 +17,74 @@ internal static class VirtualBotLobbyBridge
 {
     private const string LogPrefix = "[SpireNetMod.LobbyBridge]";
     private static WeakReference<StartRunLobby>? _trackedLobby;
+    private static WeakReference<LoadRunLobby>? _trackedLoadLobby;
 
     public static void TrackLobby(StartRunLobby? lobby)
     {
         _trackedLobby = lobby != null ? new WeakReference<StartRunLobby>(lobby) : null;
+    }
+
+    public static void TrackLoadLobby(LoadRunLobby? lobby)
+    {
+        _trackedLoadLobby = lobby != null ? new WeakReference<LoadRunLobby>(lobby) : null;
+    }
+
+    public static bool IsHostingAnyLobby()
+    {
+        return IsHostingLobby(out _, out _) || IsHostingLoadLobby(out _, out _);
+    }
+
+    public static bool IsHostingLoadLobby(out LoadRunLobby? lobby, out NetHostGameService? hostService)
+    {
+        lobby = null;
+        hostService = null;
+
+        if (MegaCrit.Sts2.Core.Runs.RunManager.Instance?.DebugOnlyGetState() != null)
+        {
+            _trackedLoadLobby = null;
+            return false;
+        }
+
+        try
+        {
+            if (ActiveScreenContext.Instance?.GetCurrentScreen() is NMultiplayerLoadGameScreen loadScreen
+                && loadScreen._runLobby != null
+                && loadScreen._runLobby.NetService is NetHostGameService screenHs
+                && screenHs.IsConnected)
+            {
+                _trackedLoadLobby = new WeakReference<LoadRunLobby>(loadScreen._runLobby);
+                lobby = loadScreen._runLobby;
+                hostService = screenHs;
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"VirtualBotLobbyBridge.TryGetActiveLoadLobby failed: {ex.GetType().Name}: {ex.Message}");
+        }
+
+        _trackedLoadLobby = null;
+        return false;
+    }
+
+    public static bool TryGetLoadLobbyBotCharacter(ulong botId, out string? characterId)
+    {
+        characterId = null;
+        if (!IsHostingLoadLobby(out var loadLobby, out _) || loadLobby?.Run?.Players == null)
+        {
+            return false;
+        }
+
+        foreach (var p in loadLobby.Run.Players)
+        {
+            if (p.NetId == botId)
+            {
+                characterId = p.CharacterId?.Entry;
+                return !string.IsNullOrWhiteSpace(characterId);
+            }
+        }
+
+        return false;
     }
 
     public static bool IsHostingLobby(out StartRunLobby? lobby, out NetHostGameService? hostService)
@@ -28,14 +92,10 @@ internal static class VirtualBotLobbyBridge
         lobby = null;
         hostService = null;
 
-        if (_trackedLobby != null && _trackedLobby.TryGetTarget(out var tracked))
+        if (MegaCrit.Sts2.Core.Runs.RunManager.Instance?.DebugOnlyGetState() != null)
         {
-            if (tracked.NetService is NetHostGameService hs && hs.IsConnected)
-            {
-                lobby = tracked;
-                hostService = hs;
-                return true;
-            }
+            _trackedLobby = null;
+            return false;
         }
 
         try
@@ -51,15 +111,22 @@ internal static class VirtualBotLobbyBridge
                 return true;
             }
         }
-        catch
+        catch (Exception ex)
         {
+            Log.Warn($"VirtualBotLobbyBridge.TryGetActiveLoadLobby failed: {ex.GetType().Name}: {ex.Message}");
         }
 
+        _trackedLobby = null;
         return false;
     }
 
     public static string SyncBotsToLobby(int desiredBotCount, IReadOnlyList<string> characterIds)
     {
+        if (IsHostingLoadLobby(out var loadLobby, out var loadHostService) && loadLobby != null && loadHostService != null)
+        {
+            return SyncBotsToLoadLobby(loadLobby, loadHostService);
+        }
+
         if (!IsHostingLobby(out var lobby, out var hostService) || lobby == null || hostService == null)
         {
             return "Not hosting a multiplayer lobby";
@@ -95,6 +162,7 @@ internal static class VirtualBotLobbyBridge
             }
 
             int synced = 0;
+            var botIds = new List<ulong>(targetBotCount);
             for (int slot = 0; slot < targetBotCount; slot++)
             {
                 ulong botId = VirtualBotIds.ForSlot(slot);
@@ -129,6 +197,12 @@ internal static class VirtualBotLobbyBridge
                     }
                 }
 
+                botIds.Add(botId);
+                synced++;
+            }
+
+            foreach (ulong botId in botIds)
+            {
                 var readyMsg = new LobbyPlayerSetReadyMessage
                 {
                     ready = true,
@@ -138,8 +212,6 @@ internal static class VirtualBotLobbyBridge
                 {
                     hostService.BroadcastMessage(readyMsg, excludePeerId: botId, channel: 0, overrideSenderId: botId);
                 }
-
-                synced++;
             }
 
             return $"Synced {synced} bot(s) to lobby";
@@ -148,6 +220,62 @@ internal static class VirtualBotLobbyBridge
         {
             Log.Error($"{LogPrefix} SyncBotsToLobby failed: {ex}");
             return $"Lobby sync failed: {ex.Message}";
+        }
+    }
+
+    public static string SyncBotsToLoadLobby(LoadRunLobby loadLobby, NetHostGameService hostService)
+    {
+        try
+        {
+            var savedPlayers = loadLobby.Run?.Players;
+            if (savedPlayers == null || savedPlayers.Count == 0)
+            {
+                return "No players in saved run";
+            }
+
+            var botIds = new List<ulong>();
+            foreach (var p in savedPlayers)
+            {
+                if (!VirtualBotIds.IsVirtualBot(p.NetId))
+                {
+                    continue;
+                }
+                botIds.Add(p.NetId);
+                EnsurePeerData(hostService, p.NetId);
+
+                if (!loadLobby.Players.Any(lp => lp.id == p.NetId))
+                {
+                    loadLobby.OnConnectedToClientAsHost(p.NetId);
+
+                    var joinMsg = new ClientLoadJoinRequestMessage();
+                    hostService._messageBus.SendMessageToAllHandlers(joinMsg, p.NetId);
+                }
+            }
+
+            if (botIds.Count == 0)
+            {
+                return "No virtual bots in save";
+            }
+
+            foreach (ulong botId in botIds)
+            {
+                var readyMsg = new LobbyPlayerSetReadyMessage
+                {
+                    ready = true,
+                };
+                hostService._messageBus.SendMessageToAllHandlers(readyMsg, botId);
+                if (readyMsg.ShouldBroadcast)
+                {
+                    hostService.BroadcastMessage(readyMsg, excludePeerId: botId, channel: 0, overrideSenderId: botId);
+                }
+            }
+
+            return $"Rejoined {botIds.Count} bot(s) from save";
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"{LogPrefix} SyncBotsToLoadLobby failed: {ex}");
+            return $"Save lobby rejoin failed: {ex.Message}";
         }
     }
 

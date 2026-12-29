@@ -821,16 +821,18 @@ class TorchPolicy:
             for k, v in batch.items():
                 stage[k].copy_(v)
             t1 = time.perf_counter_ns()
-            out = self.runner.run({k: stage[k] for k in batch}, shape, n, clone=False)
-            host = stage["_out"][:n]
-            lv_t = [out["logits"], out["value"][:, None]]
-            if self.critic:
-                lv_t.append(out["vc"].float())
-            if self.include_pwin:
-                lv_t.append(out["pwin_logit"].float()[:, None])
-            host.copy_(torch.cat(lv_t, 1), non_blocking=True)
-            ev = torch.cuda.Event()
-            ev.record()
+            from ._gpu_lock import gpu_guard
+            with gpu_guard(sync_cuda=False):
+                out = self.runner.run({k: stage[k] for k in batch}, shape, n, clone=False)
+                host = stage["_out"][:n]
+                lv_t = [out["logits"], out["value"][:, None]]
+                if self.critic:
+                    lv_t.append(out["vc"].float())
+                if self.include_pwin:
+                    lv_t.append(out["pwin_logit"].float()[:, None])
+                host.copy_(torch.cat(lv_t, 1), non_blocking=True)
+                ev = torch.cuda.Event()
+                ev.record()
             choices = (sample_choice_keys(samples, self._verb_slot, shape.actions,
                                           exclude_discard_potion=self._exclude_discard_potion)
                        if self._choice_uniform else None)
@@ -921,11 +923,13 @@ class TorchPolicy:
         if crit_b is not None:
             stage["_np"]["crit"][:] = crit_b
         t1 = time.perf_counter_ns()
-        dev = self.runner.run_packed(stage["_buf"], shape, n)  # (n, A + 1): logits | value (| vc), on the device
-        host = stage["_out"][:n]
-        host.copy_(dev, non_blocking=True)
-        ev = torch.cuda.Event()
-        ev.record()
+        from ._gpu_lock import gpu_guard
+        with gpu_guard(sync_cuda=False):
+            dev = self.runner.run_packed(stage["_buf"], shape, n)
+            host = stage["_out"][:n]
+            host.copy_(dev, non_blocking=True)
+            ev = torch.cuda.Event()
+            ev.record()
         choices = (sample_choice_keys([enc.sample(i) for i in range(lo, hi)], self._verb_slot, shape.actions,
                                       exclude_discard_potion=self._exclude_discard_potion)
                    if self._choice_uniform else None)
@@ -950,7 +954,9 @@ class TorchPolicy:
     def finish(self, handle: _Launched) -> PolicyOut:
         t0 = time.perf_counter_ns()
         if handle.event is not None:
-            handle.event.synchronize()
+            from ._gpu_lock import gpu_guard
+            with gpu_guard(sync_cuda=False):
+                handle.event.synchronize()
         t_wait = time.perf_counter_ns() - t0
         out = handle.out
         lv = out.numpy() if isinstance(out, torch.Tensor) else out
@@ -4086,7 +4092,12 @@ class Actor:
         now = time.monotonic()
         if now >= self._t_deadline:
             self._t_deadline = now + self.cfg.deadline_interval
-            for idx in [i for i in self._busy if now > self._all[i].deadline]:
+            expired = [i for i in self._busy if now > self._all[i].deadline]
+            if expired:
+                self._pump(0.0)
+                now = time.monotonic()
+                expired = [i for i in self._busy if now > self._all[i].deadline]
+            for idx in expired:
                 env = self._all[idx]
                 if env.hc_slot is not None and env.hc_slot.state != "playing":
                     self._hc_timeout_slot(env)

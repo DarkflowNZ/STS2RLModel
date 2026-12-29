@@ -1,5 +1,6 @@
 using System;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Multiplayer;
@@ -80,7 +81,7 @@ internal sealed class VirtualBotSeat
         switch (binding.Kind)
         {
             case SpireActionKind.PlayCard:
-                if (binding.Card == null)
+                if (binding.Card == null || binding.Card.Pile?.Type != PileType.Hand || !binding.Card.CanPlayTargeting(binding.Target))
                 {
                     return false;
                 }
@@ -90,7 +91,7 @@ internal sealed class VirtualBotSeat
 
             case SpireActionKind.UsePotion:
             {
-                if (binding.Potion == null)
+                if (binding.Potion == null || binding.Potion.HasBeenRemovedFromState || player.GetPotionSlotIndex(binding.Potion) < 0)
                 {
                     return false;
                 }
@@ -120,7 +121,8 @@ internal sealed class VirtualBotSeat
                 {
                     return false;
                 }
-                SendAction(host, rm, new EndPlayerTurnAction(player, cs.RoundNumber));
+                int turnNumber = player.PlayerCombatState?.TurnNumber ?? cs.RoundNumber;
+                SendAction(host, rm, new EndPlayerTurnAction(player, turnNumber));
                 CooldownUntilUtc = DateTime.UtcNow.AddMilliseconds(350);
                 return true;
             }
@@ -165,7 +167,11 @@ internal sealed class VirtualBotSeat
                     return false;
                 }
                 var ev = rm.EventSynchronizer?.GetEventForPlayer(player);
-                if (ev != null && ev.IsShared)
+                if (ev == null || ev.IsFinished)
+                {
+                    return false;
+                }
+                if (ev.IsShared)
                 {
                     SendClientMessage(host, new VotedForSharedEventOptionMessage
                     {
@@ -183,7 +189,7 @@ internal sealed class VirtualBotSeat
                         location = loc,
                     });
                 }
-                CooldownUntilUtc = DateTime.UtcNow.AddMilliseconds(350);
+                CooldownUntilUtc = DateTime.UtcNow.AddMilliseconds(500);
                 return true;
             }
 

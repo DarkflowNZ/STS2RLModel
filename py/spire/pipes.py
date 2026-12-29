@@ -533,14 +533,23 @@ class PosixPipeMux:
     def open(self, tag: str, sink: Sink) -> "PosixPipeConn":
         if self._closed:
             raise OSError("PosixPipeMux is closed")
-        out_r, out_w = os.pipe()  # host stdout -> actor
-        in_r, in_w = os.pipe()  # actor -> host stdin
-        os.set_blocking(out_r, False)  # type: ignore[attr-defined]  # POSIX only
-        conn = PosixPipeConn(self, out_r, tag, in_w, sink, self.max_bytes)
-        conn.child_fds = (in_r, out_w)
-        self._conns[out_r] = conn
-        self._ep.register(out_r, self._in)
-        return conn
+        out_r, out_w = os.pipe()
+        in_r, in_w = os.pipe()
+        try:
+            os.set_blocking(out_r, False)
+            conn = PosixPipeConn(self, out_r, tag, in_w, sink, self.max_bytes)
+            conn.child_fds = (in_r, out_w)
+            self._conns[out_r] = conn
+            self._ep.register(out_r, self._in)
+            return conn
+        except BaseException:
+            self._conns.pop(out_r, None)
+            for fd in (out_r, out_w, in_r, in_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
 
     def _write(self, conn: "PosixPipeConn", message: bytes) -> None:
         view = memoryview(message)
@@ -566,7 +575,13 @@ class PosixPipeMux:
             nb = bytearray(max(2 * len(conn.buf), conn.have + READ_BUFFER))
             nb[: conn.have] = conn.buf[: conn.have]
             conn.buf, conn.view = nb, memoryview(nb)
-        n = os.readv(conn.key, [conn.view[conn.have:]])  # type: ignore[attr-defined]  # POSIX only
+        try:
+            n = os.readv(conn.key, [conn.view[conn.have:]])
+        except BlockingIOError:
+            return
+        except OSError as e:
+            self._fail(conn, e)
+            return
         if n == 0:
             self._fail(conn, EOF)
             return

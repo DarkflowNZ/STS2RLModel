@@ -56,8 +56,7 @@ public static class SelfTest
         List<Case> cases = new List<Case>();
         bool quick = a.Has("quick");
         string[] all = { "vocab", "keys", "audit", "serve_args", "fuzz", "scenarios", "protocol", "special", "real_special", "enemy_turn", "sel_count", "calc_fool", "structured_obs", "calc_shiv", "calc_insatiable", "public_inputs_v2", "calc_truth2", "calc_truth3", "calc_truth4", "leak" };
-        // Phase H5: the multi-seat cases are opt-in (--cases frames_mp,protocol_mp,leak_team); the default list is the H1 list.
-        string[] multiSeat = { "frames_mp", "protocol_mp", "leak_team" };
+        string[] multiSeat = { "frames_mp", "protocol_mp", "leak_team", "bug_hunt" };
         string[] only = (a.Get("cases") ?? string.Join(",", all)).Split(',', StringSplitOptions.RemoveEmptyEntries);
         foreach (string n in only)
         {
@@ -171,6 +170,11 @@ public static class SelfTest
         {
             object proto = MultiSeatFrames.ProtocolMp(session, l, out bool protoOk);
             cases.Add(new Case { Name = "protocol_mp", Ok = protoOk, Detail = proto });
+        }
+        if (Want("bug_hunt"))
+        {
+            object bh = BugHuntObsTests.Run(session, l, out bool bhOk);
+            cases.Add(new Case { Name = "bug_hunt", Ok = bhOk, Detail = bh });
         }
         if (Want("leak_team"))
         {

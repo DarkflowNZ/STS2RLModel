@@ -64,39 +64,106 @@ public static class ActionSampler
         }
 
         float maxLogit = float.NegativeInfinity;
-        int argmax = 0;
+        int argmax = -1;
+        int firstAllowed = -1;
+        int allowedCount = 0;
         for (int i = 0; i < nActions; i++)
         {
-            if (masked[i] > maxLogit)
+            if (!float.IsNegativeInfinity(masked[i]) && firstAllowed < 0)
+            {
+                firstAllowed = i;
+            }
+            if (!float.IsNegativeInfinity(masked[i]))
+            {
+                allowedCount++;
+            }
+            if (float.IsFinite(masked[i]) && masked[i] > maxLogit)
             {
                 maxLogit = masked[i];
                 argmax = i;
             }
         }
+        if (firstAllowed < 0)
+        {
+            firstAllowed = 0;
+        }
 
         float invTemp = temperature > 1e-6f ? 1f / temperature : 1f;
         float[] probs = new float[nActions];
         double sum = 0.0;
-        for (int i = 0; i < nActions; i++)
+        if (argmax >= 0)
         {
-            if (float.IsNegativeInfinity(masked[i]))
+            for (int i = 0; i < nActions; i++)
             {
-                probs[i] = 0f;
-            }
-            else
-            {
-                float e = MathF.Exp((masked[i] - maxLogit) * invTemp);
-                probs[i] = e;
-                sum += e;
+                if (!float.IsFinite(masked[i]))
+                {
+                    probs[i] = 0f;
+                }
+                else
+                {
+                    float e = MathF.Exp((masked[i] - maxLogit) * invTemp);
+                    if (float.IsFinite(e))
+                    {
+                        probs[i] = e;
+                        sum += e;
+                    }
+                    else
+                    {
+                        probs[i] = 0f;
+                    }
+                }
             }
         }
-        if (sum > 0.0)
+        if (sum > 0.0 && double.IsFinite(sum))
         {
             float invSum = (float)(1.0 / sum);
             for (int i = 0; i < nActions; i++)
             {
                 probs[i] *= invSum;
             }
+        }
+        else
+        {
+            int fallbackCount = 0;
+            bool[] unbanned = new bool[nActions];
+            Array.Fill(unbanned, true);
+            if (bannedActions != null && bannedActions.Count > 0)
+            {
+                foreach (int b in bannedActions)
+                {
+                    if (b >= 0 && b < nActions)
+                    {
+                        unbanned[b] = false;
+                    }
+                }
+            }
+            for (int i = 0; i < nActions; i++)
+            {
+                if (unbanned[i]) fallbackCount++;
+            }
+            if (fallbackCount == 0)
+            {
+                Array.Fill(unbanned, true);
+                fallbackCount = nActions;
+            }
+            float uni = 1f / fallbackCount;
+            argmax = -1;
+            for (int i = 0; i < nActions; i++)
+            {
+                if (unbanned[i])
+                {
+                    probs[i] = uni;
+                    if (argmax < 0) argmax = i;
+                }
+                else
+                {
+                    probs[i] = 0f;
+                }
+            }
+        }
+        if (argmax < 0)
+        {
+            argmax = firstAllowed;
         }
 
         int chosen = argmax;

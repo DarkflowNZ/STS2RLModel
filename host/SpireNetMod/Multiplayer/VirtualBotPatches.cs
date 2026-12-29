@@ -3,17 +3,21 @@ using System.Reflection;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Multiplayer;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Transport;
 using MegaCrit.Sts2.Core.Multiplayer.Transport.ENet;
 using MegaCrit.Sts2.Core.Multiplayer.Transport.Steam;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
 using MegaCrit.Sts2.Core.Platform;
 using MegaCrit.Sts2.Core.Platform.Steam;
+using SpireHost.Driver.Combat;
 using SpireNetMod.Core.Policy;
+using SpireNetMod.Runtime;
 
 namespace SpireNetMod.Multiplayer;
 
@@ -115,6 +119,27 @@ internal static class VirtualBotPatches
             AccessTools.Method(typeof(NCharacterSelectScreen), nameof(NCharacterSelectScreen.InitializeMultiplayerAsHost)),
             nameof(CharSelectInitHostPostfix));
 
+        PatchPostfix(
+            AccessTools.Method(typeof(NMultiplayerLoadGameScreen), nameof(NMultiplayerLoadGameScreen.InitializeAsHost)),
+            nameof(LoadGameInitHostPostfix));
+
+        PatchPostfix(
+            AccessTools.Method(typeof(ActChangeSynchronizer), nameof(ActChangeSynchronizer.SetLocalPlayerReady)),
+            nameof(ActChangeSetLocalReadyPostfix));
+
+        PatchPostfix(
+            AccessTools.Method(typeof(RewardsSetSynchronizer), nameof(RewardsSetSynchronizer.BeforeLeavingRoom)),
+            nameof(RewardsBeforeLeavingRoomPostfix));
+
+        PatchPostfix(
+            AccessTools.Method(typeof(RestSiteSynchronizer), nameof(RestSiteSynchronizer.BeforeLocalRestSiteExited)),
+            nameof(RestSiteBeforeExitedPostfix));
+
+        PatchPostfix(
+            AccessTools.Method(typeof(CrystalSphereMinigame), nameof(CrystalSphereMinigame.PlayMinigame)),
+            nameof(CrystalSpherePlayPostfix));
+
+        SelectionCapture.Install();
         Log.Info($"{LogPrefix} Co-op virtual bot Harmony patches installed.");
     }
 
@@ -229,5 +254,48 @@ internal static class VirtualBotPatches
     private static void CharSelectInitHostPostfix(NCharacterSelectScreen __instance)
     {
         VirtualBotLobbyBridge.TrackLobby(__instance._lobby);
+    }
+
+    private static void LoadGameInitHostPostfix(NMultiplayerLoadGameScreen __instance)
+    {
+        VirtualBotLobbyBridge.TrackLoadLobby(__instance._runLobby);
+        _ = GameThread.InvokeAsync(async () =>
+        {
+            await GameThread.WaitForNextFrameAsync();
+            if (VirtualBotLobbyBridge.IsHostingLoadLobby(out var loadLobby, out var hostService)
+                && loadLobby != null
+                && hostService != null)
+            {
+                string msg = VirtualBotLobbyBridge.SyncBotsToLoadLobby(loadLobby, hostService);
+                if (!string.Equals(msg, "No virtual bots in save", StringComparison.Ordinal))
+                {
+                    Log.Info($"{LogPrefix} {msg}");
+                }
+            }
+        });
+    }
+
+    private static void ActChangeSetLocalReadyPostfix()
+    {
+        VirtualBotHost.Instance.OnLocalPlayerActReady();
+    }
+
+    private static void RewardsBeforeLeavingRoomPostfix(RewardsSetSynchronizer __instance)
+    {
+        VirtualBotHost.Instance.OnRewardsBeforeLeavingRoom(__instance);
+    }
+
+    private static void RestSiteBeforeExitedPostfix(RestSiteSynchronizer __instance)
+    {
+        VirtualBotHost.Instance.OnRestSiteBeforeExited(__instance);
+    }
+
+    private static void CrystalSpherePlayPostfix(CrystalSphereMinigame __instance)
+    {
+        var owner = __instance._owner;
+        if (owner != null && VirtualBotIds.IsVirtualBot(owner.NetId))
+        {
+            VirtualBotHost.Instance.OnRemoteCrystalSphereStarted(owner.NetId);
+        }
     }
 }

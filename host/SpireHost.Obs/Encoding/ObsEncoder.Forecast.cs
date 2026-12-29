@@ -213,6 +213,10 @@ public sealed partial class ObsEncoder
                 // RandomBranchState.GetNextState draws NextFloat(sum) and takes the first branch that brings it to <= 0: every
                 // positive weight is a candidate with probability w / sum; a zero sum draws 0 and takes branch 0
                 List<RandomBranchState.StateWeight> branches = rnd.States;
+                if (branches.Count == 0)
+                {
+                    throw new InvalidOperationException("forecast: empty random branch state " + rnd.Id);
+                }
                 double sum = 0;
                 for (int i = 0; i < branches.Count; i++)
                 {

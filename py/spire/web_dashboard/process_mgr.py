@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -103,9 +104,18 @@ def save_settings(repo: Path, payload: dict[str, Any]) -> dict[str, Any]:
         cur["poll_interval_ms"] = max(1000, min(60000, ms))
     p = settings_path(repo)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
+    fd, tmp_name = tempfile.mkstemp(dir=p.parent, prefix=p.name + ".", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(cur, indent=2) + "\n")
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     invalidate_status_cache()
     return cur
 
@@ -382,6 +392,9 @@ def build_distill_args(repo: Path, settings: dict[str, Any], params: dict[str, A
 
     out_rel = str(params.get("out") or "checkpoints/coop/coop_multichar_v2_stage1.pt").strip()
     out_path = resolve_under(repo, out_rel)
+    rel_norm = out_rel.replace("\\", "/").lstrip("/")
+    if not (rel_norm.startswith("checkpoints/") or rel_norm.startswith("runs/")) or not rel_norm.endswith(".pt"):
+        raise ValueError("distill output must be a .pt file under checkpoints/ or runs/")
     cmd += ["--out", _win_to_wsl_path(out_path) if use_wsl else str(out_path)]
 
     cfg_name = str(params.get("config") or "").strip()
@@ -446,6 +459,12 @@ def launch_distill(repo: Path, settings: dict[str, Any], params: dict[str, Any])
     return {"pid": pid, "log_file": log_name, "command": cmd_str}
 
 
+def _is_killable_cmdline(cmdline: str) -> bool:
+    if not cmdline or "web_dashboard" in cmdline or "sh -c ps" in cmdline or "grep " in cmdline:
+        return False
+    return any(m in cmdline for m in _KILLABLE_MARKERS)
+
+
 def kill_process(settings: dict[str, Any], pid: int, force: bool = False) -> dict[str, Any]:
     pid_i = int(pid)
     if pid_i <= 1:
@@ -454,24 +473,30 @@ def kill_process(settings: dict[str, Any], pid: int, force: bool = False) -> dic
     use_wsl = _is_windows() and settings.get("execution_mode") == "wsl"
 
     if use_wsl:
-        check_out = subprocess.check_output(
-            _wsl_cmd(settings, f"ps -p {pid_i} -o args="),
-            text=True,
-            timeout=4.0,
-        ).strip()
-        if not any(m in check_out for m in _KILLABLE_MARKERS):
+        try:
+            check_out = subprocess.check_output(
+                _wsl_cmd(settings, f"ps -p {pid_i} -o args="),
+                text=True,
+                timeout=4.0,
+            ).strip()
+        except subprocess.CalledProcessError as exc:
+            raise FileNotFoundError(f"PID {pid_i} not found") from exc
+        if not _is_killable_cmdline(check_out):
             raise PermissionError(f"PID {pid_i} is not a recognized training process")
         subprocess.check_call(_wsl_cmd(settings, f"kill -{sig_name} {pid_i}"), timeout=4.0)
         invalidate_status_cache()
         return {"pid": pid_i, "signal": sig_name, "ok": True}
 
     if not _is_windows():
-        check_out = subprocess.check_output(
-            ["ps", "-p", str(pid_i), "-o", "args="],
-            text=True,
-            timeout=4.0,
-        ).strip()
-        if not any(m in check_out for m in _KILLABLE_MARKERS):
+        try:
+            check_out = subprocess.check_output(
+                ["ps", "-p", str(pid_i), "-o", "args="],
+                text=True,
+                timeout=4.0,
+            ).strip()
+        except subprocess.CalledProcessError as exc:
+            raise FileNotFoundError(f"PID {pid_i} not found") from exc
+        if not _is_killable_cmdline(check_out):
             raise PermissionError(f"PID {pid_i} is not a recognized training process")
         sig = signal.SIGKILL if force else signal.SIGTERM
         os.kill(pid_i, sig)

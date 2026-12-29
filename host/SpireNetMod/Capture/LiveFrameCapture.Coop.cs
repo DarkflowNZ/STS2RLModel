@@ -51,23 +51,56 @@ internal static partial class LiveFrameCapture
         if (run.CurrentRoom is RestSiteRoom)
         {
             SyncRunContextState(ctx, run, seat, mapOpen: false, inCombat: false);
-            return TryCaptureRemoteRestSite(encoder, ctx, rm, run, player, seat);
+            var restSnap = TryCaptureRemoteRestSite(encoder, ctx, rm, run, player, seat);
+            if (restSnap != null)
+            {
+                return restSnap;
+            }
+            var restSync = rm.RestSiteSynchronizer;
+            if (restSync != null && !restSync.GetChosenOptionIndex(player.NetId).HasValue)
+            {
+                var remOpts = restSync.GetOptionsForPlayer(player);
+                if (remOpts != null && remOpts.Count > 0)
+                {
+                    return null;
+                }
+            }
         }
 
         if (run.CurrentRoom is EventRoom)
         {
             SyncRunContextState(ctx, run, seat, mapOpen: false, inCombat: false);
-            return TryCaptureRemoteEvent(encoder, ctx, rm, player, seat);
+            var eventSnap = TryCaptureRemoteEvent(encoder, ctx, rm, run, player, seat);
+            if (eventSnap != null)
+            {
+                return eventSnap;
+            }
+            var ev = rm.EventSynchronizer?.GetEventForPlayer(player);
+            if (ev != null && !ev.IsFinished)
+            {
+                return null;
+            }
         }
 
         if (run.CurrentRoom is TreasureRoom treasureRoom)
         {
             SyncRunContextState(ctx, run, seat, mapOpen: false, inCombat: false);
-            return TryCaptureRemoteTreasure(encoder, ctx, rm, run, treasureRoom, player, seat, hasOpenedChestThisFloor);
+            var treasureSnap = TryCaptureRemoteTreasure(encoder, ctx, rm, run, treasureRoom, player, seat, hasOpenedChestThisFloor);
+            if (treasureSnap != null)
+            {
+                return treasureSnap;
+            }
+            var trRelics = rm.TreasureRoomRelicSynchronizer?.CurrentRelics;
+            if (trRelics != null && trRelics.Count > 0)
+            {
+                return null;
+            }
         }
 
         var mapSync = rm.MapSelectionSynchronizer;
-        if (mapSync != null && mapSync.GetVote(player) == null && run.Map != null)
+        var mapScreen = NMapScreen.Instance;
+        bool mapReady = mapScreen != null && GodotObject.IsInstanceValid(mapScreen) && mapScreen.IsTravelEnabled && !mapScreen.IsTraveling;
+        if (mapReady && mapSync != null && mapSync.GetVote(player) == null && run.Map != null)
         {
             SyncRunContextState(ctx, run, seat, mapOpen: true, inCombat: false);
             return TryCaptureRemoteMap(encoder, ctx, rm, run, player, seat);
@@ -131,7 +164,7 @@ internal static partial class LiveFrameCapture
             };
         }
 
-        if (!set.DisallowSkipping)
+        if (!set.DisallowSkipping || decision.Actions.Count == 0)
         {
             decision.Add(Verb.Proceed, seat);
             bindingByKey[(Verb.Proceed, -1)] = new LiveActionBinding
@@ -206,14 +239,17 @@ internal static partial class LiveFrameCapture
             };
         }
 
-        decision.Add(Verb.Proceed, seat);
-        bindingByKey[(Verb.Proceed, -1)] = new LiveActionBinding
+        if (decision.Actions.Count == 0)
         {
-            Kind = SpireActionKind.Proceed,
-            Seat = seat,
-            Label = "Skip Rest",
-            OptionIndex = -1,
-        };
+            decision.Add(Verb.Proceed, seat);
+            bindingByKey[(Verb.Proceed, -1)] = new LiveActionBinding
+            {
+                Kind = SpireActionKind.Proceed,
+                Seat = seat,
+                Label = "Skip Rest",
+                OptionIndex = -1,
+            };
+        }
 
         decision.SealForTest(allowAbandon: false);
         var ordered = OrderBindings(decision, bindingByKey);
@@ -224,6 +260,7 @@ internal static partial class LiveFrameCapture
         ObsEncoder encoder,
         RunContext ctx,
         RunManager rm,
+        RunState run,
         Player player,
         int seat)
     {
@@ -232,6 +269,17 @@ internal static partial class LiveFrameCapture
         if (sync == null || eventModel == null || eventModel.IsFinished)
         {
             return null;
+        }
+
+        if (string.Equals(eventModel.Id?.Entry, "THE_ARCHITECT", StringComparison.OrdinalIgnoreCase)
+            && run.Players.Count > 1
+            && seat != 0)
+        {
+            var hostEvent = sync.GetEventForPlayer(run.Players[0]);
+            if (hostEvent != null && !hostEvent.IsFinished)
+            {
+                return null;
+            }
         }
 
         if (eventModel.IsShared && sync.GetPlayerVote(player).HasValue)
@@ -293,7 +341,9 @@ internal static partial class LiveFrameCapture
         int seat,
         bool hasOpenedChestThisFloor)
     {
-        if (!hasOpenedChestThisFloor)
+        var sync = rm.TreasureRoomRelicSynchronizer;
+        var relics = sync?.CurrentRelics;
+        if (!hasOpenedChestThisFloor && (relics == null || relics.Count == 0))
         {
             var chestCtx = new TreasureContext
             {
@@ -328,8 +378,6 @@ internal static partial class LiveFrameCapture
                 seat);
         }
 
-        var sync = rm.TreasureRoomRelicSynchronizer;
-        var relics = sync?.CurrentRelics;
         if (sync == null || relics == null || relics.Count == 0 || sync.GetPlayerVote(player).voteReceived)
         {
             return null;

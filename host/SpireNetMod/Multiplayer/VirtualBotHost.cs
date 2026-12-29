@@ -7,10 +7,14 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Logging;
+using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Messages.Game;
+using MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync;
 using MegaCrit.Sts2.Core.Runs;
 using SpireHost.Driver;
+using SpireHost.Driver.Combat;
 using SpireNetMod.Capture;
 using SpireNetMod.Core.Inference;
 using SpireNetMod.Core.Policy;
@@ -51,6 +55,10 @@ internal sealed class VirtualBotHost
                         break;
                     }
                 }
+            }
+            if (string.IsNullOrWhiteSpace(charId))
+            {
+                VirtualBotLobbyBridge.TryGetLoadLobbyBotCharacter(netId, out charId);
             }
             if (string.IsNullOrWhiteSpace(charId))
             {
@@ -115,8 +123,9 @@ internal sealed class VirtualBotHost
             {
                 _loopTask?.Wait(1500);
             }
-            catch
+            catch (Exception ex)
             {
+                Log.Warn($"VirtualBotHost.Stop loop wait failed: {ex.GetType().Name}: {ex.Message}");
             }
             cts.Dispose();
         }
@@ -203,6 +212,7 @@ internal sealed class VirtualBotHost
     public void OnRemoteChoiceRequested(Player player, uint choiceId)
     {
         ulong botId = player.NetId;
+        var netResult = BuildRemoteChoiceResult(player).ToNetData();
         _ = GameThread.InvokeAsync(async () =>
         {
             await GameThread.WaitForNextFrameAsync();
@@ -214,7 +224,202 @@ internal sealed class VirtualBotHost
             var msg = new PlayerChoiceMessage
             {
                 choiceId = choiceId,
-                result = PlayerChoiceResult.FromIndex(0).ToNetData(),
+                result = netResult,
+            };
+            host._messageBus.SendMessageToAllHandlers(msg, botId);
+            if (msg.ShouldBroadcast)
+            {
+                host.BroadcastMessage(msg, excludePeerId: botId, channel: 0, overrideSenderId: botId);
+            }
+        });
+    }
+
+    private static PlayerChoiceResult BuildRemoteChoiceResult(Player player)
+    {
+        SelectionPrompt? prompt = SelectionCapture.Current;
+        if (prompt == null || prompt.Asked || !ReferenceEquals(prompt.Player, player))
+        {
+            return PlayerChoiceResult.FromIndex(0);
+        }
+
+        prompt.Asked = true;
+        try
+        {
+            List<CardModel> raw = RemoteCandidates.Rebuild(prompt) ?? new List<CardModel>();
+            int min = Math.Max(0, prompt.ExpectMin);
+            int max = Math.Max(min, prompt.ExpectMax);
+            int desired = Math.Max(min, max > 0 ? 1 : 0);
+            int count = Math.Min(raw.Count, desired);
+            var picked = new List<CardModel>(count);
+            for (int i = 0; i < count; i++)
+            {
+                picked.Add(raw[i]);
+            }
+            Log.Info($"{LogPrefix} Auto-selecting {picked.Count}/{raw.Count} card(s) for bot {player.NetId} ({prompt.InnerEntry}, pile={prompt.PileType}).");
+            return EncodeRemoteChoice(prompt, raw, picked);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"{LogPrefix} Failed to encode remote choice for {prompt.InnerEntry}: {ex.Message}");
+            return FallbackChoiceForPrompt(prompt);
+        }
+    }
+
+    private static PlayerChoiceResult EncodeRemoteChoice(SelectionPrompt prompt, IReadOnlyList<CardModel> raw, IReadOnlyList<CardModel> picked)
+    {
+        return prompt.InnerEntry switch
+        {
+            CardSelectEntry.CombatPile => PlayerChoiceResult.FromMutableCombatCards(picked),
+            CardSelectEntry.HandForDiscard => PlayerChoiceResult.FromMutableCombatCards(picked),
+            CardSelectEntry.DeckForRemoval => PlayerChoiceResult.FromMutableDeckCards(picked),
+            CardSelectEntry.DeckForEnchantment => PlayerChoiceResult.FromMutableDeckCards(picked),
+            CardSelectEntry.DeckForEnchantmentFiltered => PlayerChoiceResult.FromMutableDeckCards(picked),
+            _ => RemoteCandidates.Encode(prompt, raw, picked),
+        };
+    }
+
+    private static PlayerChoiceResult FallbackChoiceForPrompt(SelectionPrompt prompt)
+    {
+        return prompt.InnerEntry switch
+        {
+            CardSelectEntry.CombatPile or CardSelectEntry.CombatPileFiltered or CardSelectEntry.Hand or CardSelectEntry.HandForDiscard
+                => PlayerChoiceResult.FromMutableCombatCards(Array.Empty<CardModel>()),
+            CardSelectEntry.HandForUpgrade
+                => PlayerChoiceResult.FromMutableCombatCard(null),
+            CardSelectEntry.DeckForUpgrade or CardSelectEntry.DeckForTransformation or CardSelectEntry.DeckForEnchantment
+                or CardSelectEntry.DeckForEnchantmentFiltered or CardSelectEntry.DeckForEnchantmentCards
+                or CardSelectEntry.DeckForRemoval or CardSelectEntry.DeckGeneric
+                => PlayerChoiceResult.FromMutableDeckCards(Array.Empty<CardModel>()),
+            CardSelectEntry.SimpleGrid or CardSelectEntry.SimpleGridForRewards
+                => PlayerChoiceResult.FromIndexes(new List<int>()),
+            _ => PlayerChoiceResult.FromIndex(0),
+        };
+    }
+
+    public void OnLocalPlayerActReady()
+    {
+        _ = GameThread.InvokeAsync(async () =>
+        {
+            await GameThread.WaitForNextFrameAsync();
+            var rm = RunManager.Instance;
+            var run = rm?.DebugOnlyGetState();
+            if (rm?.NetService is not NetHostGameService host || run == null)
+            {
+                return;
+            }
+            foreach (var player in run.Players)
+            {
+                if (!VirtualBotIds.IsVirtualBot(player.NetId))
+                {
+                    continue;
+                }
+                var voteAction = new VoteToMoveToNextActAction(player, run.CurrentActIndex);
+                var msg = new RequestEnqueueActionMessage
+                {
+                    action = voteAction.ToNetAction(),
+                    location = rm.RunLocationTargetedBuffer.CurrentLocation,
+                };
+                host._messageBus.SendMessageToAllHandlers(msg, player.NetId);
+                if (msg.ShouldBroadcast)
+                {
+                    host.BroadcastMessage(msg, excludePeerId: player.NetId, channel: 0, overrideSenderId: player.NetId);
+                }
+            }
+        });
+    }
+
+    public void OnRewardsBeforeLeavingRoom(RewardsSetSynchronizer rss)
+    {
+        var rm = RunManager.Instance;
+        var run = rm?.DebugOnlyGetState();
+        if (rm?.NetService is not NetHostGameService host || run == null)
+        {
+            return;
+        }
+        var loc = rm.RunLocationTargetedBuffer.CurrentLocation;
+        foreach (var player in run.Players)
+        {
+            if (!VirtualBotIds.IsVirtualBot(player.NetId))
+            {
+                continue;
+            }
+            var state = rss.GetRewardStateForPlayer(player);
+            var stack = state?.rewardsStack;
+            if (stack == null || stack.Count == 0)
+            {
+                continue;
+            }
+            var seen = new HashSet<int>();
+            var setIds = new List<int>(stack.Count);
+            for (int idx = stack.Count - 1; idx >= 0; idx--)
+            {
+                int setId = stack[idx].set.Id;
+                if (seen.Add(setId))
+                {
+                    setIds.Add(setId);
+                }
+            }
+            for (int idx = 0; idx < setIds.Count; idx++)
+            {
+                var msg = new RewardSetSkippedMessage
+                {
+                    location = loc,
+                    setId = setIds[idx],
+                };
+                host._messageBus.SendMessageToAllHandlers(msg, player.NetId);
+                if (msg.ShouldBroadcast)
+                {
+                    host.BroadcastMessage(msg, excludePeerId: player.NetId, channel: 0, overrideSenderId: player.NetId);
+                }
+            }
+        }
+    }
+
+    public void OnRestSiteBeforeExited(RestSiteSynchronizer sync)
+    {
+        var rm = RunManager.Instance;
+        var run = rm?.DebugOnlyGetState();
+        if (rm?.NetService is not NetHostGameService host || run == null)
+        {
+            return;
+        }
+        var loc = rm.RunLocationTargetedBuffer.CurrentLocation;
+        foreach (var player in run.Players)
+        {
+            if (!VirtualBotIds.IsVirtualBot(player.NetId))
+            {
+                continue;
+            }
+            var options = sync.GetOptionsForPlayer(player);
+            if (options == null || options.Count == 0)
+            {
+                continue;
+            }
+            var msg = new RestSiteSkippedMessage
+            {
+                Location = loc,
+            };
+            host._messageBus.SendMessageToAllHandlers(msg, player.NetId);
+            if (msg.ShouldBroadcast)
+            {
+                host.BroadcastMessage(msg, excludePeerId: player.NetId, channel: 0, overrideSenderId: player.NetId);
+            }
+        }
+    }
+
+    public void OnRemoteCrystalSphereStarted(ulong botId)
+    {
+        _ = GameThread.InvokeAsync(async () =>
+        {
+            await GameThread.WaitForNextFrameAsync();
+            var rm = RunManager.Instance;
+            if (rm?.NetService is not NetHostGameService host)
+            {
+                return;
+            }
+            var msg = new CrystalSphereRewardsMessage
+            {
+                Location = rm.RunLocationTargetedBuffer.CurrentLocation,
             };
             host._messageBus.SendMessageToAllHandlers(msg, botId);
             if (msg.ShouldBroadcast)
@@ -226,11 +431,16 @@ internal sealed class VirtualBotHost
 
     private void OnActionEnqueued(GameAction action)
     {
-        if (action is not ReadyToBeginEnemyTurnAction)
+        if (VirtualBotIds.IsVirtualBot(action.OwnerId))
         {
             return;
         }
-        if (VirtualBotIds.IsVirtualBot(action.OwnerId))
+        if (action is VoteToMoveToNextActAction)
+        {
+            OnLocalPlayerActReady();
+            return;
+        }
+        if (action is not ReadyToBeginEnemyTurnAction)
         {
             return;
         }
@@ -382,8 +592,9 @@ internal sealed class VirtualBotHost
                 hasBots = await GameThread.InvokeAsync(() =>
                     SyncRosterOnGameThread(vocab, removalTable, maskRewardRelicBeforeCard));
             }
-            catch
+            catch (Exception ex)
             {
+                Log.Warn($"SyncRosterOnGameThread failed: {ex.GetType().Name}: {ex.Message}");
                 continue;
             }
 
@@ -547,8 +758,9 @@ internal sealed class VirtualBotHost
             {
                 seat.CycleBan.Record(frame, chosenIdx);
             }
-            catch
+            catch (Exception ex)
             {
+                Log.Warn($"VirtualBot CycleBan.Record failed: {ex.GetType().Name}: {ex.Message}");
             }
         }
 
@@ -579,7 +791,7 @@ internal sealed class VirtualBotHost
         }
     }
 
-    private static Task<InferenceResult?> InferAsync(
+    private static async Task<InferenceResult?> InferAsync(
         InferenceWorker worker,
         long generation,
         CollatedBatch batch,
@@ -588,7 +800,9 @@ internal sealed class VirtualBotHost
         CancellationToken ct)
     {
         var tcs = new TaskCompletionSource<InferenceResult?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(10));
+        using var reg = cts.Token.Register(() => tcs.TrySetCanceled(cts.Token));
         worker.Submit(
             generation,
             batch,
@@ -607,6 +821,6 @@ internal sealed class VirtualBotHost
             },
             temperature: 0f,
             topK: 3);
-        return tcs.Task;
+        return await tcs.Task.ConfigureAwait(false);
     }
 }

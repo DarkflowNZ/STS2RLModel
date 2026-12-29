@@ -48,35 +48,63 @@ public sealed class InferenceWorker : IDisposable
         float temperature = 0f,
         int topK = 3)
     {
+        WorkItem? dropped = null;
+        bool reject = false;
         lock (_gate)
         {
             if (_stopping || _disposed)
             {
-                return;
+                reject = true;
             }
-            if (_pending != null)
+            else
             {
-                DroppedCount++;
+                if (_pending != null)
+                {
+                    dropped = _pending;
+                    DroppedCount++;
+                }
+                _pending = new WorkItem
+                {
+                    Generation = generation,
+                    Batch = batch,
+                    NActions = nActions,
+                    BannedActions = bannedActions,
+                    Temperature = temperature,
+                    TopK = topK,
+                    Callback = callback,
+                };
             }
-            _pending = new WorkItem
-            {
-                Generation = generation,
-                Batch = batch,
-                NActions = nActions,
-                BannedActions = bannedActions,
-                Temperature = temperature,
-                TopK = topK,
-                Callback = callback,
-            };
         }
-        _signal.Set();
+        if (reject)
+        {
+            callback(generation, null, null);
+            return;
+        }
+        if (dropped != null)
+        {
+            dropped.Callback(dropped.Generation, null, null);
+        }
+        try
+        {
+            _signal.Set();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private void RunLoop()
     {
         while (true)
         {
-            _signal.WaitOne();
+            try
+            {
+                _signal.WaitOne();
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
             WorkItem? item;
             lock (_gate)
             {
@@ -114,6 +142,7 @@ public sealed class InferenceWorker : IDisposable
 
     public void Dispose()
     {
+        WorkItem? dropped;
         lock (_gate)
         {
             if (_disposed)
@@ -121,14 +150,25 @@ public sealed class InferenceWorker : IDisposable
                 return;
             }
             _stopping = true;
+            dropped = _pending;
             _pending = null;
         }
-        _signal.Set();
-        _thread.Join(2000);
+        dropped?.Callback(dropped.Generation, null, null);
+        try
+        {
+            _signal.Set();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        bool joined = _thread.Join(2000);
         lock (_gate)
         {
             _disposed = true;
         }
-        _signal.Dispose();
+        if (joined)
+        {
+            _signal.Dispose();
+        }
     }
 }

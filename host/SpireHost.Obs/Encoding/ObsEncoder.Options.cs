@@ -365,19 +365,6 @@ public sealed partial class ObsEncoder
                 idx++;
             }
         }
-        if (b.Index < map.Count)
-        {
-            int idx = 0;
-            foreach (KeyValuePair<PotionModel, CardType> kv in map)
-            {
-                if (idx == b.Index)
-                {
-                    cardType = kv.Value;
-                    return cardType != CardType.None;
-                }
-                idx++;
-            }
-        }
         return false;
     }
 

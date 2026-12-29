@@ -46,6 +46,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send_json({"error": message}, status=status)
 
     def _read_json_body(self) -> dict[str, Any]:
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            raise PermissionError("Content-Type must be application/json")
         length_s = self.headers.get("Content-Length", "0")
         try:
             length = int(length_s)
@@ -170,6 +173,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 file_name = qs.get("file", [None])[0]
                 if file_name:
                     p = D.resolve_under(repo / "runs", file_name)
+                    if not D._is_log_file(p):
+                        self._send_error("forbidden: not a log file", 403)
+                        return
                     self._send_json(D.parse_distill_log(p))
                 else:
                     logs = D.list_distill_logs(repo)
@@ -239,12 +245,26 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_error(f"internal error: {exc}", 500)
 
+    def _check_same_origin(self) -> None:
+        host = (self.headers.get("Host") or "").strip().lower()
+        host_name = host.split(":", 1)[0]
+        if host_name.startswith("["):
+            host_name = host.split("]", 1)[0] + "]"
+        if host_name and host_name not in ("127.0.0.1", "localhost", "[::1]"):
+            raise PermissionError("forbidden Host header")
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            o = urlparse(origin)
+            if o.scheme not in ("http", "https") or o.netloc.lower() != host:
+                raise PermissionError("cross-origin request rejected")
+
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         path = parsed.path
         repo = self.server.repo
 
         try:
+            self._check_same_origin()
             body = self._read_json_body()
 
             if path == "/api/configs/save":

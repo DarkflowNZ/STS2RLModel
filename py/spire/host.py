@@ -382,7 +382,7 @@ class Host(ABC):
         self._transport_failure(item)
 
     def expire(self) -> NoReturn:
-        """The outstanding request exceeded :meth:`reply_timeout` (routed use)."""
+        self._expired_timeout = self.reply_timeout()
         self._lose_episode()
         self._timeout_failure()
 
@@ -586,7 +586,7 @@ def real_host_spec(path: str | Path | None = None) -> RealHostSpec:
 def _default_command() -> tuple[str, ...]:
     try:
         return real_host_spec().command
-    except (OSError, ValueError, KeyError):
+    except FileNotFoundError:
         return ()
 
 
@@ -661,7 +661,15 @@ class HostProcess(Host):
         self._finalizer: weakref.finalize | None = None
         self._fresh = True
         self._logger, self._handler = self._make_logger()
-        self._spawn()
+        try:
+            self._spawn()
+        except BaseException:
+            if self.mux is not None:
+                self.mux.release()
+                self.mux = None
+            self._logger.removeHandler(self._handler)
+            self._handler.close()
+            raise
 
     @property
     def pid(self) -> int | None:
@@ -830,7 +838,11 @@ class HostProcess(Host):
         self._fail(HostCrashed(f"{self.cfg.name}: broken stdout framing: {item}", rc, tuple(self.stderr_tail)))
 
     def _timeout_failure(self) -> NoReturn:
-        self._fail(HostTimeout(f"{self.cfg.name}: no reply within {self.reply_timeout():.1f}s"))
+        timeout = getattr(self, "_expired_timeout", None)
+        self._expired_timeout = None
+        if timeout is None:
+            timeout = self.reply_timeout()
+        self._fail(HostTimeout(f"{self.cfg.name}: no reply within {timeout:.1f}s"))
 
     def close(self) -> None:
         """Send QUIT, wait ``quit_timeout`` for exit, then kill. Idempotent."""

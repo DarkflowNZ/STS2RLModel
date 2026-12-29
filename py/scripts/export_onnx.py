@@ -26,6 +26,7 @@ import torch.nn.functional as F
 import spire.model as spire_model
 from spire.evalpanel import load_policy_net
 from spire.proto import parse_frame
+from spire.schema import G
 from spire.tokenize import Sample, Tokenizer, history_width
 
 BASE_INPUT_NAMES = (
@@ -138,7 +139,7 @@ def _make_synthetic_batch(
     raw[0, 0] = 1
     if n_tok > 1:
         raw[1, 0] = 1
-        raw[1, spire_model.SpireNet._decision_acting_seat_col if hasattr(spire_model.SpireNet, "_decision_acting_seat_col") else 1] = 0
+        raw[1, tok.layout.slot(spire_model.Ent.DECISION, G.ACTING_SEAT)] = 0
 
     rel = np.full((total, 3), -1, dtype=np.int16)
     for i in range(n_kid):
@@ -185,7 +186,7 @@ def _load_frames_bin(path: Path) -> list[bytes]:
         length = struct.unpack_from("<I", data, pos)[0]
         pos += 4
         if length == 0 or pos + length > len(data):
-            break
+            raise ValueError(f"invalid or truncated frame at offset {pos - 4}: length={length}, remaining={len(data) - pos}")
         out.append(data[pos : pos + length])
         pos += length
     return out

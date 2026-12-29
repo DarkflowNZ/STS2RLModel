@@ -64,6 +64,7 @@ public sealed class CycleBanState
 {
     private static readonly HashSet<int> MenuKinds = new HashSet<int>
     {
+        (int)Kind.Map,
         (int)Kind.CardSelect,
         (int)Kind.Reward,
         (int)Kind.CardReward,
@@ -83,8 +84,17 @@ public sealed class CycleBanState
 
     private static readonly string[] RewardRelicBeforeCardNames =
     {
-        "MOLTEN_EGG", "TOXIC_EGG", "FROZEN_EGG", "LIZARD_TAIL", "OMAMORI", "DARKSTONE_PERIAPT",
-        "CERAMIC_FISH", "MINION_BLASTER", "PAELS_HORN", "LEAD_PAPERWEIGHT", "TINY_MAILBOX",
+        "BOOK_OF_FIVE_RINGS", "LUCKY_FYSH", "MOLTEN_EGG", "TOXIC_EGG", "FROZEN_EGG", "FRESNEL_LENS",
+    };
+
+    private static readonly string[] RewardRelicBeforeGoldNames =
+    {
+        "BOWLER_HAT", "DRAGON_FRUIT",
+    };
+
+    private static readonly string[] BeneficialDeckEnchantNames =
+    {
+        "SHARP", "ADROIT",
     };
 
     private readonly VocabCatalog _vocab;
@@ -92,9 +102,16 @@ public sealed class CycleBanState
     private readonly RemovalRuleTable? _removal;
     private readonly string _mode;
     private readonly bool _maskRewardRelicBeforeCard;
+    private readonly bool _maskDominatedPotionDiscard;
     private readonly HashSet<int> _rewTargetRelics = new HashSet<int>();
+    private readonly HashSet<int> _rewGoldRelics = new HashSet<int>();
     private readonly HashSet<int> _rewCardKeys = new HashSet<int>();
+    private readonly HashSet<int> _beneficialEnchants = new HashSet<int>();
     private readonly int _rewRelicKey;
+    private readonly int _rewGoldKey;
+    private readonly int _ectoplasmId;
+    private readonly int _architectEventId;
+    private readonly int _architectDialoguePageId;
 
     private (int Ep, int Act, int Floor, int Row, int Col, int Room)? _room;
     private (int Ep, int Step)? _observed;
@@ -115,19 +132,35 @@ public sealed class CycleBanState
         bool commitSelect = true,
         RemovalRuleTable? removal = null,
         string mode = "free",
-        bool maskRewardRelicBeforeCard = true)
+        bool maskRewardRelicBeforeCard = true,
+        bool maskDominatedPotionDiscard = false)
     {
         _vocab = vocab;
         _commitSelect = commitSelect;
         _removal = removal;
         _mode = mode;
         _maskRewardRelicBeforeCard = maskRewardRelicBeforeCard;
+        _maskDominatedPotionDiscard = maskDominatedPotionDiscard;
 
         foreach (string name in RewardRelicBeforeCardNames)
         {
             if (vocab.TryId("relic", name, out int id))
             {
                 _rewTargetRelics.Add(id);
+            }
+        }
+        foreach (string name in RewardRelicBeforeGoldNames)
+        {
+            if (vocab.TryId("relic", name, out int id))
+            {
+                _rewGoldRelics.Add(id);
+            }
+        }
+        foreach (string name in BeneficialDeckEnchantNames)
+        {
+            if (vocab.TryId("enchantment", name, out int id))
+            {
+                _beneficialEnchants.Add(id);
             }
         }
         if (vocab.TryId("enum:RewardType", "Card", out int cardKey))
@@ -139,6 +172,10 @@ public sealed class CycleBanState
             _rewCardKeys.Add(spCardKey);
         }
         _rewRelicKey = vocab.TryId("enum:RewardType", "Relic", out int relicKey) ? relicKey : -1;
+        _rewGoldKey = vocab.TryId("enum:RewardType", "Gold", out int goldKey) ? goldKey : -1;
+        _ectoplasmId = vocab.TryId("relic", "ECTOPLASM", out int ectoId) ? ectoId : -1;
+        _architectEventId = vocab.TryId("event", "THE_ARCHITECT", out int archId) ? archId : -1;
+        _architectDialoguePageId = vocab.TryId("event_page", "THE_ARCHITECT.dialogue", out int archPage) ? archPage : -1;
     }
 
     public static byte[] ComputeStateKey(SpireSample sample)
@@ -345,12 +382,36 @@ public sealed class CycleBanState
             }
         }
 
-        ActiveBans = core.ToArray();
-        for (int i = 0; i < core.Count; i++)
+        if (_maskDominatedPotionDiscard && !allBanned)
         {
-            sample.History[slotStart + i] = (short)(core[i] + 1);
+            List<int> potBans = DominatedPotionDiscardRows(frame, core);
+            int potCap = Math.Min(TokenLayout.CycleBanSlots, Math.Max(0, sample.NActions - 1));
+            foreach (int a in potBans)
+            {
+                if (core.Count >= potCap)
+                {
+                    break;
+                }
+                if (!core.Contains(a))
+                {
+                    core.Add(a);
+                }
+            }
         }
-        Status = new CycleStatus(core.Count > 0, allBanned, capHits, false, rewRelicMask);
+
+        if (core.Count > 0 && !allBanned)
+        {
+            ActiveBans = core.ToArray();
+            for (int i = 0; i < core.Count; i++)
+            {
+                sample.History[slotStart + i] = (short)(core[i] + 1);
+            }
+        }
+        else
+        {
+            ActiveBans = Array.Empty<int>();
+        }
+        Status = new CycleStatus(core.Count > 0 && !allBanned, allBanned, capHits, false, rewRelicMask && !allBanned);
         return Status;
     }
 
@@ -361,6 +422,12 @@ public sealed class CycleBanState
             throw new InvalidOperationException("Record must follow Observe for the same frame.");
         }
         _observed = null;
+        if (AdvancesArchitectDialogue(frame, action))
+        {
+            _path.Clear();
+            _positions.Clear();
+            _key = null;
+        }
         if (_key == null)
         {
             return;
@@ -369,7 +436,60 @@ public sealed class CycleBanState
         _path.Add((_key, action));
     }
 
-    private static void AddCancelRows(ObsFrame frame, List<int> dst)
+    private bool AdvancesArchitectDialogue(ObsFrame frame, int action)
+    {
+        int[] g = frame.Glob;
+        if (_architectEventId < 0 || _architectDialoguePageId < 0)
+        {
+            return false;
+        }
+        if (g[G.Kind] != (int)Kind.Event || g[G.EventId] != _architectEventId || g[G.EventPageKey] != _architectDialoguePageId)
+        {
+            return false;
+        }
+        ObsTable acts = frame.Table((int)TableId.Actions);
+        return action >= 0 && action < acts.Rows && acts[action, ActionCol.Verb] == (int)Verb.ChooseOption;
+    }
+
+    private List<int> DominatedPotionDiscardRows(ObsFrame frame, List<int> excluded)
+    {
+        ObsTable acts = frame.Table((int)TableId.Actions);
+        ObsTable seats = frame.Table((int)TableId.Seats);
+        ObsTable pots = frame.Table((int)TableId.Potions);
+        if (acts.Rows <= 1 || seats.Rows == 0)
+        {
+            return new List<int>();
+        }
+        int actingSeat = frame.Glob[G.ActingSeat];
+        if (actingSeat < 0 || actingSeat >= seats.Rows)
+        {
+            return new List<int>();
+        }
+        int slots = seats[actingSeat, SeatCol.PotionSlots];
+        int owned = 0;
+        for (int i = 0; i < pots.Rows; i++)
+        {
+            if (pots[i, PotionCol.Zone] == 1 && pots[i, PotionCol.Seat] == actingSeat)
+            {
+                owned++;
+            }
+        }
+        if (owned >= slots)
+        {
+            return new List<int>();
+        }
+        List<int> rows = new List<int>();
+        for (int a = 0; a < acts.Rows; a++)
+        {
+            if (acts[a, ActionCol.Verb] == (int)Verb.DiscardPotion && !excluded.Contains(a))
+            {
+                rows.Add(a);
+            }
+        }
+        return rows.Count + excluded.Count < acts.Rows ? rows : new List<int>();
+    }
+
+    private void AddCancelRows(ObsFrame frame, List<int> dst)
     {
         int[] g = frame.Glob;
         if (g[G.Kind] != (int)Kind.CardSelect || !CommitSubs.Contains(g[G.KindSub]))
@@ -377,11 +497,60 @@ public sealed class CycleBanState
             return;
         }
         ObsTable acts = frame.Table((int)TableId.Actions);
+        List<int> rows = new List<int>();
         for (int a = 0; a < acts.Rows; a++)
         {
-            if (acts[a, ActionCol.Verb] == (int)Verb.Cancel && !dst.Contains(a))
+            if (acts[a, ActionCol.Verb] == (int)Verb.Cancel)
             {
-                dst.Add(a);
+                rows.Add(a);
+            }
+        }
+        if (g[G.KindSub] == (int)CardSelectSub.DeckEnchant
+            && _beneficialEnchants.Count > 0
+            && g[G.SelMax] > 1
+            && g[G.SelCount] < g[G.SelMax])
+        {
+            bool isBeneficial = false;
+            if (g.Length > G.SelEnchantId && _beneficialEnchants.Contains(g[G.SelEnchantId]))
+            {
+                isBeneficial = true;
+            }
+            else
+            {
+                ObsTable cards = frame.Table((int)TableId.Cards);
+                for (int i = 0; i < cards.Rows; i++)
+                {
+                    if (cards[i, CardCol.Zone] == (int)Zone.Preview && _beneficialEnchants.Contains(cards[i, CardCol.EnchantId]))
+                    {
+                        isBeneficial = true;
+                        break;
+                    }
+                }
+            }
+            if (isBeneficial)
+            {
+                List<int> confirms = new List<int>();
+                for (int a = 0; a < acts.Rows; a++)
+                {
+                    if (acts[a, ActionCol.Verb] == (int)Verb.ConfirmSelection)
+                    {
+                        confirms.Add(a);
+                    }
+                }
+                if (confirms.Count > 0 && rows.Count + confirms.Count < acts.Rows)
+                {
+                    rows.AddRange(confirms);
+                }
+            }
+        }
+        if (rows.Count < acts.Rows)
+        {
+            foreach (int r in rows)
+            {
+                if (!dst.Contains(r))
+                {
+                    dst.Add(r);
+                }
             }
         }
     }
@@ -392,47 +561,86 @@ public sealed class CycleBanState
         ObsTable relics = frame.Table((int)TableId.Relics);
         ObsTable acts = frame.Table((int)TableId.Actions);
         int actingSeat = frame.Glob[G.ActingSeat];
-
-        bool hasUnclaimedTargetRelic = false;
-        for (int i = 0; i < opts.Rows; i++)
+        bool canCard = _rewTargetRelics.Count > 0 && _rewCardKeys.Count > 0;
+        bool canGold = _rewGoldRelics.Count > 0 && _rewGoldKey >= 0;
+        if ((!canCard && !canGold) || acts.Rows <= 1 || opts.Rows == 0 || relics.Rows == 0)
         {
-            if (opts[i, OptionCol.Kind] == (int)OptionKind.RewardItem
-                && opts[i, OptionCol.Seat] == actingSeat
-                && opts[i, OptionCol.KeyId] == _rewRelicKey)
+            return new List<int>();
+        }
+        bool hasEctoplasm = false;
+        if (canGold && _ectoplasmId > 0)
+        {
+            for (int r = 0; r < relics.Rows; r++)
             {
-                int refT = opts[i, OptionCol.RefTable];
-                int refR = opts[i, OptionCol.RefRow];
-                if (refT == (int)TableId.Relics && refR >= 0 && refR < relics.Rows)
+                if (relics[r, RelicCol.Zone] == 1
+                    && relics[r, RelicCol.Seat] == actingSeat
+                    && relics[r, RelicCol.RelicId] == _ectoplasmId)
                 {
-                    if (_rewTargetRelics.Contains(relics[refR, RelicCol.RelicId]))
+                    hasEctoplasm = true;
+                    break;
+                }
+            }
+        }
+        const int blockedFlags = (1 << 0) | (1 << 6);
+        bool hasTargetCardRelic = false;
+        bool hasTargetGoldRelic = false;
+        List<int> cardRows = new List<int>();
+        List<int> goldRows = new List<int>();
+        for (int a = 0; a < acts.Rows; a++)
+        {
+            if (acts[a, ActionCol.Verb] != (int)Verb.ChooseOption
+                || acts[a, ActionCol.SrcTable] != (int)TableId.Options)
+            {
+                continue;
+            }
+            int optRow = acts[a, ActionCol.SrcRow];
+            if (optRow < 0 || optRow >= opts.Rows)
+            {
+                continue;
+            }
+            if (opts[optRow, OptionCol.Kind] != (int)OptionKind.RewardItem)
+            {
+                continue;
+            }
+            if ((opts[optRow, OptionCol.Flags] & blockedFlags) != 0)
+            {
+                continue;
+            }
+            int key = opts[optRow, OptionCol.KeyId];
+            if (canCard && _rewCardKeys.Contains(key))
+            {
+                cardRows.Add(a);
+            }
+            else if (canGold && !hasEctoplasm && key == _rewGoldKey)
+            {
+                goldRows.Add(a);
+            }
+            else if ((_rewRelicKey < 0 || key == _rewRelicKey) && opts[optRow, OptionCol.RefTable] == (int)TableId.Relics)
+            {
+                int refR = opts[optRow, OptionCol.RefRow];
+                if (refR >= 0 && refR < relics.Rows && relics[refR, RelicCol.Zone] == 2)
+                {
+                    int rid = relics[refR, RelicCol.RelicId];
+                    if (canCard && _rewTargetRelics.Contains(rid))
                     {
-                        hasUnclaimedTargetRelic = true;
-                        break;
+                        hasTargetCardRelic = true;
+                    }
+                    if (canGold && !hasEctoplasm && _rewGoldRelics.Contains(rid))
+                    {
+                        hasTargetGoldRelic = true;
                     }
                 }
             }
         }
-        if (!hasUnclaimedTargetRelic)
-        {
-            return new List<int>();
-        }
-
         List<int> rows = new List<int>();
-        for (int a = 0; a < acts.Rows; a++)
+        if (hasTargetCardRelic && cardRows.Count > 0)
         {
-            if (acts[a, ActionCol.Verb] == (int)Verb.ChooseOption
-                && acts[a, ActionCol.Seat] == actingSeat
-                && acts[a, ActionCol.SrcTable] == (int)TableId.Options)
-            {
-                int optRow = acts[a, ActionCol.SrcRow];
-                if (optRow >= 0 && optRow < opts.Rows
-                    && opts[optRow, OptionCol.Kind] == (int)OptionKind.RewardItem
-                    && _rewCardKeys.Contains(opts[optRow, OptionCol.KeyId]))
-                {
-                    rows.Add(a);
-                }
-            }
+            rows.AddRange(cardRows);
         }
-        return rows;
+        if (hasTargetGoldRelic && goldRows.Count > 0)
+        {
+            rows.AddRange(goldRows);
+        }
+        return rows.Count > 0 && rows.Count < acts.Rows ? rows : new List<int>();
     }
 }

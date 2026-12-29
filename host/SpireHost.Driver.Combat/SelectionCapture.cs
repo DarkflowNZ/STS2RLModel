@@ -494,12 +494,17 @@ public static class SelectionCapture
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // Never disrupt a selection prompt if stack/event inspection fails.
+            if (System.Threading.Interlocked.Increment(ref _deckSourceInferErrors) == 1)
+            {
+                Console.Error.WriteLine($"InferDeckSourceModel failed: {ex.GetType().Name}: {ex.Message}");
+            }
         }
         return null;
     }
+
+    private static int _deckSourceInferErrors;
 
     private static void PreDeckForUpgrade(Player player, CardSelectorPrefs prefs, out SelectionScope __state)
     {

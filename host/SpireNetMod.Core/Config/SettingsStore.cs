@@ -7,6 +7,7 @@ namespace SpireNetMod.Core.Config;
 
 public static class SettingsStore
 {
+    private static readonly object SaveLock = new object();
     private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
     {
         WriteIndented = true,
@@ -38,17 +39,29 @@ public static class SettingsStore
         }
 
         string json = JsonSerializer.Serialize(settings, JsonOptions);
-        string tmp = full + ".tmp";
+        string tmp = full + "." + Guid.NewGuid().ToString("N") + ".tmp";
         string bak = full + ".bak";
-        File.WriteAllText(tmp, json, Encoding.UTF8);
-
-        if (File.Exists(full))
+        lock (SaveLock)
         {
-            File.Replace(tmp, full, bak, ignoreMetadataErrors: true);
-        }
-        else
-        {
-            File.Move(tmp, full);
+            try
+            {
+                File.WriteAllText(tmp, json, Encoding.UTF8);
+                if (File.Exists(full))
+                {
+                    File.Replace(tmp, full, bak, ignoreMetadataErrors: true);
+                }
+                else
+                {
+                    File.Move(tmp, full);
+                }
+            }
+            finally
+            {
+                if (File.Exists(tmp))
+                {
+                    try { File.Delete(tmp); } catch { }
+                }
+            }
         }
     }
 

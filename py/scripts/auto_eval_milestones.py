@@ -168,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--baseline", type=Path, default=ROOT / "checkpoints" / "coop" / "v3_moe8_v1074_baseline.json")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "checkpoints" / "coop")
     ap.add_argument("--device", default="cuda")
-    ap.add_argument("--solo-games", type=int, default=16)
+    ap.add_argument("--solo-games", type=int, default=32)
     ap.add_argument("--coop-games", type=int, default=12)
     ap.add_argument("--parallel", type=int, default=16)
     ap.add_argument("--seed-base", type=int, default=2000)

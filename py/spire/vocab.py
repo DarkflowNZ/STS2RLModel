@@ -241,7 +241,7 @@ class Catalog:
         e = self.entries.get(cat, {}).get(idx)
         if e is None or cat not in LEVELED:
             return e
-        return e[min(level, len(e) - 1)]
+        return e[max(0, min(level, len(e) - 1))]
 
     def features(self, cat: str, spec: Sequence[FieldSpec] | None = None) -> StaticFeatures:
         spec = tuple(DEFAULT_FEATURES.get(cat, ()) if spec is None else spec)

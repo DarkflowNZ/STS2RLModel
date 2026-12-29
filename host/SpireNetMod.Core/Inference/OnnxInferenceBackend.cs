@@ -47,6 +47,10 @@ public sealed class OnnxInferenceBackend : ISpireInferenceBackend
                 $"Model history_width {Manifest.HistoryWidth} does not match tokenizer history_width {layout.HistoryWidth}.");
         }
 
+        if (Manifest.InputNames != null && Manifest.InputNames.Contains("ban_card_ids", StringComparer.Ordinal))
+        {
+            throw new NotSupportedException("ONNX model requires unsupported input 'ban_card_ids'.");
+        }
         string onnxPath = Manifest.ResolveOnnxPath(manifestPath);
         using SessionOptions opts = new SessionOptions
         {

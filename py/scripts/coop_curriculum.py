@@ -35,7 +35,10 @@ def newest_train_row(path: Path) -> dict[str, Any] | None:
         lines = f.read().decode("utf-8", "replace").splitlines()
     for line in reversed(lines):
         if '"kind": "train"' in line:
-            return json.loads(line)
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                continue
     return None
 
 

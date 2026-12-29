@@ -192,8 +192,9 @@ internal sealed class SpireNetRuntime
             {
                 _loopTask?.Wait(1500);
             }
-            catch
+            catch (Exception ex)
             {
+                Log.Warn($"SpireNetRuntime.Shutdown loop wait failed: {ex.GetType().Name}: {ex.Message}");
             }
             cts.Dispose();
         }
@@ -676,8 +677,9 @@ internal sealed class SpireNetRuntime
                         }
                     });
                 }
-                catch
+                catch (Exception ex)
                 {
+                    Log.Warn($"TurboController marshal failed: {ex.GetType().Name}: {ex.Message}");
                 }
             }
 
@@ -791,8 +793,9 @@ internal sealed class SpireNetRuntime
             {
                 cycleBan.Record(frame, chosenIdx);
             }
-            catch
+            catch (Exception ex)
             {
+                Log.Warn($"CycleBan.Record failed: {ex.GetType().Name}: {ex.Message}");
             }
 
             ActionExecutionResult exec;
@@ -831,7 +834,7 @@ internal sealed class SpireNetRuntime
         }
     }
 
-    private static Task<InferenceResult?> InferAsync(
+    private static async Task<InferenceResult?> InferAsync(
         InferenceWorker worker,
         long generation,
         CollatedBatch batch,
@@ -842,7 +845,9 @@ internal sealed class SpireNetRuntime
         CancellationToken ct)
     {
         var tcs = new TaskCompletionSource<InferenceResult?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(10));
+        using var reg = cts.Token.Register(() => tcs.TrySetCanceled(cts.Token));
         worker.Submit(
             generation,
             batch,
@@ -861,7 +866,7 @@ internal sealed class SpireNetRuntime
             },
             temperature,
             topK);
-        return tcs.Task;
+        return await tcs.Task.ConfigureAwait(false);
     }
 
     private static string? ResolveVocabDir(string modDir)

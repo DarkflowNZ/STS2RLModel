@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -22,10 +23,11 @@ _PPO_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
 # Matches lines printed by py/scripts/distill_multichar.py
 _DISTILL_ITER_RE = re.compile(
     r"iter\s+(\d+)/(\d+)\s+\(pT=([\d.]+),lr=([\deE.+-]+)\):\s+"
-    r"loss=([\d.]+)\s+kl=([\d.]+)\s+hl=([\d.]+)\s+vmse=([\d.]+)\s+"
-    r"ag=([\d.]+)%\s+\[([^\]]*)\]\s+"
+    r"loss=((?:[\d.]+|nan|inf))\s+kl=((?:[\d.]+|nan|inf))\s+hl=((?:[\d.]+|nan|inf))\s+vmse=((?:[\d.]+|nan|inf))\s+"
+    r"ag=((?:[\d.]+|nan|inf))%\s+\[([^\]]*)\]\s+"
     r"ep=(\d+)(?:\(W=(\d+),fl=([\d.]+)\))?\s+"
-    r"rb=(\d+)\s*\|\s*([\d.]+)\s+samp/s"
+    r"rb=(\d+)\s*\|\s*([\d.]+)\s+samp/s",
+    re.IGNORECASE,
 )
 _DISTILL_TEACHER_RE = re.compile(
     r"Loaded teacher\s+(\S+)\s*:\s*(\S+)\s+\(ntabs=(\d+),\s*ver=(\d+)\)"
@@ -83,20 +85,17 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     out: list[dict[str, Any]] = []
-    try:
-        with path.open("r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    obj = json.loads(s)
-                    if isinstance(obj, dict):
-                        out.append(obj)
-                except json.JSONDecodeError:
-                    continue
-    except OSError:
-        return []
+    with path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    out.append(obj)
+            except json.JSONDecodeError:
+                continue
     return out
 
 
@@ -127,19 +126,28 @@ def _thin(n: int, limit: int = MAX_POINTS) -> list[int]:
 def _wilson_interval(wins: int, n: int, z: float = 1.959963984540054) -> tuple[float, float]:
     if n <= 0:
         return (0.0, 0.0)
-    p = wins / n
+    p = max(0.0, min(1.0, wins / n))
     z2 = z * z
     denom = 1.0 + z2 / n
     center = (p + z2 / (2.0 * n)) / denom
-    half = z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n) / denom
+    half = z * math.sqrt(max(0.0, (p * (1.0 - p) + z2 / (4.0 * n)) / n)) / denom
     return (max(0.0, center - half), min(1.0, center + half))
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 # =========================================================================== distillation logs
@@ -175,6 +183,11 @@ def list_distill_logs(repo: Path) -> list[dict[str, Any]]:
             "age_s": max(0.0, time.time() - st.st_mtime),
         })
     return out
+
+
+def _finite_float(s: str) -> float | None:
+    v = float(s)
+    return v if math.isfinite(v) else None
 
 
 def parse_distill_log(path: Path) -> dict[str, Any]:
@@ -219,11 +232,12 @@ def parse_distill_log(path: Path) -> dict[str, Any]:
             it_tot = int(m.group(2))
             p_t = float(m.group(3))
             lr = float(m.group(4))
-            loss = float(m.group(5))
-            kl = float(m.group(6))
-            hl = float(m.group(7))
-            vmse = float(m.group(8))
-            agree = float(m.group(9)) / 100.0
+            loss = _finite_float(m.group(5))
+            kl = _finite_float(m.group(6))
+            hl = _finite_float(m.group(7))
+            vmse = _finite_float(m.group(8))
+            agree_raw = _finite_float(m.group(9))
+            agree = agree_raw / 100.0 if agree_raw is not None else None
             char_blob = m.group(10)
             ep_done = int(m.group(11))
             ep_wins = int(m.group(12)) if m.group(12) is not None else 0
@@ -381,16 +395,21 @@ def list_ppo_runs(repo: Path) -> list[dict[str, Any]]:
             continue
         ckpt = p / "ckpt" / "latest.pt"
         mtime = 0.0
+        has_metrics = False
+        metrics_bytes = 0
         for candidate in (metrics, ckpt, cfg_file):
-            if candidate.exists():
-                try:
-                    mtime = max(mtime, candidate.stat().st_mtime)
-                except OSError:
-                    pass
+            try:
+                st = candidate.stat()
+                mtime = max(mtime, st.st_mtime)
+                if candidate == metrics:
+                    has_metrics = True
+                    metrics_bytes = st.st_size
+            except OSError:
+                pass
         out.append({
             "name": p.name,
-            "has_metrics": metrics.exists(),
-            "metrics_bytes": metrics.stat().st_size if metrics.exists() else 0,
+            "has_metrics": has_metrics,
+            "metrics_bytes": metrics_bytes,
             "has_checkpoint": ckpt.exists(),
             "has_sampling": (p / "sampling.json").exists(),
             "stop_file": (p / "STOP").exists(),
@@ -558,9 +577,11 @@ def load_ppo_run(repo: Path, run_name: str) -> dict[str, Any]:
 
     metrics_path = run_dir / "metrics.jsonl"
     sig = (0, 0)
-    if metrics_path.exists():
+    try:
         st = metrics_path.stat()
         sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = (0, 0)
 
     cache_key = str(run_dir)
     parsed: dict[str, Any] | None = None
@@ -709,7 +730,7 @@ def load_ppo_run(repo: Path, run_name: str) -> dict[str, Any]:
         best_train = None
         for k, o in outs_last.items():
             if o.get("n"):
-                if best_train is None or float(o.get("lo", 0)) > float(best_train["lo"]):
+                if best_train is None or float(o.get("lo") or 0.0) > float(best_train["lo"] or 0.0):
                     best_train = {
                         "key": k,
                         "win_rate": o.get("win_rate"),
@@ -1114,7 +1135,24 @@ def save_sampling(repo: Path, run_name: str, payload: Any) -> dict[str, Any]:
         la = payload["lineup_ascensions"]
         if not isinstance(la, list):
             raise ValueError("lineup_ascensions must be a list")
-        out["lineup_ascensions"] = la
+        clean_la: list[list[Any]] = []
+        for entry in la:
+            if not isinstance(entry, list) or len(entry) != 2:
+                raise ValueError(f"invalid lineup_ascensions entry: {entry!r}")
+            lu_name, asc_list = entry
+            if not isinstance(lu_name, str) or not lu_name.strip() or not isinstance(asc_list, list) or not asc_list:
+                raise ValueError(f"invalid lineup_ascensions entry: {entry!r}")
+            clean_inner: list[list[Any]] = []
+            for pair in asc_list:
+                if not isinstance(pair, list) or len(pair) != 2:
+                    raise ValueError(f"invalid lineup_ascensions weight entry: {pair!r}")
+                ai = int(pair[0])
+                wf = float(pair[1])
+                if ai < 0 or ai > 20 or not math.isfinite(wf) or wf <= 0:
+                    raise ValueError(f"invalid lineup_ascensions weight entry: {pair!r}")
+                clean_inner.append([ai, wf])
+            clean_la.append([lu_name.strip(), clean_inner])
+        out["lineup_ascensions"] = clean_la
 
     run_dir = resolve_under(repo / "runs", run_name)
     if not run_dir.is_dir():
@@ -1332,6 +1370,8 @@ def tail_log(repo: Path, rel_path: str, lines: int = 250) -> dict[str, Any]:
     path = resolve_under(repo / "runs", rel_path)
     if not path.is_file():
         raise FileNotFoundError(f"log not found: {rel_path}")
+    if not _is_log_file(path):
+        raise PermissionError(f"forbidden: not a log file: {rel_path}")
     st = path.stat()
     content = _tail_text_lines(path, max_lines=lines)
     return {

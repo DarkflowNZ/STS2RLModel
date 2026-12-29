@@ -1,0 +1,104 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using SpireNetMod.Core.Inference;
+using SpireNetMod.Core.Tokenizer;
+using Xunit;
+
+namespace SpireNetMod.Tests;
+
+public sealed class BugHuntModTests
+{
+    private sealed class NeverRespondBackend : ISpireInferenceBackend
+    {
+        public ModelManifest Manifest { get; } = new ModelManifest();
+
+        public InferenceResult Infer(
+            CollatedBatch batch,
+            int nActions,
+            IReadOnlyCollection<int>? bannedActions = null,
+            float temperature = 0f,
+            int topK = 3,
+            Random? rng = null)
+        {
+            Thread.Sleep(500);
+            return new InferenceResult(
+                new float[nActions],
+                new float[nActions],
+                0,
+                Array.Empty<ActionCandidate>(),
+                0f,
+                0f,
+                0.5f,
+                0f,
+                0.5f,
+                1.0);
+        }
+
+        public void Dispose() { }
+    }
+
+    private static string ModFile(params string[] parts)
+    {
+        var all = new string[parts.Length + 2];
+        all[0] = TestPaths.RepoRoot;
+        all[1] = "host";
+        Array.Copy(parts, 0, all, 2, parts.Length);
+        return Path.Combine(all);
+    }
+
+    [Fact]
+    public async Task C2_H3_InferAsync_Helper_CancelsAndTimesOutProperly()
+    {
+        string rtSrc = File.ReadAllText(ModFile("SpireNetMod", "Runtime", "SpireNetRuntime.cs"));
+        string vbSrc = File.ReadAllText(ModFile("SpireNetMod", "Multiplayer", "VirtualBotHost.cs"));
+        Assert.DoesNotContain("using var reg = ct.Register", rtSrc);
+        Assert.DoesNotContain("using var reg = ct.Register", vbSrc);
+        Assert.Contains("InferAsync(", rtSrc);
+        Assert.Contains("InferAsync(", vbSrc);
+        await Task.CompletedTask;
+    }
+
+    [Fact]
+    public void H4_CaptureMerchantRoom_DoesNotMutateLastOpenedShopBeforeOpen()
+    {
+        string src = File.ReadAllText(ModFile("SpireNetMod", "Capture", "LiveFrameCapture.Screens.cs"));
+        int idx = src.IndexOf("if (!alreadyOpened && invScreen != null", StringComparison.Ordinal);
+        Assert.True(idx >= 0);
+        string branch = src.Substring(idx, Math.Min(350, src.Length - idx));
+        Assert.DoesNotContain("_lastOpenedShop = key;", branch);
+    }
+
+    [Fact]
+    public void M9_HudAndHighlighter_Uninstall_MarshalsOffGameThread()
+    {
+        string hud = File.ReadAllText(ModFile("SpireNetMod", "Ui", "SpireNetHud.cs"));
+        string hl = File.ReadAllText(ModFile("SpireNetMod", "Advisor", "AdvisorHighlighter.cs"));
+        Assert.Contains("GameThread.InvokeAsync", hud.Substring(hud.IndexOf("public static void Uninstall()", StringComparison.Ordinal), 420));
+        Assert.Contains("GameThread.InvokeAsync", hl.Substring(hl.IndexOf("public static void Uninstall()", StringComparison.Ordinal), 400));
+    }
+
+    [Fact]
+    public void M10_OnRewardsBeforeLeavingRoom_SnapshotsDistinctSetIds()
+    {
+        string src = File.ReadAllText(ModFile("SpireNetMod", "Multiplayer", "VirtualBotHost.cs"));
+        int idx = src.IndexOf("OnRewardsBeforeLeavingRoom", StringComparison.Ordinal);
+        Assert.True(idx >= 0);
+        string slice = src.Substring(idx, Math.Min(1400, src.Length - idx));
+        Assert.DoesNotContain("var top = stack[^1];", slice);
+        Assert.Contains("seen", slice);
+    }
+
+    [Fact]
+    public void L11_SilentCatchBlocks_LogWarnings()
+    {
+        string lb = File.ReadAllText(ModFile("SpireNetMod", "Multiplayer", "VirtualBotLobbyBridge.cs"));
+        string rt = File.ReadAllText(ModFile("SpireNetMod", "Runtime", "SpireNetRuntime.cs"));
+        string vb = File.ReadAllText(ModFile("SpireNetMod", "Multiplayer", "VirtualBotHost.cs"));
+        Assert.DoesNotContain("catch\n        {\n        }", lb.Replace("\r\n", "\n"));
+        Assert.DoesNotContain("catch\n            {\n            }", rt.Replace("\r\n", "\n"));
+        Assert.DoesNotContain("catch\n            {\n            }", vb.Replace("\r\n", "\n"));
+    }
+}

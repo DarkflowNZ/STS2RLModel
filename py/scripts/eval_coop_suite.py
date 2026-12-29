@@ -139,7 +139,7 @@ def main() -> int:
     ap.add_argument("--baseline", type=Path, default=None)
     ap.add_argument("--vocab", type=Path, default=ROOT / "host" / "vocab" / "vocab.json")
     ap.add_argument("--catalog", type=Path, default=ROOT / "host" / "vocab" / "catalog.json")
-    ap.add_argument("--solo-games", type=int, default=16)
+    ap.add_argument("--solo-games", type=int, default=32)
     ap.add_argument("--coop-games", type=int, default=12)
     ap.add_argument("--seed-base", type=int, default=2000)
     ap.add_argument("--ascension", type=int, default=10)

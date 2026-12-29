@@ -81,6 +81,10 @@ internal sealed class SpireNetHud
         {
             inst.TearDown();
         }
+        else
+        {
+            _ = GameThread.InvokeAsync(inst.TearDown);
+        }
     }
 
     private void TryBuildOrRetry()
@@ -488,7 +492,10 @@ internal sealed class SpireNetHud
     {
         if (_syncLobbyBtn != null)
         {
-            _syncLobbyBtn.Disabled = !VirtualBotLobbyBridge.IsHostingLobby(out _, out _);
+            bool hostingLoad = VirtualBotLobbyBridge.IsHostingLoadLobby(out _, out _);
+            bool hostingNew = VirtualBotLobbyBridge.IsHostingLobby(out _, out _);
+            _syncLobbyBtn.Disabled = !(hostingNew || hostingLoad);
+            _syncLobbyBtn.Text = hostingLoad ? "Rejoin Bots to Save" : "Sync Bots to Lobby";
         }
 
         var statuses = VirtualBotHost.Instance.GetSeatStatuses();

@@ -687,7 +687,7 @@ public sealed class SpireFrameTokenizer
                 int seat = acts[i, ActionCol.Seat];
                 rel[row * 3 + 0] = (short)RefTarget(baseRow, srcT, srcR);
                 rel[row * 3 + 1] = (short)(tgt >= 0 ? bcr + tgt : -1);
-                rel[row * 3 + 2] = (short)(seat < seats.Rows ? bs + seat : -1);
+                rel[row * 3 + 2] = (short)(seat >= 0 && seat < seats.Rows ? bs + seat : -1);
                 if (Config.MendTarget && srcT == (int)TableId.Options && srcR >= 0 && srcR < opts.Rows)
                 {
                     if (opts[srcR, OptionCol.Kind] == (int)OptionKind.RestOption
@@ -985,7 +985,7 @@ public sealed class SpireFrameTokenizer
 
     private static int RefTarget(int[] baseRow, int table, int row)
     {
-        if (table < 0)
+        if (table < 0 || row < 0)
         {
             return -1;
         }

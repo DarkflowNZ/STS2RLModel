@@ -934,8 +934,6 @@ internal sealed class RunDriver
         DriverPatches.ResetIntentTracker();
         DrawPileKnowledgePatches.ResetTransientState();
         ctx.DrawKnowledge.Clear();
-        DrawPileKnowledgePatches.ResetTransientState();
-        ctx.DrawKnowledge.Clear();
         SpireHost.Patches.LivelockGuard.Reset();
         foreach (IRunLifecycle l in _session.Registry.Lifecycles)
         {
