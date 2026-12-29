@@ -71,7 +71,7 @@ from .inputs2_migration import config_before, migrate_inputs2_optimizer, migrate
 from .forecast_migration import migrate_forecast_optimizer, migrate_forecast_weights
 from .kickstart import (A_ERR, A_ERR2, A_LOSS, A_RET, A_RET2, N_ACC, KickstartConfig, coefficients, distil_sums,
                         kick_loss, refade_after_resume, smooth_table, teacher_active)
-from .solo_anchor import N_ANCHOR_ACC, SoloAnchorBank, SoloAnchorConfig
+from .solo_anchor import N_ANCHOR_ACC, AnchorCache, SoloAnchorBank, SoloAnchorConfig
 from . import rules as rules_mod
 from .rules import N_RULES_ACC, RulesConfig, teach_loss
 from .replica import Replica, normalize_replica_devices
@@ -1277,10 +1277,23 @@ class Learner:
             sizes = prepared.sizes
             stats = _Accum(self.device)
             t_prep = time.perf_counter()
+            anchor_cache: AnchorCache | None = None
+            if self.solo_anchor is not None:
+                anchor_cache = self.solo_anchor.precompute(
+                    rb.samples,
+                    rows,
+                    self.tokenizer,
+                    cfg.solo_anchor,
+                    n_total=n,
+                    micro_tokens=cfg.micro_tokens or 32768,
+                    max_batch=max(1, cfg.micro_batch),
+                )
             for epoch in range(cfg.epochs):
                 parts = np.array_split(rows[self.rng.permutation(n_kept)], n_mb)
                 for j, mb in enumerate(parts):
-                    kl = self._minibatch(rb.samples, mb, sizes, tens, stats, epoch, rb.crit, ret_c)
+                    kl = self._minibatch(
+                        rb.samples, mb, sizes, tens, stats, epoch, rb.crit, ret_c, anchor_cache=anchor_cache,
+                    )
                     if not self.distil and cfg.target_kl is not None and kl > cfg.target_kl:
                         early_stop = True
                         epochs_done = epoch + (j + 1) / n_mb
@@ -2159,7 +2172,8 @@ class Learner:
         )
 
     def _minibatch(self, samples: list[Any], mb: np.ndarray, sizes: np.ndarray | None, T: _Tensors,
-                   acc: "_Accum", epoch: int, crit: np.ndarray | None = None, ret_c: Tensor | None = None) -> float:
+                   acc: "_Accum", epoch: int, crit: np.ndarray | None = None, ret_c: Tensor | None = None,
+                   anchor_cache: AnchorCache | None = None) -> float:
         """``crit`` / ``ret_c`` (a critic learner): the iteration's CRIT rows and the tower's targets (steps, 3)."""
         cfg = self.cfg
         assert (crit is not None) == (cfg.critic is not None) == (ret_c is not None), "CRIT and targets iff critic"
@@ -2282,10 +2296,16 @@ class Learner:
                                         kick_acc_tmp, None if self._smooth is None else self._smooth[T.kinds[i]])
             if self.solo_anchor is not None:
                 assert self._anchor_acc is not None and anchor_acc_tmp is not None
-                loss = loss + self.solo_anchor.compute_loss(
-                    micro_samples, logits, v, pmf, den["pol"], den["all"],
-                    T.kinds[i], self.tokenizer, cfg.solo_anchor, anchor_acc_tmp,
-                )
+                if anchor_cache is not None:
+                    loss = loss + self.solo_anchor.compute_loss_cached(
+                        anchor_cache, i, logits, v, pmf, den["pol"], den["all"],
+                        T.kinds[i], cfg.solo_anchor, anchor_acc_tmp,
+                    )
+                else:
+                    loss = loss + self.solo_anchor.compute_loss(
+                        micro_samples, logits, v, pmf, den["pol"], den["all"],
+                        T.kinds[i], self.tokenizer, cfg.solo_anchor, anchor_acc_tmp,
+                    )
             if self.distil:
                 assert kick_acc_tmp is not None
                 distil_sums(v, ret, torch.ones_like(pmf), loss, kick_acc_tmp)

@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -75,6 +76,14 @@ def _norm_tok_dict(cfg: Any) -> dict[str, Any]:
     d = json.loads(json.dumps(asdict(cfg)))
     d.pop("removal_ratings", None)
     return d
+
+
+@dataclass
+class AnchorCache:
+    row_to_slot: Tensor
+    row_to_slot_np: np.ndarray
+    t_logits: Tensor
+    t_value: Tensor
 
 
 class SoloAnchorBank:
@@ -207,6 +216,157 @@ class SoloAnchorBank:
 
         smooth = torch.as_tensor(kind_coefficients(cfg.smooth), device=dev) if cfg.smooth else None
         return cls(teachers, names, sha256s, dev, autocast=autocast, smooth=smooth, clear_draw_pos=clear_draw_pos)
+
+    def precompute(
+        self,
+        samples: Sequence[Any],
+        rows: np.ndarray,
+        tok: "Tokenizer",
+        cfg: SoloAnchorConfig,
+        *,
+        n_total: int | None = None,
+        micro_tokens: int = 32768,
+        max_batch: int = 512,
+    ) -> AnchorCache:
+        total = len(samples) if n_total is None else int(n_total)
+        row_to_slot_np = np.full(total, -1, dtype=np.int64)
+        groups: dict[int, list[tuple[int, int]]] = {}
+        is_block = hasattr(samples, "cond")
+        for r in rows:
+            ri = int(r)
+            if is_block:
+                cond = samples.cond[ri]
+                ntok = int(samples.counts[ri, 0])
+            else:
+                s = samples[ri]
+                cond = s.cond
+                ntok = int(s.n_tokens)
+            if cfg.solo_only and int(cond[1]) != 1:
+                continue
+            cid = int(cond[2])
+            if cid in self.teachers:
+                groups.setdefault(cid, []).append((ntok, ri))
+        if not groups:
+            return AnchorCache(
+                row_to_slot=torch.as_tensor(row_to_slot_np, dtype=torch.long, device=self.device),
+                row_to_slot_np=row_to_slot_np,
+                t_logits=torch.empty((0, 0), dtype=torch.float32, device=self.device),
+                t_value=torch.empty((0,), dtype=torch.float32, device=self.device),
+            )
+        use_amp = self.autocast and self.device.type == "cuda"
+        b_cap = max(1, int(max_batch))
+        t_cap = max(1, int(micro_tokens))
+        chunks: list[tuple[list[int], Tensor, Tensor]] = []
+        max_a = 0
+        total_m = 0
+        with torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+            for cid, items in groups.items():
+                items.sort(key=lambda x: x[0])
+                batches: list[list[int]] = []
+                cur_batch: list[int] = []
+                for ntok, ri in items:
+                    nt = max(1, ntok)
+                    if cur_batch and (len(cur_batch) >= b_cap or (len(cur_batch) + 1) * nt > t_cap):
+                        batches.append(cur_batch)
+                        cur_batch = []
+                    cur_batch.append(ri)
+                if cur_batch:
+                    batches.append(cur_batch)
+                clear_pos = self.clear_draw_pos.get(cid, False)
+                if clear_pos:
+                    from .schema import CardCol, Zone
+                    from .tokenize import Ent
+                    z_slot = tok.layout.slot(Ent.CARD, CardCol.ZONE)
+                    p_slot = tok.layout.slot(Ent.CARD, CardCol.POS)
+                for b_rows in batches:
+                    collated = tok.collate([samples[r] for r in b_rows])
+                    if self.device.type == "cuda":
+                        sub_batch = {k: v.pin_memory().to(self.device, non_blocking=True) for k, v in collated.items()}
+                    else:
+                        sub_batch = {k: v.to(self.device) for k, v in collated.items()}
+                    if clear_pos:
+                        raw = sub_batch["raw"].clone()
+                        is_draw_card = (sub_batch["types"] == int(Ent.CARD)) & (raw[:, z_slot] == int(Zone.DRAW))
+                        raw[:, p_slot] = torch.where(is_draw_card, raw.new_full((), -1), raw[:, p_slot])
+                        sub_batch["raw"] = raw
+                    t_out = self.teachers[cid](sub_batch)
+                    tl = t_out["logits"].float()
+                    tv = t_out["value"].float()
+                    chunks.append((b_rows, tl, tv))
+                    max_a = max(max_a, int(tl.shape[1]))
+                    total_m += len(b_rows)
+        all_logits = torch.full((total_m, max_a), float("-inf"), dtype=torch.float32, device=self.device)
+        all_value = torch.empty((total_m,), dtype=torch.float32, device=self.device)
+        cur = 0
+        with torch.no_grad():
+            for b_rows, tl, tv in chunks:
+                n_b = len(b_rows)
+                a_b = int(tl.shape[1])
+                all_logits[cur:cur + n_b, :a_b] = tl
+                all_value[cur:cur + n_b] = tv
+                row_to_slot_np[np.asarray(b_rows, dtype=np.int64)] = np.arange(cur, cur + n_b, dtype=np.int64)
+                cur += n_b
+        row_to_slot = torch.as_tensor(row_to_slot_np, dtype=torch.long, device=self.device)
+        return AnchorCache(
+            row_to_slot=row_to_slot,
+            row_to_slot_np=row_to_slot_np,
+            t_logits=all_logits,
+            t_value=all_value,
+        )
+
+    def compute_loss_cached(
+        self,
+        cache: AnchorCache,
+        row_indices: Tensor,
+        s_logits: Tensor,
+        s_value: Tensor,
+        pmf: Tensor,
+        den_pol: Tensor | float,
+        den_all: Tensor | float,
+        kinds: Tensor | None,
+        cfg: SoloAnchorConfig,
+        acc: Tensor,
+    ) -> Tensor:
+        slots = cache.row_to_slot[row_indices]
+        anch = slots >= 0
+        if not bool(anch.any()):
+            return s_logits.new_zeros(())
+        sub_slots = slots[anch]
+        t_logits = cache.t_logits[sub_slots]
+        t_value = cache.t_value[sub_slots]
+        a_full = int(s_logits.shape[1])
+        if t_logits.shape[1] < a_full:
+            pad = torch.full(
+                (t_logits.shape[0], a_full - t_logits.shape[1]),
+                float("-inf"),
+                dtype=t_logits.dtype,
+                device=t_logits.device,
+            )
+            t_logits = torch.cat([t_logits, pad], dim=1)
+        elif t_logits.shape[1] > a_full:
+            t_logits = t_logits[:, :a_full]
+        eps_sub = None if (self.smooth is None or kinds is None) else self.smooth[kinds[anch]]
+        s_log_sub = s_logits[anch]
+        s_val_sub = s_value[anch]
+        pmf_sub = pmf[anch]
+        kl, dv2, agree = kick_terms(s_log_sub, s_val_sub, t_logits, t_value, eps_sub)
+        valid_sub = torch.ones_like(pmf_sub)
+        loss = s_logits.new_zeros(())
+        if cfg.pi_coef > 0.0:
+            loss = loss + cfg.pi_coef * (kl * pmf_sub).sum() / den_pol
+        if cfg.v_coef > 0.0:
+            loss = loss + cfg.v_coef * 0.5 * (dv2 * valid_sub).sum() / den_all
+        with torch.no_grad():
+            acc.add_(
+                torch.stack([
+                    (kl * pmf_sub).sum(),
+                    (dv2 * valid_sub).sum(),
+                    (agree.float() * pmf_sub).sum(),
+                    pmf_sub.sum(),
+                    valid_sub.sum(),
+                ])
+            )
+        return loss
 
     def compute_loss(
         self,

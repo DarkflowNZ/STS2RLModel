@@ -355,3 +355,77 @@ def test_solo_anchor_auto_migrates_silent_s35v3_schema(vocab: Vocab, gen: FrameG
     assert torch.isfinite(loss)
     assert seen_pos and all(p == -1 for p in seen_pos), seen_pos
 
+
+def test_solo_anchor_cached_parity_two_epochs(vocab: Vocab, gen: FrameGen, tmp_path) -> None:
+    tok = _coop_tok(vocab)
+    rng = np.random.default_rng(123)
+    cid_a = vocab["character"].index["IRONCLAD"]
+    cid_b = vocab["character"].index["SILENT"]
+    cid_c = vocab["character"].index["DEFECT"]
+
+    torch.manual_seed(101)
+    t_a = SpireNet(tok.layout, TINY).eval()
+    torch.manual_seed(202)
+    t_b = SpireNet(tok.layout, TINY).eval()
+    pa, pb = tmp_path / "ic_p.pt", tmp_path / "si_p.pt"
+    _save_teacher(pa, t_a, tok, TINY, vocab)
+    _save_teacher(pb, t_b, tok, TINY, vocab)
+
+    sa_cfg = SoloAnchorConfig(
+        teachers=(("IRONCLAD", str(pa)), ("SILENT", str(pb))),
+        pi_coef=0.5,
+        v_coef=0.25,
+        solo_only=True,
+        smooth=((int(Kind.COMBAT), 0.05),),
+    )
+    ppo_cfg = PPOConfig(
+        epochs=2,
+        minibatch=6,
+        micro_batch=3,
+        lr=3e-3,
+        adv_norm=True,
+        seed=7,
+        solo_anchor=sa_cfg,
+    )
+
+    torch.manual_seed(303)
+    base_model = SpireNet(tok.layout, TINY)
+    init_sd = {k: v.detach().clone() for k, v in base_model.state_dict().items()}
+
+    bank_cached = SoloAnchorBank.load(sa_cfg, tok, None, "cpu", autocast=False)
+    model_cached = copy.deepcopy(base_model)
+    learner_cached = Learner(model_cached, tok, ppo_cfg, device="cpu", fast=False, solo_anchor=bank_cached)
+
+    bank_uncached = SoloAnchorBank.load(sa_cfg, tok, None, "cpu", autocast=False)
+    bank_uncached.precompute = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    model_uncached = copy.deepcopy(base_model)
+    learner_uncached = Learner(model_uncached, tok, ppo_cfg, device="cpu", fast=False, solo_anchor=bank_uncached)
+
+    segs = [
+        _make_segment([_make_sample(tok, gen, rng, Kind.COMBAT, 1, (cid_a,)) for _ in range(4)], 1, (cid_a,), rng, reward_win=1.0),
+        _make_segment([_make_sample(tok, gen, rng, Kind.COMBAT, 1, (cid_b,)) for _ in range(4)], 2, (cid_b,), rng, reward_win=0.0),
+        _make_segment([_make_sample(tok, gen, rng, Kind.COMBAT, 1, (cid_c,)) for _ in range(3)], 3, (cid_c,), rng, reward_win=0.5),
+        _make_segment([_make_sample(tok, gen, rng, Kind.COMBAT, 2, (cid_a, cid_b)) for _ in range(4)], 4, (cid_a, cid_b), rng, reward_win=1.0),
+    ]
+
+    m_cached = learner_cached.update(segs)
+    m_uncached = learner_uncached.update(segs)
+
+    assert m_cached["anchor_steps"] == 16
+    assert m_cached["anchor_steps"] == m_uncached["anchor_steps"]
+    keys = ("loss_pi", "loss_v", "anchor_kl", "anchor_v_mse", "anchor_agree", "grad_norm")
+    diffs = {k: abs(float(m_cached[k]) - float(m_uncached[k])) for k in keys}
+    for k, d in diffs.items():
+        assert d <= 1e-5, f"{k}: cached={m_cached[k]} uncached={m_uncached[k]} diff={d}"
+
+    max_param_diff = 0.0
+    for name, p_c in model_cached.named_parameters():
+        p_u = dict(model_uncached.named_parameters())[name]
+        d_c = p_c.detach() - init_sd[name]
+        d_u = p_u.detach() - init_sd[name]
+        cur = float((d_c - d_u).abs().max().item())
+        if cur > max_param_diff:
+            max_param_diff = cur
+    assert max_param_diff <= 1e-5, f"max param delta diff={max_param_diff}"
+
+
