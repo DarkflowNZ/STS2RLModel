@@ -400,7 +400,7 @@ class Block(nn.Module):
             assert char_id is not None
             if B == 0:
                 return out
-            if (h.is_cuda and torch.cuda.is_current_stream_capturing()) or torch.compiler.is_compiling():
+            if torch.compiler.is_compiling() or (h.is_cuda and torch.cuda.is_current_stream_capturing()):
                 w1 = self.exp_w1[char_id]
                 eb1 = self.exp_b1[char_id].unsqueeze(1)
                 w2 = self.exp_w2[char_id]
@@ -1094,8 +1094,8 @@ class SpireNet(nn.Module):
             char_id = self._char_to_expert[raw_char.clamp(0, self._char_to_expert.shape[0] - 1)]
             if (
                 B > 0
-                and not (char_id.is_cuda and torch.cuda.is_current_stream_capturing())
                 and not torch.compiler.is_compiling()
+                and not (char_id.is_cuda and torch.cuda.is_current_stream_capturing())
             ):
                 char_group = _group_char_ids(char_id, self.config.char_experts)
         else:
