@@ -59,7 +59,7 @@
 | `#1` `char_experts` grouped GEMM | kept | `9697783` | f32 `2.38e-7` / bf16 `atol=3e-2` | `2818.6/s` (`15.61 ms`) | `9.5795 s` | `855.4` | `5380.0 MiB` | **-33.7% VRAM** (`bench_model` train mix: `3130/s`, `4.2 GB`, **+32.1%**); learner wall still dominated by uncached 5-teacher anchor |
 | `#2` Cache `SoloAnchorBank` outputs | kept | `0bb35a9` | `0.000e+00` (CPU f32, 2 epochs) | — | `4.9242 s` | `1663.7` | `5375.7 MiB` | **-48.6% learner time (1.95×)** vs `#1`; bit-exact parity across 2 epochs |
 | `#3` Unlock `learner.fast=true` | reverted (stop rule) | — | `max_param_delta=3.32e-5`, `loss_fight_win=1.59e-7`, `anchor_kl=4.62e-9` (22/22 passed) | — | `5.1410 s` (`wall=5.5391 s`) | `1593.5` | `5146.4 MiB` | Reverted due to throughput regression vs `#2` (`wall_s` `+12.2%`, `SPS` `-4.2%`, `time_prep_s=0.3963 s` incl. anchor precompute on `SampleBlock`); VRAM dropped `-229.3 MiB` (`-4.3%`). Likely caused by `MicroStepper` per-bucket splitting + `pad_batch` + `round_dim` 25% headroom overhead on `19m-moe` when `graphs=false` |
-| `#8` `learner.pipeline_prepare=true` | paused | — | — | — | — | — | — | Paused pending user decision on `#3` |
+| `#8` `learner.pipeline_prepare=true` | skipped (config/constraint) | — | — | — | `5.3146 s` (`wall=5.3251 s`) | `1541.4` | `5375.7 MiB` | Kept `false`: `py/spire/train.py:556,558` assert `learner.fast=true` and `topology="processes"`. Empirically `time_prep_s=0.0179 s` (~0.3% of learner wall) and overlapping it with `update_prepared` slowed `wall_s` by `+7.9%` (`4.9364 -> 5.3251 s`, `SPS` `1663.7 -> 1541.4`) likely due to Python GIL/thread contention |
 
 ## Phase A Cumulative Summary (`Baseline` → `#2`)
 
