@@ -664,7 +664,7 @@
     "iteration_samples": 24576,
     "ring_capacity_samples": 131072,
     "max_staleness": 32,
-    "checkpoint_interval_s": 180.0,
+    "checkpoint_interval_s": 600.0,
     "milestone_every_updates": 250,
     "micro_tokens": 16384,
     "priority": "normal",
