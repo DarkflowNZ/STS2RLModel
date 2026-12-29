@@ -1,6 +1,6 @@
 {
-  "checkpoint": "/mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/runs/coop-multichar-v3-moe8/ckpt/u001750.pt",
-  "version": 1750,
+  "checkpoint": "/mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel/runs/coop-multichar-v3-moe8/ckpt/latest.pt",
+  "version": 2543,
   "vocab_hash": 1000058488,
   "catalog_hash": -164668611,
   "reset_flags": 15131,
@@ -44,10 +44,11 @@
     "structured_obs": true,
     "public_inputs_v2": true
   },
+  "has_ban_card_ids": false,
   "cases": [
     {
       "name": "case_00",
-      "tag": "solo_s1_k6_sub0_c0_0",
+      "tag": "golden_s1_k6_sub0_c0_0",
       "kind": "EVENT",
       "n_seats": 1,
       "in_combat": 0,
@@ -61,7 +62,7 @@
     },
     {
       "name": "case_01",
-      "tag": "solo_s1_k2_sub0_c1_7",
+      "tag": "golden_s1_k2_sub0_c1_1",
       "kind": "COMBAT",
       "n_seats": 1,
       "in_combat": 1,
@@ -75,7 +76,7 @@
     },
     {
       "name": "case_02",
-      "tag": "solo_s1_k4_sub0_c0_91",
+      "tag": "golden_s1_k4_sub0_c0_2",
       "kind": "REWARD",
       "n_seats": 1,
       "in_combat": 0,
@@ -89,7 +90,7 @@
     },
     {
       "name": "case_03",
-      "tag": "solo_s1_k5_sub0_c0_140",
+      "tag": "golden_s1_k5_sub0_c0_3",
       "kind": "CARD_REWARD",
       "n_seats": 1,
       "in_combat": 0,
@@ -103,7 +104,7 @@
     },
     {
       "name": "case_04",
-      "tag": "solo_s1_k9_sub1_c0_231",
+      "tag": "golden_s1_k9_sub1_c0_4",
       "kind": "TREASURE",
       "n_seats": 1,
       "in_combat": 0,
@@ -117,7 +118,7 @@
     },
     {
       "name": "case_05",
-      "tag": "solo_s1_k8_sub0_c0_238",
+      "tag": "golden_s1_k8_sub0_c0_5",
       "kind": "REST",
       "n_seats": 1,
       "in_combat": 0,
@@ -131,7 +132,7 @@
     },
     {
       "name": "case_06",
-      "tag": "solo_s1_k3_sub7_c0_315",
+      "tag": "golden_s1_k3_sub7_c0_6",
       "kind": "CARD_SELECT",
       "n_seats": 1,
       "in_combat": 0,
@@ -145,7 +146,7 @@
     },
     {
       "name": "case_07",
-      "tag": "solo_s1_k1_sub0_c0_546",
+      "tag": "golden_s1_k1_sub0_c0_7",
       "kind": "MAP",
       "n_seats": 1,
       "in_combat": 0,
@@ -159,7 +160,7 @@
     },
     {
       "name": "case_08",
-      "tag": "solo_s1_k7_sub0_c0_721",
+      "tag": "golden_s1_k7_sub0_c0_8",
       "kind": "SHOP",
       "n_seats": 1,
       "in_combat": 0,
@@ -173,7 +174,7 @@
     },
     {
       "name": "case_09",
-      "tag": "coop2_s2_k6_sub0_c0_0",
+      "tag": "golden_s2_k6_sub0_c0_9",
       "kind": "EVENT",
       "n_seats": 2,
       "in_combat": 0,
@@ -187,7 +188,7 @@
     },
     {
       "name": "case_10",
-      "tag": "coop2_s2_k2_sub0_c1_9",
+      "tag": "golden_s2_k2_sub0_c1_10",
       "kind": "COMBAT",
       "n_seats": 2,
       "in_combat": 1,
@@ -201,7 +202,7 @@
     },
     {
       "name": "case_11",
-      "tag": "coop2_s2_k4_sub0_c0_54",
+      "tag": "golden_s2_k4_sub0_c0_11",
       "kind": "REWARD",
       "n_seats": 2,
       "in_combat": 0,
@@ -215,7 +216,7 @@
     },
     {
       "name": "case_12",
-      "tag": "coop2_s2_k1_sub0_c0_99",
+      "tag": "golden_s2_k1_sub0_c0_12",
       "kind": "MAP",
       "n_seats": 2,
       "in_combat": 0,
@@ -229,7 +230,7 @@
     },
     {
       "name": "case_13",
-      "tag": "coop2_s2_k5_sub0_c0_252",
+      "tag": "golden_s2_k5_sub0_c0_13",
       "kind": "CARD_REWARD",
       "n_seats": 2,
       "in_combat": 0,
@@ -243,7 +244,7 @@
     },
     {
       "name": "case_14",
-      "tag": "coop2_s2_k7_sub0_c0_261",
+      "tag": "golden_s2_k7_sub0_c0_14",
       "kind": "SHOP",
       "n_seats": 2,
       "in_combat": 0,
@@ -257,7 +258,7 @@
     },
     {
       "name": "case_15",
-      "tag": "coop2_s2_k8_sub0_c0_495",
+      "tag": "golden_s2_k8_sub0_c0_15",
       "kind": "REST",
       "n_seats": 2,
       "in_combat": 0,
@@ -271,7 +272,7 @@
     },
     {
       "name": "case_16",
-      "tag": "coop2_s2_k3_sub7_c0_900",
+      "tag": "golden_s2_k3_sub7_c0_16",
       "kind": "CARD_SELECT",
       "n_seats": 2,
       "in_combat": 0,
@@ -285,7 +286,7 @@
     },
     {
       "name": "case_17",
-      "tag": "coop2_s2_k9_sub2_c0_909",
+      "tag": "golden_s2_k9_sub2_c0_17",
       "kind": "TREASURE",
       "n_seats": 2,
       "in_combat": 0,
@@ -299,7 +300,7 @@
     },
     {
       "name": "case_18",
-      "tag": "coop4_s4_k6_sub0_c0_0",
+      "tag": "golden_s4_k6_sub0_c0_18",
       "kind": "EVENT",
       "n_seats": 4,
       "in_combat": 0,
@@ -313,7 +314,7 @@
     },
     {
       "name": "case_19",
-      "tag": "coop4_s4_k1_sub0_c0_12",
+      "tag": "golden_s4_k1_sub0_c0_19",
       "kind": "MAP",
       "n_seats": 4,
       "in_combat": 0,
@@ -327,7 +328,7 @@
     },
     {
       "name": "case_20",
-      "tag": "coop4_s4_k2_sub0_c1_24",
+      "tag": "golden_s4_k2_sub0_c1_20",
       "kind": "COMBAT",
       "n_seats": 4,
       "in_combat": 1,
@@ -341,7 +342,7 @@
     },
     {
       "name": "case_21",
-      "tag": "coop4_s4_k4_sub0_c0_168",
+      "tag": "golden_s4_k4_sub0_c0_21",
       "kind": "REWARD",
       "n_seats": 4,
       "in_combat": 0,
@@ -355,7 +356,7 @@
     },
     {
       "name": "case_22",
-      "tag": "coop4_s4_k5_sub0_c0_804",
+      "tag": "golden_s4_k5_sub0_c0_22",
       "kind": "CARD_REWARD",
       "n_seats": 4,
       "in_combat": 0,
@@ -369,7 +370,7 @@
     },
     {
       "name": "case_23",
-      "tag": "coop4_s4_k7_sub0_c0_984",
+      "tag": "golden_s4_k7_sub0_c0_23",
       "kind": "SHOP",
       "n_seats": 4,
       "in_combat": 0,
@@ -383,7 +384,7 @@
     },
     {
       "name": "case_24",
-      "tag": "coop4_s4_k8_sub0_c0_1008",
+      "tag": "golden_s4_k8_sub0_c0_24",
       "kind": "REST",
       "n_seats": 4,
       "in_combat": 0,
@@ -397,7 +398,7 @@
     },
     {
       "name": "case_25",
-      "tag": "coop4_s4_k9_sub2_c0_1020",
+      "tag": "golden_s4_k9_sub2_c0_25",
       "kind": "TREASURE",
       "n_seats": 4,
       "in_combat": 0,
@@ -411,7 +412,7 @@
     },
     {
       "name": "case_26",
-      "tag": "coop4_s4_k3_sub7_c0_2604",
+      "tag": "golden_s4_k3_sub7_c0_26",
       "kind": "CARD_SELECT",
       "n_seats": 4,
       "in_combat": 0,

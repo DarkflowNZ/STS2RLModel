@@ -225,6 +225,10 @@
         [
           "REGENT",
           "../checkpoints/v01111/REGENT-S58-v8515-ema.pt"
+        ],
+        [
+          "SILENT",
+          "../checkpoints/v01111/SILENT-S35v3-v133333-ema.pt"
         ]
       ],
       "pi_coef": 0.05,

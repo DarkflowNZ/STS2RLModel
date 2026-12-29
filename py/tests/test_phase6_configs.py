@@ -17,7 +17,7 @@ def test_coop_multichar_v3_moe8_config() -> None:
     assert cfg.model.fight_win_head is True
     assert cfg.ppo.aux_fight_win == 0.2
     assert cfg.ppo.solo_anchor.on is True
-    assert len(cfg.ppo.solo_anchor.teachers) == 4
+    assert len(cfg.ppo.solo_anchor.teachers) == 5
     assert cfg.learner.fast is False
     assert cfg.learner.milestone_every_updates == 250
 
@@ -30,7 +30,7 @@ def test_coop_multichar_v3_moe8_linux_config() -> None:
     assert cfg.actor.max_batch == 56
     assert cfg.actor.min_group == 56
     assert cfg.ppo.epochs == 2
-    assert len(cfg.ppo.solo_anchor.teachers) == 4
+    assert len(cfg.ppo.solo_anchor.teachers) == 5
     assert cfg.learner.milestone_every_updates == 250
 
 

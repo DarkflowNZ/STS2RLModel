@@ -14,7 +14,7 @@ internal static class TestPaths
     public static string RepoRoot { get; } = FindRepoRoot();
     public static string VocabPath => Path.Combine(RepoRoot, "host", "vocab", "vocab.json");
     public static string GoldenDir => Path.Combine(RepoRoot, "host", "SpireNetMod.Tests", "TestData", "golden");
-    public static string OnnxManifestPath => Path.Combine(RepoRoot, "runs", "coop-multichar-v3-moe8", "onnx", "coop_v3_moe8_u1750.manifest.json");
+    public static string OnnxManifestPath => Path.Combine(RepoRoot, "runs", "coop-multichar-v3-moe8", "onnx", "coop_v3_moe8_u2543.manifest.json");
 
     private static string FindRepoRoot()
     {
