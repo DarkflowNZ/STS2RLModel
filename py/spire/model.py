@@ -342,6 +342,20 @@ def _static_matrix(catalog: Catalog, cat: str, rows: int, levels: int) -> tuple[
     return out.reshape(rows * levels, -1), valid.reshape(-1)
 
 
+def _group_char_ids(char_id: Tensor, n_experts: int) -> tuple[Tensor, Tensor, list[tuple[int, int, int]]]:
+    order = torch.argsort(char_id, stable=True)
+    inv_order = torch.argsort(order)
+    counts = torch.bincount(char_id, minlength=n_experts).tolist()
+    slices: list[tuple[int, int, int]] = []
+    lo = 0
+    for e, cnt in enumerate(counts):
+        if cnt > 0:
+            hi = lo + cnt
+            slices.append((e, lo, hi))
+            lo = hi
+    return order, inv_order, slices
+
+
 class Block(nn.Module):
     """Pre-norm transformer block; both LayerNorms are FiLM-modulated by the conditioning vector."""
 
@@ -366,7 +380,14 @@ class Block(nn.Module):
             self.exp_w2 = nn.Parameter(torch.zeros(char_experts, char_expert_ff, d))
             self.exp_b2 = nn.Parameter(torch.zeros(char_experts, d))
 
-    def forward(self, x: Tensor, mask: Tensor, cond: Tensor, char_id: Tensor | None = None) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        mask: Tensor,
+        cond: Tensor,
+        char_id: Tensor | None = None,
+        char_group: tuple[Tensor, Tensor, list[tuple[int, int, int]]] | None = None,
+    ) -> Tensor:
         B, T, d = x.shape
         s1, b1, s2, b2 = self.film(cond).unsqueeze(1).chunk(4, dim=-1)
         h = self.ln1(x) * (1 + s1) + b1
@@ -377,14 +398,36 @@ class Block(nn.Module):
         out = x + self.ff2(F.gelu(self.ff1(h), approximate="tanh"))
         if self.char_experts > 0:
             assert char_id is not None
-            w1 = self.exp_w1[char_id]
-            eb1 = self.exp_b1[char_id].unsqueeze(1)
-            w2 = self.exp_w2[char_id]
-            eb2 = self.exp_b2[char_id].unsqueeze(1)
-            eh = torch.bmm(h, w1)
-            e = F.gelu(eh + eb1.to(eh.dtype), approximate="tanh")
-            eo = torch.bmm(e, w2)
-            out = out + eo + eb2.to(eo.dtype)
+            if B == 0:
+                return out
+            if (h.is_cuda and torch.cuda.is_current_stream_capturing()) or torch.compiler.is_compiling():
+                w1 = self.exp_w1[char_id]
+                eb1 = self.exp_b1[char_id].unsqueeze(1)
+                w2 = self.exp_w2[char_id]
+                eb2 = self.exp_b2[char_id].unsqueeze(1)
+                eh = torch.bmm(h, w1)
+                e = F.gelu(eh + eb1.to(eh.dtype), approximate="tanh")
+                eo = torch.bmm(e, w2)
+                out = out + eo + eb2.to(eo.dtype)
+            else:
+                if char_group is None:
+                    char_group = _group_char_ids(char_id, self.char_experts)
+                order, inv_order, slices = char_group
+                if len(slices) == 1:
+                    e = slices[0][0]
+                    eh = torch.matmul(h, self.exp_w1[e])
+                    act = F.gelu(eh + self.exp_b1[e].to(eh.dtype), approximate="tanh")
+                    eo = torch.matmul(act, self.exp_w2[e])
+                    out = out + eo + self.exp_b2[e].to(eo.dtype)
+                else:
+                    h_sorted = h.index_select(0, order)
+                    outs = []
+                    for e, lo, hi in slices:
+                        eh = torch.matmul(h_sorted[lo:hi], self.exp_w1[e])
+                        act = F.gelu(eh + self.exp_b1[e].to(eh.dtype), approximate="tanh")
+                        eo = torch.matmul(act, self.exp_w2[e])
+                        outs.append(eo + self.exp_b2[e].to(eo.dtype))
+                    out = out + torch.cat(outs, dim=0).index_select(0, inv_order)
         return out
 
 
@@ -1041,6 +1084,7 @@ class SpireNet(nn.Module):
             assert glob_tok_idx is not None
             h = h.reshape(BT, d).index_add(0, glob_tok_idx, pre_global_delta).view(B, T, d)
         attn_mask = tok_mask[:, None, None, :]
+        char_group: tuple[Tensor, Tensor, list[tuple[int, int, int]]] | None = None
         if self.config.char_experts > 0:
             assert dec_acting_seat is not None
             use_acting = (cond[:, 1] > 1) & (dec_acting_seat >= 0) & (dec_acting_seat < 4)
@@ -1048,10 +1092,16 @@ class SpireNet(nn.Module):
             acting_char = cond[torch.arange(B, device=cond.device), 2 + slot]
             raw_char = torch.where(acting_char > 0, acting_char, cond[:, 2])
             char_id = self._char_to_expert[raw_char.clamp(0, self._char_to_expert.shape[0] - 1)]
+            if (
+                B > 0
+                and not (char_id.is_cuda and torch.cuda.is_current_stream_capturing())
+                and not torch.compiler.is_compiling()
+            ):
+                char_group = _group_char_ids(char_id, self.config.char_experts)
         else:
             char_id = None
         for blk in self.blocks:
-            h = blk(h, attn_mask, c, char_id) if char_id is not None else blk(h, attn_mask, c)
+            h = blk(h, attn_mask, c, char_id, char_group) if char_id is not None else blk(h, attn_mask, c)
         h = self.out_norm(h)
         if plan_idx is not None:
             assert self.plan_post_emb is not None and glob_tok_idx is not None and plan_is_free is not None

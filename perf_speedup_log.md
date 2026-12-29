@@ -55,4 +55,5 @@
 
 | Item | Status | Commit | Parity Max Diff | Infer T=64 B=44 | Learner `time_train_s` | Learner SPS | Peak VRAM | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Baseline | baseline | Phase 0 | — | `1862.7/s` (`23.62 ms`) | `9.3924 s` | `872.2` | `8112.0 MiB` | Eager, uncached 5-teacher anchor, `bmm` MoE |
+| Baseline | baseline | `5fa09a3` | — | `1862.7/s` (`23.62 ms`) | `9.3924 s` | `872.2` | `8112.0 MiB` | Eager, uncached 5-teacher anchor, `bmm` MoE (`bench_model` train mix: `2370/s`, `7.7 GB`) |
+| `#1` `char_experts` grouped GEMM | kept | pending | f32 `2.38e-7` / bf16 `atol=3e-2` | `2818.6/s` (`15.61 ms`) | `9.5795 s` | `855.4` | `5380.0 MiB` | **-33.7% VRAM** (`bench_model` train mix: `3130/s`, `4.2 GB`, **+32.1%**); learner wall still dominated by uncached 5-teacher anchor |
