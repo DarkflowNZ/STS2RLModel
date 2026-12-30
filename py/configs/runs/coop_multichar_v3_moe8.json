@@ -714,5 +714,23 @@
   "migrate_inputs2": false,
   "migrate_rules": false,
   "rules_free": false,
-  "reset_seat_symmetry_optimizer": false
+  "reset_seat_symmetry_optimizer": false,
+  "hard_case": {
+    "mode": "midrun_fork",
+    "p_hard": 0.25,
+    "fork_bank_size": 4,
+    "max_pending_forks": 4,
+    "max_replays": 3,
+    "max_age_updates": 3000,
+    "fork_floor_min": 6,
+    "fork_floor_max": 48,
+    "fork_on_card_reward": true,
+    "max_snapshots_per_ep": 2,
+    "fork_min_floor_gap": 1,
+    "failure_stratified": true,
+    "failure_window": 500,
+    "failure_stratum_width": 6,
+    "failure_min_samples": 20,
+    "host_config": "configs/hosts/linux_wsl_search.toml"
+  }
 }
