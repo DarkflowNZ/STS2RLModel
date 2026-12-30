@@ -559,7 +559,12 @@ def real_host_spec(path: str | Path | None = None) -> RealHostSpec:
     """Load the real-host launch spec: ``path``, else ``$SPIRE_REAL_HOST_CONFIG``, else
     ``py/configs/real_host.toml``. Keys: ``command`` (list of strings), ``vocab``, ``catalog``
     (paths), optional ``[env]`` table; relative paths are relative to the TOML file."""
-    p = Path(str(path).replace("{repo}", str(REPO))) if path is not None else         Path(os.environ.get(REAL_HOST_CONFIG_ENV) or REAL_HOST_CONFIG)
+    p = Path(str(path).replace("{repo}", str(REPO))) if path is not None else \
+        Path(os.environ.get(REAL_HOST_CONFIG_ENV) or REAL_HOST_CONFIG)
+    if not p.is_absolute() and not p.exists():
+        candidate = REPO / "py" / p
+        if candidate.exists():
+            p = candidate
     raw = tomllib.loads(p.read_text(encoding="utf-8"))
     unknown = set(raw) - {"command", "vocab", "catalog", "env"}
     if unknown:

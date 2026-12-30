@@ -30,3 +30,6 @@ py/spire/_pipemux*.pyd
 bin/
 obj/
 *.stackdump
+
+# local engineering analyses, plans, and experiment notes
+docs/local/
