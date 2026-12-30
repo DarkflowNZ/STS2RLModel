@@ -851,9 +851,9 @@ def main(argv: list[str] | None = None) -> int:
         coop = CoopTelemetry(tok.vocab, catalog)
         debuff = DebuffTelemetry(tok.vocab, catalog)
 
-        def on_decision(env_id: int, f: Frame, action: int) -> None:
-            coop.observe(env_id, f, action)
-            debuff.observe(env_id, f, action)
+        def on_decision(env_id: int, f: Frame, action: int, _coop=coop, _debuff=debuff) -> None:
+            _coop.observe(env_id, f, action)
+            _debuff.observe(env_id, f, action)
         hosts: list[Host]
         if spec is not None:
             hosts = make_hosts(HostSection(real=True, real_config=a.host_config, transport="stdio",

@@ -452,7 +452,7 @@ def test_parent_trajectory_and_children(vocab: Vocab, tok: Tokenizer, tmp_path: 
         assert ss[-1].end == (1 if end.terminal else 2)
         facts = [frame_facts(parse_frame(p)) for p, _ in steps]
         ref = episode_targets([*parent_facts[first.episode_id][:first.step_id], *facts, end], rooms)
-        cat = lambda k: np.concatenate([getattr(s, k) for s in ss])  # noqa: E731
+        cat = lambda k, _ss=ss: np.concatenate([getattr(s, k) for s in _ss])  # noqa: E731
         sl = slice(first.step_id, first.step_id + len(steps))
         assert np.array_equal(cat("rewards"), ref.rewards[sl]) and np.array_equal(cat("combat_id"), ref.combat_id[sl])
         assert np.array_equal(cat("actions"), np.asarray([a for _, a in steps]))

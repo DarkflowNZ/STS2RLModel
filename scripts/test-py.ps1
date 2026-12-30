@@ -25,7 +25,10 @@ $wslRepo = "/mnt/$drive$rest"
 $rocmPy = if ($env:SPIRE_ROCM_PYTHON) { $env:SPIRE_ROCM_PYTHON } else { "/home/ashlin/.rocm/runtimes/wheel/release-wheel-multi-arch-10-2-0-9e85cc82c2e62f88/bin/python" }
 
 $pytestParts = New-Object System.Collections.Generic.List[string]
-if (-not $VerboseOutput) {
+if ($VerboseOutput) {
+    $pytestParts.Add("-v")
+}
+else {
     $pytestParts.Add("-q")
 }
 if (-not [string]::IsNullOrWhiteSpace($Marker)) {
@@ -46,6 +49,6 @@ foreach ($arg in $Targets) {
 }
 
 $pytestArgsStr = ($pytestParts -join " ")
-$bashCmd = "cd '$wslRepo/py' && '$rocmPy' -m pytest $pytestArgsStr"
+$bashCmd = "cd '$wslRepo/py' && OMP_NUM_THREADS=`${OMP_NUM_THREADS:-4} '$rocmPy' -m pytest $pytestArgsStr"
 & wsl -e bash -lc $bashCmd
 exit $LASTEXITCODE

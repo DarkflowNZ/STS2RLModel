@@ -217,14 +217,14 @@ def fp2_gpu(frames: list[bytes], config: str, rules: str | None, batch: int = 64
         shape = r_crit.pad_shape(nat)
         assert shape == r_plain.pad_shape(off.shape_encoded(e_off, 0, batch))
 
-        def staged(tok: Tokenizer, enc, draw_k: int, crit: np.ndarray | None) -> torch.Tensor:
-            layout, size = packed_layout(shape, tok.width, draw_k)
+        def staged(tok: Tokenizer, enc, draw_k: int, crit: np.ndarray | None, _shape=shape, _nat=nat) -> torch.Tensor:
+            layout, size = packed_layout(_shape, tok.width, draw_k)
             buf = torch.empty(size, dtype=torch.uint8, pin_memory=True)
             views = {kk: v.numpy() for kk, v in packed_views(buf, layout).items()}
-            tok.collate_encoded_into(enc, 0, batch, shape, {kk: v for kk, v in views.items() if kk != "crit"},
-                                     nat=nat)
+            tok.collate_encoded_into(enc, 0, batch, _shape, {kk: v for kk, v in views.items() if kk != "crit"},
+                                     nat=_nat)
             if crit is not None:
-                views["crit"][:] = empty_crit(shape.batch, draw_k)
+                views["crit"][:] = empty_crit(_shape.batch, draw_k)
                 views["crit"][:batch] = crit
             return buf
 

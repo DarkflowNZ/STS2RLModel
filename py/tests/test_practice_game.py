@@ -164,7 +164,7 @@ class _GameStore(_Store):
         return meta
 
 
-def run_game_actor(vocab: Vocab, tok: Tokenizer, tmp_path: Path, practice: PracticeConfig, *, episodes: int = 6,
+def run_game_actor(vocab: Vocab, tok: Tokenizer, tmp_path: Path, practice: PracticeConfig, *, episodes: int = 6,  # noqa: F811
                    ascension: int = 10, children: int = 12) -> Run:
     """test_practice.run_actor (one fake fork server) with a chosen ascension: classes_asc rows exist at A9 / A10."""
     torch.manual_seed(0)
@@ -200,7 +200,7 @@ def _sum(reps: list[dict], key: str) -> dict[str, Counter]:
 
 
 @linux
-def test_game_children(vocab: Vocab, tok: Tokenizer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_game_children(vocab: Vocab, tok: Tokenizer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
     """T9 (fake fork server): forks at a listed class send flags 3, the others 2; a GAME child plays past its fight
     and ends at its TERMINAL without FIGHT_END; its rewards, combat ids, actions, win and floors labels = an
     independent recomputation from the frames (parent prefix + child + TERMINAL), unmasked; the children of the
@@ -258,7 +258,7 @@ def test_game_children(vocab: Vocab, tok: Tokenizer, tmp_path: Path, monkeypatch
         assert ss[0].start == first.step_id and all(a.start + len(a) == b.start for a, b in zip(ss, ss[1:]))
         facts = [frame_facts(parse_frame(p)) for p, _ in steps]
         ref = episode_targets([*parent_facts[first.episode_id][:first.step_id], *facts, end], rooms)
-        cat = lambda k: np.concatenate([getattr(s, k) for s in ss])  # noqa: E731
+        cat = lambda k, _ss=ss: np.concatenate([getattr(s, k) for s in _ss])  # noqa: E731
         sl = slice(first.step_id, first.step_id + len(steps))
         assert np.array_equal(cat("rewards"), ref.rewards[sl]) and np.array_equal(cat("combat_id"), ref.combat_id[sl])
         assert np.array_equal(cat("actions"), np.asarray([a for _, a in steps]))
@@ -301,7 +301,7 @@ def test_game_children(vocab: Vocab, tok: Tokenizer, tmp_path: Path, monkeypatch
 
 
 @linux
-def test_game_classes_unreached(vocab: Vocab, tok: Tokenizer, tmp_path: Path) -> None:
+def test_game_classes_unreached(vocab: Vocab, tok: Tokenizer, tmp_path: Path) -> None:  # noqa: F811
     """T9: with a GAME class listed that no fight has, every child is a version-1.1 child (fight mode, FIGHT_END +
     frame), and the classes_asc table stays empty below A9."""
     r = run_game_actor(vocab, tok, tmp_path, PracticeConfig(actors=1, priors=PRIORS, game_classes=("9|Boss",)),

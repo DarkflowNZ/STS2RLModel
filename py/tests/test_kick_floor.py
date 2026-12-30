@@ -86,7 +86,7 @@ def test_refade_a_floor_changed_before_the_release() -> None:  # tree p7b
         refade_after_resume(k0, k1, 60, 51, None)
 
 
-def _learner(tok: Tokenizer, path: Path, release: Path, floor: float) -> tuple[Learner, _Counting]:
+def _learner(tok: Tokenizer, path: Path, release: Path, floor: float) -> tuple[Learner, _Counting]:  # noqa: F811
     cfg = replace(CFG, epochs=1, kickstart=KickstartConfig(str(path), 1.0, 0.5, 3, phase=1, fade_updates=F,
                                                            floor=floor))
     teacher, sha = load_teacher(path, tok, None, TINY)

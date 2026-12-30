@@ -795,9 +795,9 @@ def test_checkpoint_load_and_habit_eval_cli_override_matrix(
     for label, ckpt, cli_val, exp_active, exp_trained, exp_seq in cases:
         hosts_created: list[_ScriptedRewardRelicHost] = []
 
-        def _make_hosts(_sec: Any, n: int, **_kw: Any) -> list[_ScriptedRewardRelicHost]:
+        def _make_hosts(_sec: Any, n: int, _hosts=hosts_created, **_kw: Any) -> list[_ScriptedRewardRelicHost]:
             hs = [_ScriptedRewardRelicHost(reward_vocab, "MOLTEN_EGG", catalog.hash) for _ in range(n)]
-            hosts_created.extend(hs)
+            _hosts.extend(hs)
             return hs
 
         monkeypatch.setattr(habit_eval, "make_hosts", _make_hosts)
@@ -839,9 +839,9 @@ def test_checkpoint_load_and_habit_eval_cli_override_matrix(
     for cli_val, exp_active, exp_seq in (("on", True, ["Relic", "Card"]), ("off", False, ["Card"])):
         hosts_ep: list[_ScriptedRewardRelicHost] = []
 
-        def _fake_hosts_ep(n: int, _cfg: Any, _seed: int) -> list[_ScriptedRewardRelicHost]:
+        def _fake_hosts_ep(n: int, _cfg: Any, _seed: int, _hosts=hosts_ep) -> list[_ScriptedRewardRelicHost]:
             hs = [_ScriptedRewardRelicHost(reward_vocab, "MOLTEN_EGG", catalog.hash) for _ in range(n)]
-            hosts_ep.extend(hs)
+            _hosts.extend(hs)
             return hs
 
         monkeypatch.setattr(evalpanel, "_fake_hosts", _fake_hosts_ep)

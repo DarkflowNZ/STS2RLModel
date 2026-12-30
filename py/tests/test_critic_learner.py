@@ -273,9 +273,19 @@ def test_pg6_children_numbers_equal_the_full_run(vocab: Vocab, game_child: bool)
         logp = -rng.random(n).astype(np.float32)
         actions = rng.integers(0, 5, n)
 
-        def step(st: RolloutStore, env: int, t: int) -> None:
-            st.add_step(env, facts[t], 100 + t, int(actions[t]), float(logp[t]), float(values[t]), 1,
-                        critic=(vcs[t], crit[t]))
+        def step(
+            st: RolloutStore,
+            env: int,
+            t: int,
+            _facts=facts,
+            _actions=actions,
+            _logp=logp,
+            _values=values,
+            _vcs=vcs,
+            _crit=crit,
+        ) -> None:
+            st.add_step(env, _facts[t], 100 + t, int(_actions[t]), float(_logp[t]), float(_values[t]), 1,
+                        critic=(_vcs[t], _crit[t]))
 
         for seg_len in (256, 7):
             segs: list[Segment] = []
