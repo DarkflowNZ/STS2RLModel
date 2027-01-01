@@ -48,6 +48,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from ._gpu_lock import yield_if_contended
 from .advice import advice_metrics, advice_offset, habit_metrics, habit_offset, parse_advice
 from . import critic as critic_mod
 from .critic import CriticPPOConfig
@@ -57,7 +58,7 @@ from .distributions import (DEFAULT_POTION_EXPLORATION_ROOMS, batch_choice_keys,
                             potion_eligible_mask, potion_mix_log_probs, resolve_room_ids, uniform_cross_entropy)
 from .exit_buffer import ExitBuffer
 from .hlgauss_migration import migrate_hlgauss_optimizer, migrate_hlgauss_weights
-from .model import SpireNet, hl_gauss_probs, migrate_public_history_weights, state_to_cpu
+from .model import SpireNet, hl_gauss_probs, migrate_public_history_weights, prepare_batch_for_device, state_to_cpu
 from .plan_migration import PLAN_PARAM_KEYS, repartition_plan_optimizer
 from .plans import PlanConfig, plan_teach_scale, unpack_plan_ids
 from .rollout import GAEConfig, RolloutBatch, Segment, SegmentEnd, apply_rloo, build_batch, stitch_joins
@@ -722,6 +723,11 @@ class _Tensors:
     combat: Tensor | None = field(default=None, kw_only=True)
     pot_eps: Tensor | None = field(default=None, kw_only=True)
     val_w: Tensor | None = field(default=None, kw_only=True)
+    pol_mask_np: np.ndarray | None = field(default=None, kw_only=True)
+    win_mask_np: np.ndarray | None = field(default=None, kw_only=True)
+    floors_mask_np: np.ndarray | None = field(default=None, kw_only=True)
+    hp_mask_np: np.ndarray | None = field(default=None, kw_only=True)
+    val_w_np: np.ndarray | None = field(default=None, kw_only=True)
 
 
 @dataclass
@@ -1035,9 +1041,7 @@ class Learner:
     # ------------------------------------------------------------------ forward helpers
     def _forward(self, model: nn.Module, samples: Sequence[Any], teacher: nn.Module | None = None,
                  crit: np.ndarray | None = None) -> dict[str, Tensor]:
-        """``teacher``: also its logits / value on the same collated batch (``teacher_logits`` / ``teacher_value``);
-        ``crit`` (the samples' CRIT rows): ``forward_critic`` instead of ``forward`` (``vc``, ``win_logit_c``)."""
-        batch = {k: v.to(self.device, non_blocking=True) for k, v in self.tokenizer.collate(samples).items()}
+        batch = prepare_batch_for_device(self.tokenizer.collate(samples), model, self.device, non_blocking=True)
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.autocast):
             out = model(batch) if crit is None else \
                 model.forward_critic(batch, torch.as_tensor(crit, device=self.device))  # type: ignore[operator]
@@ -1274,9 +1278,11 @@ class Learner:
             tens = self._tensors(rb, reference, plan_bonus=actual_pb)
             if pol_keep is not None:
                 tens.pol_mask = tens.pol_mask & torch.as_tensor(pol_keep, device=self.device, dtype=torch.bool)
+                if tens.pol_mask_np is not None:
+                    tens.pol_mask_np = tens.pol_mask_np & pol_keep
             if val_w is not None:
                 tens.val_w = torch.as_tensor(val_w, device=self.device, dtype=torch.float32)
-            # a critic learner: the tower's targets (steps, 3) = RET_WIN (clamped to [0, 1]), RET_PROG, RET_SURV
+                tens.val_w_np = val_w
             ret_c = (None if cfg.critic is None else
                      torch.as_tensor(self._critic_targets(rb)).to(self.device, torch.float32))
             sizes = prepared.sizes
@@ -1290,8 +1296,8 @@ class Learner:
                     self.tokenizer,
                     cfg.solo_anchor,
                     n_total=n,
-                    micro_tokens=cfg.micro_tokens or 32768,
-                    max_batch=max(1, cfg.micro_batch),
+                    micro_tokens=max(65536, cfg.micro_tokens or 32768),
+                    max_batch=max(512, cfg.micro_batch),
                 )
             for epoch in range(cfg.epochs):
                 parts = np.array_split(rows[self.rng.permutation(n_kept)], n_mb)
@@ -1311,6 +1317,7 @@ class Learner:
         self.version += 1
         self.updates += 1
         self.samples_seen += n
+        yield_if_contended()
         if self.publisher is not None:
             self.publish()
         metrics = stats.result()
@@ -2173,31 +2180,55 @@ class Learner:
             hp=t(rb.hp_post), hp_mask=t(rb.hp_mask, torch.bool),
             beh_temp=t(temps), combat=t(combat, torch.bool),
             pot_eps=t(self._potion_eps_array(rb)) if self._potion_eps > 0.0 else None,
+            pol_mask_np=pol,
+            win_mask_np=rb.win_mask,
+            floors_mask_np=rb.win_mask,
+            hp_mask_np=rb.hp_mask,
             **cols,
         )
 
     def _minibatch(self, samples: list[Any], mb: np.ndarray, sizes: np.ndarray | None, T: _Tensors,
                    acc: "_Accum", epoch: int, crit: np.ndarray | None = None, ret_c: Tensor | None = None,
                    anchor_cache: AnchorCache | None = None) -> float:
-        """``crit`` / ``ret_c`` (a critic learner): the iteration's CRIT rows and the tower's targets (steps, 3)."""
         cfg = self.cfg
         assert (crit is not None) == (cfg.critic is not None) == (ret_c is not None), "CRIT and targets iff critic"
-        mb_t = torch.as_tensor(mb, device=self.device)
-        if T.val_w is not None:
-            w_mb = T.val_w[mb_t]
-            den = {
-                "pol": max(1.0, float(T.pol_mask[mb_t].sum())),
-                "win": max(1.0, float((T.win_mask[mb_t].float() * w_mb).sum())),
-                "floors": max(1.0, float((T.floors_mask[mb_t].float() * w_mb).sum())),
-                "hp": max(1.0, float((T.hp_mask[mb_t].float() * w_mb).sum())),
-                "val": max(1.0, float(w_mb.sum())),
-                "all": float(len(mb)),
-            }
+        if T.pol_mask_np is not None and T.win_mask_np is not None and T.floors_mask_np is not None and T.hp_mask_np is not None:
+            if T.val_w_np is not None:
+                w_mb_np = T.val_w_np[mb]
+                den = {
+                    "pol": max(1.0, float(T.pol_mask_np[mb].sum())),
+                    "win": max(1.0, float((T.win_mask_np[mb] * w_mb_np).sum())),
+                    "floors": max(1.0, float((T.floors_mask_np[mb] * w_mb_np).sum())),
+                    "hp": max(1.0, float((T.hp_mask_np[mb] * w_mb_np).sum())),
+                    "val": max(1.0, float(w_mb_np.sum())),
+                    "all": float(len(mb)),
+                }
+            else:
+                den = {
+                    "pol": max(1.0, float(T.pol_mask_np[mb].sum())),
+                    "win": max(1.0, float(T.win_mask_np[mb].sum())),
+                    "floors": max(1.0, float(T.floors_mask_np[mb].sum())),
+                    "hp": max(1.0, float(T.hp_mask_np[mb].sum())),
+                    "all": float(len(mb)),
+                    "val": float(len(mb)),
+                }
         else:
-            den = {k: max(1.0, float(m[mb_t].sum())) for k, m in
-                   (("pol", T.pol_mask), ("win", T.win_mask), ("floors", T.floors_mask), ("hp", T.hp_mask))}
-            den["all"] = float(len(mb))
-            den["val"] = den["all"]
+            mb_t = torch.as_tensor(mb, device=self.device)
+            if T.val_w is not None:
+                w_mb = T.val_w[mb_t]
+                den = {
+                    "pol": max(1.0, float(T.pol_mask[mb_t].sum())),
+                    "win": max(1.0, float((T.win_mask[mb_t].float() * w_mb).sum())),
+                    "floors": max(1.0, float((T.floors_mask[mb_t].float() * w_mb).sum())),
+                    "hp": max(1.0, float((T.hp_mask[mb_t].float() * w_mb).sum())),
+                    "val": max(1.0, float(w_mb.sum())),
+                    "all": float(len(mb)),
+                }
+            else:
+                den = {k: max(1.0, float(m[mb_t].sum())) for k, m in
+                       (("pol", T.pol_mask), ("win", T.win_mask), ("floors", T.floors_mask), ("hp", T.hp_mask))}
+                den["all"] = float(len(mb))
+                den["val"] = den["all"]
         v_scale = 1.0 / self.ret_moments.var if cfg.normalize_returns else 1.0
         self.opt.zero_grad(set_to_none=True)
         kl_sum = torch.zeros((), device=self.device)
@@ -2302,9 +2333,10 @@ class Learner:
             if self.solo_anchor is not None:
                 assert self._anchor_acc is not None and anchor_acc_tmp is not None
                 if anchor_cache is not None:
+                    has_anchor = bool((anchor_cache.row_to_slot_np[micro] >= 0).any())
                     loss = loss + self.solo_anchor.compute_loss_cached(
                         anchor_cache, i, logits, v, pmf, den["pol"], den["all"],
-                        T.kinds[i], cfg.solo_anchor, anchor_acc_tmp,
+                        T.kinds[i], cfg.solo_anchor, anchor_acc_tmp, has_anchor=has_anchor,
                     )
                 else:
                     loss = loss + self.solo_anchor.compute_loss(
@@ -2323,7 +2355,7 @@ class Learner:
                 rc = ret_c[i]
                 loss = loss + critic_loss(out, rc[:, 0], rc[:, 1], rc[:, 2], torch.ones_like(pmf), den["all"],
                                           cfg.critic.coef, critic_acc_tmp)
-            if not torch.isfinite(loss):
+            if self.device.type != "cuda" and not torch.isfinite(loss):
                 ok = False
                 break
             loss.backward()
@@ -2333,7 +2365,7 @@ class Learner:
                 kl = ((proximal_ratio - 1) - proximal_log_ratio) * pmf
                 if cfg.decoupled_clip_anchor:
                     kl = kl * anchor_weight
-                if self.distil:  # no behaviour ratio: zeros for the PPO terms
+                if self.distil:
                     kl, proximal_ratio = torch.zeros_like(pmf), torch.ones_like(pmf)
                 kl_sum += kl.sum()
                 if T.combat is not None:
@@ -2346,6 +2378,7 @@ class Learner:
                               base_ent * pmf, base_ent / T.log_legal[i] * pmf)
                 acc.micro += 1
                 acc.samples += len(micro)
+            yield_if_contended()
         params = [p for g in self.opt.param_groups if not g.get("critic") for p in g["params"]]
         if ok:
             gn = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
@@ -2374,7 +2407,9 @@ class Learner:
             self.opt.zero_grad(set_to_none=True)
             acc.skipped += 1
         acc.minibatches += 1
-        return float(kl_sum) / den["pol"]
+        kl_val = float(kl_sum) / den["pol"]
+        yield_if_contended()
+        return kl_val
 
     def _exit_step(self, lr: float) -> dict[str, Any]:
         """One bounded ExIt cross-entropy / soft-MPO auxiliary step from teacher shards (never alters PPO CUDA graphs)."""

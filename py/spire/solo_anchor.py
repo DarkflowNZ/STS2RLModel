@@ -18,9 +18,10 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from ._gpu_lock import yield_if_contended
 from .distributions import kind_coefficients
 from .kickstart import file_sha256, kick_terms
-from .model import ModelConfig, SpireNet
+from .model import ModelConfig, SpireNet, prepare_batch_for_device
 
 if TYPE_CHECKING:
     from .tokenize import Tokenizer
@@ -254,8 +255,8 @@ class SoloAnchorBank:
                 t_value=torch.empty((0,), dtype=torch.float32, device=self.device),
             )
         use_amp = self.autocast and self.device.type == "cuda"
-        b_cap = max(1, int(max_batch))
-        t_cap = max(1, int(micro_tokens))
+        b_cap = max(512, int(max_batch))
+        t_cap = max(65536, int(micro_tokens))
         chunks: list[tuple[list[int], Tensor, Tensor]] = []
         max_a = 0
         total_m = 0
@@ -278,18 +279,17 @@ class SoloAnchorBank:
                     from .tokenize import Ent
                     z_slot = tok.layout.slot(Ent.CARD, CardCol.ZONE)
                     p_slot = tok.layout.slot(Ent.CARD, CardCol.POS)
+                t_net = self.teachers[cid]
                 for b_rows in batches:
+                    yield_if_contended()
                     collated = tok.collate([samples[r] for r in b_rows])
-                    if self.device.type == "cuda":
-                        sub_batch = {k: v.pin_memory().to(self.device, non_blocking=True) for k, v in collated.items()}
-                    else:
-                        sub_batch = {k: v.to(self.device) for k, v in collated.items()}
+                    sub_batch = prepare_batch_for_device(collated, t_net, self.device, non_blocking=True)
                     if clear_pos:
                         raw = sub_batch["raw"].clone()
                         is_draw_card = (sub_batch["types"] == int(Ent.CARD)) & (raw[:, z_slot] == int(Zone.DRAW))
                         raw[:, p_slot] = torch.where(is_draw_card, raw.new_full((), -1), raw[:, p_slot])
                         sub_batch["raw"] = raw
-                    t_out = self.teachers[cid](sub_batch)
+                    t_out = t_net(sub_batch)
                     tl = t_out["logits"].float()
                     tv = t_out["value"].float()
                     chunks.append((b_rows, tl, tv))
@@ -326,10 +326,14 @@ class SoloAnchorBank:
         kinds: Tensor | None,
         cfg: SoloAnchorConfig,
         acc: Tensor,
+        *,
+        has_anchor: bool | None = None,
     ) -> Tensor:
+        if has_anchor is False:
+            return s_logits.new_zeros(())
         slots = cache.row_to_slot[row_indices]
         anch = slots >= 0
-        if not bool(anch.any()):
+        if has_anchor is None and not bool(anch.any()):
             return s_logits.new_zeros(())
         sub_slots = slots[anch]
         t_logits = cache.t_logits[sub_slots]

@@ -30,6 +30,7 @@ Pipeline for one :data:`~spire.tokenize.Batch`:
 from __future__ import annotations
 
 import math
+import os
 import threading
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
@@ -342,6 +343,185 @@ def _static_matrix(catalog: Catalog, cat: str, rows: int, levels: int) -> tuple[
     return out.reshape(rows * levels, -1), valid.reshape(-1)
 
 
+_COMPILED_MECH_CACHE: dict[tuple[Any, ...], Callable[..., tuple[Tensor, Tensor]]] = {}
+_COMPILED_MECH_LOCK = threading.Lock()
+
+
+def _get_compiled_mech_fn(
+    net: "SpireNet",
+    dev: torch.device,
+    out_dtype: torch.dtype,
+) -> Callable[..., tuple[Tensor, Tensor]]:
+    mslots = net._mech_slots
+    assert mslots is not None
+    r_mod = net.relic_mech
+    c_mod = net.class_mech
+    t_mod = net.tactical_mech
+    key = (
+        str(dev),
+        net.layout_hash,
+        net._catalog_hash if net._catalog_hash != 0 else id(net),
+        r_mod is not None,
+        c_mod is not None,
+        t_mod is not None,
+        bool(mslots.has_turn),
+        bool(getattr(t_mod, "_dark_orb_fix", False)),
+        out_dtype,
+    )
+    fn = _COMPILED_MECH_CACHE.get(key)
+    if fn is not None:
+        return fn
+    with _COMPILED_MECH_LOCK:
+        fn = _COMPILED_MECH_CACHE.get(key)
+        if fn is not None:
+            return fn
+        seat_cols = net._mech_seat_cols
+        turn_cols = net._mech_turn_cols if mslots.has_turn else None
+        orb_tbl = net._mech_orb_type_tbl if (c_mod is not None or t_mod is not None) else None
+        has_r = r_mod is not None
+        has_c = c_mod is not None
+        has_t = t_mod is not None
+
+        def _mech_feats(
+            types: Tensor,
+            raw: Tensor,
+            rel: Tensor,
+            edges: Tensor,
+            dest: Tensor,
+            B: int,
+            T: int,
+        ) -> tuple[Tensor, Tensor]:
+            with torch.no_grad():
+                shared = build_mech_shared(
+                    mslots,
+                    seat_cols,
+                    turn_cols,
+                    orb_tbl,
+                    types,
+                    raw,
+                    rel,
+                    dest,
+                    B,
+                    T,
+                    need_relic=has_r,
+                    need_class=has_c,
+                    need_tactical=has_t,
+                )
+                ent_feats: list[Tensor] = []
+                g_feats: list[Tensor] = []
+                if r_mod is not None:
+                    ef, _, gf, _, _ = r_mod.extract_mech(types, raw, rel, dest, B, T, out_dtype, shared=shared)
+                    ent_feats.extend(ef)
+                    g_feats.append(gf)
+                if c_mod is not None:
+                    ef, _, gf, _, _ = c_mod.extract_mech(types, raw, rel, dest, B, T, out_dtype, shared=shared)
+                    ent_feats.extend(ef)
+                    g_feats.append(gf)
+                if t_mod is not None:
+                    ef, _, gf, _, _ = t_mod.extract_mech(types, raw, rel, edges, dest, B, T, out_dtype, shared=shared)
+                    ent_feats.extend(ef)
+                    g_feats.append(gf)
+                feat_all = torch.cat(ent_feats, dim=1)
+                g_all = g_feats[0] if len(g_feats) == 1 else torch.cat(g_feats, dim=1)
+                return feat_all, g_all
+
+        compiled = torch.compile(_mech_feats, dynamic=True)
+        _COMPILED_MECH_CACHE[key] = compiled
+        return compiled
+
+
+def prepare_batch_for_device(
+    batch: Mapping[str, Tensor],
+    model: nn.Module,
+    device: torch.device | str,
+    *,
+    non_blocking: bool = True,
+    pin_memory: bool = False,
+) -> dict[str, Any]:
+    dev = torch.device(device)
+    base_model = getattr(model, "_orig_mod", model)
+    types_t = batch.get("types")
+    ent_mask: int | None = None
+    char_group: tuple[Tensor | None, Tensor | None, list[tuple[int, int, int]]] | None = None
+    if isinstance(types_t, Tensor) and types_t.device.type == "cpu":
+        types_np = types_t.numpy()
+        if types_np.size > 0:
+            present = np.bincount(types_np)
+            mask = 0
+            for idx_e in np.flatnonzero(present).tolist():
+                if idx_e >= 0:
+                    mask |= 1 << int(idx_e)
+            ent_mask = mask
+        else:
+            ent_mask = 0
+        if (
+            isinstance(base_model, SpireNet)
+            and base_model.config.char_experts > 0
+            and "cond" in batch
+            and "tok_mask" in batch
+            and "raw" in batch
+            and "dest" in batch
+        ):
+            cond_np = batch["cond"].numpy()
+            B = int(cond_np.shape[0])
+            if B > 0:
+                T = int(batch["tok_mask"].shape[1])
+                BT = B * T
+                dest_np = batch["dest"].numpy()
+                raw_np = batch["raw"].numpy()
+                is_dec = (types_np == int(Ent.DECISION)) & (dest_np < BT)
+                if is_dec.any():
+                    acc = np.zeros(B, dtype=np.int64)
+                    np.add.at(acc, dest_np[is_dec] // T, raw_np[is_dec, base_model._decision_acting_seat_col].astype(np.int64) + 1)
+                    dec_acting_seat = acc - 1
+                else:
+                    dec_acting_seat = np.full(B, -1, dtype=np.int64)
+                use_acting = (cond_np[:, 1] > 1) & (dec_acting_seat >= 0) & (dec_acting_seat < 4)
+                slot = np.where(use_acting, dec_acting_seat, 0)
+                acting_char = cond_np[np.arange(B), 2 + slot]
+                raw_char = np.where(acting_char > 0, acting_char, cond_np[:, 2])
+                c2e_np = base_model._char_to_expert_np
+                char_id_np = c2e_np[np.clip(raw_char, 0, len(c2e_np) - 1)]
+                counts = np.bincount(char_id_np, minlength=base_model.config.char_experts)
+                slices: list[tuple[int, int, int]] = []
+                lo = 0
+                for e, cnt in enumerate(counts.tolist()):
+                    if cnt > 0:
+                        hi = lo + cnt
+                        slices.append((e, lo, hi))
+                        lo = hi
+                if len(slices) <= 1:
+                    char_group = (None, None, slices)
+                else:
+                    order_np = np.argsort(char_id_np, kind="stable").astype(np.int64)
+                    inv_np = np.argsort(order_np).astype(np.int64)
+                    order_t = torch.from_numpy(order_np)
+                    inv_t = torch.from_numpy(inv_np)
+                    if pin_memory and dev.type == "cuda":
+                        order_t = order_t.pin_memory()
+                        inv_t = inv_t.pin_memory()
+                    char_group = (
+                        order_t.to(dev, non_blocking=non_blocking),
+                        inv_t.to(dev, non_blocking=non_blocking),
+                        slices,
+                    )
+    out: dict[str, Any] = {}
+    do_pin = pin_memory and dev.type == "cuda"
+    for k, v in batch.items():
+        if isinstance(v, Tensor):
+            if do_pin and v.device.type == "cpu" and not v.is_pinned():
+                out[k] = v.pin_memory().to(dev, non_blocking=non_blocking)
+            else:
+                out[k] = v.to(dev, non_blocking=non_blocking)
+        else:
+            out[k] = v
+    if ent_mask is not None:
+        out["_ent_mask"] = ent_mask
+    if char_group is not None:
+        out["_char_group"] = char_group
+    return out
+
+
 def _group_char_ids(char_id: Tensor, n_experts: int) -> tuple[Tensor, Tensor, list[tuple[int, int, int]]]:
     order = torch.argsort(char_id, stable=True)
     inv_order = torch.argsort(order)
@@ -386,7 +566,8 @@ class Block(nn.Module):
         mask: Tensor,
         cond: Tensor,
         char_id: Tensor | None = None,
-        char_group: tuple[Tensor, Tensor, list[tuple[int, int, int]]] | None = None,
+        char_group: tuple[Tensor | None, Tensor | None, list[tuple[int, int, int]]] | None = None,
+        pre_sorted: bool = False,
     ) -> Tensor:
         B, T, d = x.shape
         s1, b1, s2, b2 = self.film(cond).unsqueeze(1).chunk(4, dim=-1)
@@ -397,10 +578,10 @@ class Block(nn.Module):
         h = self.ln2(x) * (1 + s2) + b2
         out = x + self.ff2(F.gelu(self.ff1(h), approximate="tanh"))
         if self.char_experts > 0:
-            assert char_id is not None
             if B == 0:
                 return out
             if torch.compiler.is_compiling() or (h.is_cuda and torch.cuda.is_current_stream_capturing()):
+                assert char_id is not None
                 w1 = self.exp_w1[char_id]
                 eb1 = self.exp_b1[char_id].unsqueeze(1)
                 w2 = self.exp_w2[char_id]
@@ -411,6 +592,7 @@ class Block(nn.Module):
                 out = out + eo + eb2.to(eo.dtype)
             else:
                 if char_group is None:
+                    assert char_id is not None
                     char_group = _group_char_ids(char_id, self.char_experts)
                 order, inv_order, slices = char_group
                 if len(slices) == 1:
@@ -419,7 +601,16 @@ class Block(nn.Module):
                     act = F.gelu(eh + self.exp_b1[e].to(eh.dtype), approximate="tanh")
                     eo = torch.matmul(act, self.exp_w2[e])
                     out = out + eo + self.exp_b2[e].to(eo.dtype)
+                elif pre_sorted:
+                    outs = []
+                    for e, lo, hi in slices:
+                        eh = torch.matmul(h[lo:hi], self.exp_w1[e])
+                        act = F.gelu(eh + self.exp_b1[e].to(eh.dtype), approximate="tanh")
+                        eo = torch.matmul(act, self.exp_w2[e])
+                        outs.append(eo + self.exp_b2[e].to(eo.dtype))
+                    out = out + torch.cat(outs, dim=0)
                 else:
+                    assert order is not None and inv_order is not None
                     h_sorted = h.index_select(0, order)
                     outs = []
                     for e, lo, hi in slices:
@@ -451,6 +642,8 @@ class SpireNet(nn.Module):
             raise ValueError("catalog and layout were built from different vocabularies")
         self.config = config
         self.layout_hash = layout.vocab_hash
+        self._catalog_hash = 0 if catalog is None else int(catalog.hash)
+        self._compile_mechs = os.environ.get("SPIRE_COMPILE_MECHS") == "1"
         d, c = config.d_model, config.d_cond
         self.decoder = FeatureDecoder(layout)
         self.ids = nn.Embedding(layout.n_learned, config.d_id, padding_idx=0)
@@ -674,6 +867,7 @@ class SpireNet(nn.Module):
                     c2e[vid] = real_slot % config.char_experts
                     real_slot += 1
         self.register_buffer("_char_to_expert", c2e, persistent=False)
+        self._char_to_expert_np = c2e.numpy().copy()
         self._decision_acting_seat_col = layout.slot(Ent.DECISION, G.ACTING_SEAT)
         self.fight_win_head: nn.Linear | None = None
         if config.fight_win_head:
@@ -794,8 +988,15 @@ class SpireNet(nn.Module):
         # 1. entity embedding (unpadded rows), scattered into the padded layout: rows 0..N-1, zero
         #    row N ("none"), sink row N+1 for capacity padding (dropped)
         types, dest = batch["types"], batch["dest"]
+        is_eager_cuda = not torch.compiler.is_compiling() and not (
+            types.is_cuda and torch.cuda.is_current_stream_capturing()
+        )
+        ent_mask: int | None = batch.get("_ent_mask") if is_eager_cuda else None  # type: ignore[assignment]
+        pre_char_group: tuple[Tensor | None, Tensor | None, list[tuple[int, int, int]]] | None = (
+            batch.get("_char_group") if is_eager_cuda else None  # type: ignore[assignment]
+        )
         dec_acting_seat: Tensor | None = None
-        if self.config.char_experts > 0:
+        if self.config.char_experts > 0 and pre_char_group is None:
             is_dec = (types == int(Ent.DECISION)) & (dest < BT)
             dec_b = torch.where(is_dec, dest // T, B)
             dec_vals = torch.where(is_dec, batch["raw"][:, self._decision_acting_seat_col].long() + 1, 0)
@@ -845,76 +1046,113 @@ class SpireNet(nn.Module):
             has_t = self.tactical_mech is not None
             has_f = self.fool_mech is not None
             has_cd = self.class_deck_mech is not None
-            shared = build_mech_shared(
-                self._mech_slots,
-                self._mech_seat_cols,
-                self._mech_turn_cols if self._mech_slots.has_turn else None,
-                self._mech_orb_type_tbl if (has_c or has_t) else None,
-                types,
-                batch["raw"],
-                batch["rel"],
-                dest,
-                B,
-                T,
-                need_relic=has_r,
-                need_class=(has_c or has_f or has_cd),
-                need_tactical=has_t,
+            use_compiled_mechs = (
+                self._compile_mechs
+                and is_eager_cuda
+                and x.is_cuda
+                and (has_r or has_c or has_t)
+                and not (has_f or has_cd)
             )
-            ent_feats: list[Tensor] = []
-            ent_weights: list[Tensor] = []
-            g_feats: list[Tensor] = []
-            g_pre_ws: list[Tensor] = []
-            g_post_ws: list[Tensor] = []
-            if self.relic_mech is not None:
-                ef, ew, gf, gpw, gpow = self.relic_mech.extract_mech(
-                    types, batch["raw"], batch["rel"], dest, B, T, x.dtype, shared=shared
-                )
-                ent_feats.extend(ef)
-                ent_weights.append(ew)
-                g_feats.append(gf)
-                g_pre_ws.append(gpw)
-                g_post_ws.append(gpow)
-            if self.class_mech is not None:
-                ef, ew, gf, gpw, gpow = self.class_mech.extract_mech(
-                    types, batch["raw"], batch["rel"], dest, B, T, x.dtype, shared=shared
-                )
-                ent_feats.extend(ef)
-                ent_weights.append(ew)
-                g_feats.append(gf)
-                g_pre_ws.append(gpw)
-                g_post_ws.append(gpow)
-            if self.tactical_mech is not None:
-                ef, ew, gf, gpw, gpow = self.tactical_mech.extract_mech(
-                    types, batch["raw"], batch["rel"], batch["edges"], dest, B, T, x.dtype, shared=shared
-                )
-                ent_feats.extend(ef)
-                ent_weights.append(ew)
-                g_feats.append(gf)
-                g_pre_ws.append(gpw)
-                g_post_ws.append(gpow)
-            if ent_feats:
-                feat_all = torch.cat(ent_feats, dim=1)
-                weight_all = ent_weights[0] if len(ent_weights) == 1 else torch.cat(ent_weights, dim=1)
+            if use_compiled_mechs:
+                mech_fn = _get_compiled_mech_fn(self, x.device, x.dtype)
+                feat_all, g_all = mech_fn(types, batch["raw"], batch["rel"], batch["edges"], dest, B, T)
+                ent_weights_c: list[Tensor] = []
+                g_pre_ws_c: list[Tensor] = []
+                g_post_ws_c: list[Tensor] = []
+                if self.relic_mech is not None:
+                    ew, gpw, gpow = self.relic_mech.extract_mech_weights(x.dtype)
+                    ent_weights_c.append(ew)
+                    g_pre_ws_c.append(gpw)
+                    g_post_ws_c.append(gpow)
+                if self.class_mech is not None:
+                    ew, gpw, gpow = self.class_mech.extract_mech_weights(x.dtype)
+                    ent_weights_c.append(ew)
+                    g_pre_ws_c.append(gpw)
+                    g_post_ws_c.append(gpow)
+                if self.tactical_mech is not None:
+                    ew, gpw, gpow = self.tactical_mech.extract_mech_weights(x.dtype)
+                    ent_weights_c.append(ew)
+                    g_pre_ws_c.append(gpw)
+                    g_post_ws_c.append(gpow)
+                weight_all = ent_weights_c[0] if len(ent_weights_c) == 1 else torch.cat(ent_weights_c, dim=1)
                 x = x + F.linear(feat_all, weight_all)
-                g_all = g_feats[0] if len(g_feats) == 1 else torch.cat(g_feats, dim=1)
-                g_pre_w = g_pre_ws[0] if len(g_pre_ws) == 1 else torch.cat(g_pre_ws, dim=1)
-                g_post_w = g_post_ws[0] if len(g_post_ws) == 1 else torch.cat(g_post_ws, dim=1)
+                g_pre_w = g_pre_ws_c[0] if len(g_pre_ws_c) == 1 else torch.cat(g_pre_ws_c, dim=1)
+                g_post_w = g_post_ws_c[0] if len(g_post_ws_c) == 1 else torch.cat(g_post_ws_c, dim=1)
                 mech_global_delta = F.linear(g_all, g_pre_w)
                 mech_post_delta = F.linear(g_all, g_post_w)
-            if self.fool_mech is not None:
-                fm_ent, fm_pre, fm_post = self.fool_mech(
-                    types, batch["raw"], batch["rel"], dest, B, T, x.dtype, shared=shared
+            else:
+                shared = build_mech_shared(
+                    self._mech_slots,
+                    self._mech_seat_cols,
+                    self._mech_turn_cols if self._mech_slots.has_turn else None,
+                    self._mech_orb_type_tbl if (has_c or has_t) else None,
+                    types,
+                    batch["raw"],
+                    batch["rel"],
+                    dest,
+                    B,
+                    T,
+                    need_relic=has_r,
+                    need_class=(has_c or has_f or has_cd),
+                    need_tactical=has_t,
                 )
-                x = x + fm_ent
-                mech_global_delta = fm_pre if mech_global_delta is None else mech_global_delta + fm_pre
-                mech_post_delta = fm_post if mech_post_delta is None else mech_post_delta + fm_post
-            if self.class_deck_mech is not None:
-                cdm_ent, cdm_pre, cdm_post = self.class_deck_mech(
-                    types, batch["raw"], batch["rel"], dest, B, T, x.dtype, shared=shared
-                )
-                x = x + cdm_ent
-                mech_global_delta = cdm_pre if mech_global_delta is None else mech_global_delta + cdm_pre
-                mech_post_delta = cdm_post if mech_post_delta is None else mech_post_delta + cdm_post
+                ent_feats: list[Tensor] = []
+                ent_weights: list[Tensor] = []
+                g_feats: list[Tensor] = []
+                g_pre_ws: list[Tensor] = []
+                g_post_ws: list[Tensor] = []
+                if self.relic_mech is not None:
+                    ef, ew, gf, gpw, gpow = self.relic_mech.extract_mech(
+                        types, batch["raw"], batch["rel"], dest, B, T, x.dtype, shared=shared
+                    )
+                    ent_feats.extend(ef)
+                    ent_weights.append(ew)
+                    g_feats.append(gf)
+                    g_pre_ws.append(gpw)
+                    g_post_ws.append(gpow)
+                if self.class_mech is not None:
+                    ef, ew, gf, gpw, gpow = self.class_mech.extract_mech(
+                        types, batch["raw"], batch["rel"], dest, B, T, x.dtype, shared=shared
+                    )
+                    ent_feats.extend(ef)
+                    ent_weights.append(ew)
+                    g_feats.append(gf)
+                    g_pre_ws.append(gpw)
+                    g_post_ws.append(gpow)
+                if self.tactical_mech is not None:
+                    has_map = ent_mask is None or ((ent_mask & (1 << int(Ent.MAP_NODE))) != 0)
+                    ef, ew, gf, gpw, gpow = self.tactical_mech.extract_mech(
+                        types, batch["raw"], batch["rel"], batch["edges"], dest, B, T, x.dtype,
+                        shared=shared, has_map=has_map,
+                    )
+                    ent_feats.extend(ef)
+                    ent_weights.append(ew)
+                    g_feats.append(gf)
+                    g_pre_ws.append(gpw)
+                    g_post_ws.append(gpow)
+                if ent_feats:
+                    feat_all = torch.cat(ent_feats, dim=1)
+                    weight_all = ent_weights[0] if len(ent_weights) == 1 else torch.cat(ent_weights, dim=1)
+                    x = x + F.linear(feat_all, weight_all)
+                    g_all = g_feats[0] if len(g_feats) == 1 else torch.cat(g_feats, dim=1)
+                    g_pre_w = g_pre_ws[0] if len(g_pre_ws) == 1 else torch.cat(g_pre_ws, dim=1)
+                    g_post_w = g_post_ws[0] if len(g_post_ws) == 1 else torch.cat(g_post_ws, dim=1)
+                    mech_global_delta = F.linear(g_all, g_pre_w)
+                    mech_post_delta = F.linear(g_all, g_post_w)
+                if self.fool_mech is not None:
+                    fm_ent, fm_pre, fm_post = self.fool_mech(
+                        types, batch["raw"], batch["rel"], dest, B, T, x.dtype, shared=shared
+                    )
+                    x = x + fm_ent
+                    mech_global_delta = fm_pre if mech_global_delta is None else mech_global_delta + fm_pre
+                    mech_post_delta = fm_post if mech_post_delta is None else mech_post_delta + fm_post
+                if self.class_deck_mech is not None:
+                    cdm_ent, cdm_pre, cdm_post = self.class_deck_mech(
+                        types, batch["raw"], batch["rel"], dest, B, T, x.dtype, shared=shared
+                    )
+                    x = x + cdm_ent
+                    mech_global_delta = cdm_pre if mech_global_delta is None else mech_global_delta + cdm_pre
+                    mech_post_delta = cdm_post if mech_post_delta is None else mech_post_delta + cdm_post
         cm_act_delta: Tensor | None = None
         if self.crystal_mech is not None:
             cm_cell, cm_act_delta, cm_post = self.crystal_mech(
@@ -956,9 +1194,9 @@ class SpireNet(nn.Module):
             full_raw = batch["raw"].new_zeros(N + 2, batch["raw"].shape[1]).index_copy(0, dest, batch["raw"])
             tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
             tok_raw, kid_raw = full_raw[:BT], full_raw[k0:v0]
-            if so is not None:
+            if so is not None and (ent_mask is None or ((ent_mask & (1 << int(Ent.STRUCT_REF))) != 0)):
                 P_v0 = so.apply_struct_refs_v0(P_v0, kid_type_only, kid_raw, R[k0:v0, 0], R[:, 0], table, T, BT, v0, N)
-            if pv2 is not None:
+            if pv2 is not None and (ent_mask is None or ((ent_mask & (1 << int(Ent.PUB_CARD_META))) != 0)):
                 P_v0 = pv2.apply_pre_kid_v0(P_v0, kid_type_only, kid_raw, R[k0:v0, 0], R[:, 0], table, T, BT, v0, N)
         pooled = self.phi_kid(torch.cat([P_v0[k0:v0], edge.to(P_v0.dtype)]))
         if self.forecast_gate is not None or self.calc_gate is not None or so is not None or pv2 is not None:
@@ -988,13 +1226,14 @@ class SpireNet(nn.Module):
         P_tok = P_v0[:BT] + P_v0.new_zeros(BT + p_sink, d).index_add(0, ke_dst, pooled.to(P_v0.dtype))[:BT]
         if so is not None:
             assert kid_type_only is not None and kid_raw is not None
-            P_tok = so.apply_forecast_grouping_tok(P_tok, kid_type_only, kid_raw, R[k0:v0, 0], table, BT, N)
+            if ent_mask is None or ((ent_mask & (1 << int(Ent.FORECAST))) != 0):
+                P_tok = so.apply_forecast_grouping_tok(P_tok, kid_type_only, kid_raw, R[k0:v0, 0], table, BT, N)
             P_tok = so.apply_aoe_var_binding_tok(P_tok, H[v0:a0], R[v0:a0, 0], R[v0:a0, 1], BT, N)
         if pv2 is not None:
             assert kid_type_only is not None and kid_raw is not None
             P_tok = pv2.apply_post_kid_tok(
                 P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0], table, T, BT, B, N,
-                tok_types=tok_types, tok_raw=tok_raw,
+                tok_types=tok_types, tok_raw=tok_raw, ent_mask=ent_mask,
             )
 
         # 4. transformer over tokens
@@ -1084,24 +1323,32 @@ class SpireNet(nn.Module):
             assert glob_tok_idx is not None
             h = h.reshape(BT, d).index_add(0, glob_tok_idx, pre_global_delta).view(B, T, d)
         attn_mask = tok_mask[:, None, None, :]
-        char_group: tuple[Tensor, Tensor, list[tuple[int, int, int]]] | None = None
+        char_group: tuple[Tensor | None, Tensor | None, list[tuple[int, int, int]]] | None = None
+        char_id: Tensor | None = None
         if self.config.char_experts > 0:
-            assert dec_acting_seat is not None
-            use_acting = (cond[:, 1] > 1) & (dec_acting_seat >= 0) & (dec_acting_seat < 4)
-            slot = torch.where(use_acting, dec_acting_seat, torch.zeros_like(dec_acting_seat))
-            acting_char = cond[torch.arange(B, device=cond.device), 2 + slot]
-            raw_char = torch.where(acting_char > 0, acting_char, cond[:, 2])
-            char_id = self._char_to_expert[raw_char.clamp(0, self._char_to_expert.shape[0] - 1)]
-            if (
-                B > 0
-                and not torch.compiler.is_compiling()
-                and not (char_id.is_cuda and torch.cuda.is_current_stream_capturing())
-            ):
-                char_group = _group_char_ids(char_id, self.config.char_experts)
+            if pre_char_group is not None:
+                char_group = pre_char_group
+            else:
+                assert dec_acting_seat is not None
+                use_acting = (cond[:, 1] > 1) & (dec_acting_seat >= 0) & (dec_acting_seat < 4)
+                slot = torch.where(use_acting, dec_acting_seat, torch.zeros_like(dec_acting_seat))
+                acting_char = cond[torch.arange(B, device=cond.device), 2 + slot]
+                raw_char = torch.where(acting_char > 0, acting_char, cond[:, 2])
+                char_id = self._char_to_expert[raw_char.clamp(0, self._char_to_expert.shape[0] - 1)]
+                if B > 0 and is_eager_cuda:
+                    char_group = _group_char_ids(char_id, self.config.char_experts)
+        if char_group is not None and len(char_group[2]) > 1 and B > 0:
+            order_c, inv_c, _ = char_group
+            assert order_c is not None and inv_c is not None
+            h_s = h.index_select(0, order_c)
+            m_s = attn_mask.index_select(0, order_c)
+            c_s = c.index_select(0, order_c)
+            for blk in self.blocks:
+                h_s = blk(h_s, m_s, c_s, char_id, char_group, pre_sorted=True)
+            h = h_s.index_select(0, inv_c)
         else:
-            char_id = None
-        for blk in self.blocks:
-            h = blk(h, attn_mask, c, char_id, char_group) if char_id is not None else blk(h, attn_mask, c)
+            for blk in self.blocks:
+                h = blk(h, attn_mask, c, char_id, char_group) if (char_id is not None or char_group is not None) else blk(h, attn_mask, c)
         h = self.out_norm(h)
         if plan_idx is not None:
             assert self.plan_post_emb is not None and glob_tok_idx is not None and plan_is_free is not None

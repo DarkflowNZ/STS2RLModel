@@ -147,14 +147,14 @@ while true; do
     echo "=== [$(date -Is)] Launching attempt $attempt -> $RUN_LOG ===" | tee -a "$WD_LOG"
 
     if [ -f "$RUN_DIR/ckpt/latest.pt" ]; then
-        SPIRE_GPU_LOCK=1 MALLOC_ARENA_MAX=2 SPIRE_TRIM_EVERY_UPDATES=25 "$PY" -B -u -m spire.train \
+        SPIRE_GPU_LOCK=1 SPIRE_COMPILE_MECHS="${SPIRE_COMPILE_MECHS:-1}" MALLOC_ARENA_MAX=2 SPIRE_TRIM_EVERY_UPDATES=25 "$PY" -B -u -m spire.train \
             --config "$CONFIG_REL" \
             --resume \
             --resume-from "$RUN_DIR/ckpt/latest.pt" \
             </dev/null >>"$RUN_LOG" 2>&1 &
     elif [ -f "$SEED_CKPT" ]; then
         echo "=== [$(date -Is)] Bootstrapping from seed checkpoint $SEED_CKPT ===" | tee -a "$WD_LOG"
-        SPIRE_GPU_LOCK=1 MALLOC_ARENA_MAX=2 SPIRE_TRIM_EVERY_UPDATES=25 "$PY" -B -u -m spire.train \
+        SPIRE_GPU_LOCK=1 SPIRE_COMPILE_MECHS="${SPIRE_COMPILE_MECHS:-1}" MALLOC_ARENA_MAX=2 SPIRE_TRIM_EVERY_UPDATES=25 "$PY" -B -u -m spire.train \
             --config "$CONFIG_REL" \
             --resume \
             --resume-from "$SEED_CKPT" \

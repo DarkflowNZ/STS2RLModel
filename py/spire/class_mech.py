@@ -923,8 +923,12 @@ class ClassMech(nn.Module):
             oh_am.scatter_(1, torch.stack([arr_idx, melody_bits + 10], dim=1), 1.0)
             g_feat = torch.cat([global_num.to(out_dtype), oh_am], dim=1)  # (B, 70)
 
+        ent_w, g_pre_w, g_post_w = self.extract_mech_weights(out_dtype)
+        return ent_parts, ent_w, g_feat, g_pre_w, g_post_w
+
+    def extract_mech_weights(self, out_dtype: torch.dtype) -> tuple[Tensor, Tensor, Tensor]:
         w_var = self.var_in.weight.to(out_dtype)
-        w_var_emb = F.linear(w_var[:, :D_VAR_VAL_EMB], self.var_val_emb.weight.to(out_dtype))  # (d, 19)
+        w_var_emb = F.linear(w_var[:, :D_VAR_VAL_EMB], self.var_val_emb.weight.to(out_dtype))
         ent_w = torch.cat(
             [
                 w_var_emb,
@@ -934,8 +938,7 @@ class ClassMech(nn.Module):
                 self.potion_in.weight.to(out_dtype),
             ],
             dim=1,
-        )  # (d, 91)
-
+        )
         arr_w = self.arrow_emb.weight.to(out_dtype)
         mel_w = self.melody_emb.weight.to(out_dtype)
         w_gi = self.global_in.weight.to(out_dtype)
@@ -946,7 +949,7 @@ class ClassMech(nn.Module):
                 F.linear(w_gi[:, N_GLOBAL_MECH + D_ARROW_EMB :], mel_w),
             ],
             dim=1,
-        )  # (d, 70)
+        )
         w_gp = self.global_post.weight.to(out_dtype)
         g_post_w = torch.cat(
             [
@@ -955,8 +958,8 @@ class ClassMech(nn.Module):
                 F.linear(w_gp[:, N_GLOBAL_MECH + D_ARROW_EMB :], mel_w),
             ],
             dim=1,
-        )  # (d, 70)
-        return ent_parts, ent_w, g_feat, g_pre_w, g_post_w
+        )
+        return ent_w, g_pre_w, g_post_w
 
     def forward(
         self,

@@ -124,7 +124,7 @@ from .history import PublicHistory
 from .critic import crit_width, empty_crit, side_batch, truncated
 from .learner import FileWeightSource, WeightSource
 from .metrics import LONG_EPISODE_DECISIONS, ActionStats, EpisodeRecord, StageClock, canonical_lineup, percentiles
-from .model import GraphRunner, PinnedState, SpireNet, import_weights, packed_layout, packed_views
+from .model import GraphRunner, PinnedState, SpireNet, import_weights, packed_layout, packed_views, prepare_batch_for_device
 from .pipes import PipeMux, PosixPipeMux
 from .proto import Frame, ProtocolError, ResetCmd, parse_frame
 from .rewards import Facts, frame_facts
@@ -148,7 +148,7 @@ from .schema import (
     Verb,
     Zone,
 )
-from .tokenize import CYCLE_BAN_SLOTS, BatchShape, EncodedBatch, Ent, Sample, Tokenizer, batch_to
+from .tokenize import CYCLE_BAN_SLOTS, BatchShape, EncodedBatch, Ent, Sample, Tokenizer
 from .vocab import Catalog, Vocab
 
 STAGES = ("wait", "recv", "facts", "encode", "collate", "infer", "gpu", "record", "advice", "send", "idle", "other")
@@ -727,7 +727,7 @@ class TorchPolicy:
         t = time.perf_counter_ns()
         # on the inference stream: batches already launched there finish with the old weights
         from ._gpu_lock import gpu_guard
-        with gpu_guard(), torch.no_grad(), torch.cuda.stream(self.stream) if self.stream is not None else nullcontext():
+        with gpu_guard(high_priority=True), torch.no_grad(), torch.cuda.stream(self.stream) if self.stream is not None else nullcontext():
             if isinstance(sd, PinnedState):
                 sd.load_into(self.net)
             else:
@@ -824,7 +824,7 @@ class TorchPolicy:
                 stage[k].copy_(v)
             t1 = time.perf_counter_ns()
             from ._gpu_lock import gpu_guard
-            with gpu_guard(sync_cuda=False):
+            with gpu_guard(sync_cuda=False, high_priority=True):
                 out = self.runner.run({k: stage[k] for k in batch}, shape, n, clone=False)
                 host = stage["_out"][:n]
                 lv_t = [out["logits"], out["value"][:, None]]
@@ -856,8 +856,8 @@ class TorchPolicy:
         """The eager forward of a collated batch (no graphs): (n, A + 1) logits | value, or with the critic
         (n, A + 4) logits | value | vc (plus optional trailing pwin_logit column when ``include_pwin=True``)."""
         from ._gpu_lock import gpu_guard
-        with gpu_guard(sync_cuda=False), torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.cuda):
-            b = batch_to(batch, self.device)
+        with gpu_guard(sync_cuda=False, high_priority=True), torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.cuda):
+            b = prepare_batch_for_device(batch, self._fwd, self.device)
             o = (self._fwd(b) if crit is None else
                  (self._critic_fwd if self._critic_fwd is not None else self.net.forward_critic)(b, torch.from_numpy(crit).to(self.device)))
             cols = [o["logits"].float(), o["value"].float()[:, None]]
@@ -927,7 +927,7 @@ class TorchPolicy:
             stage["_np"]["crit"][:] = crit_b
         t1 = time.perf_counter_ns()
         from ._gpu_lock import gpu_guard
-        with gpu_guard(sync_cuda=False):
+        with gpu_guard(sync_cuda=False, high_priority=True):
             dev = self.runner.run_packed(stage["_buf"], shape, n)
             host = stage["_out"][:n]
             host.copy_(dev, non_blocking=True)
@@ -958,7 +958,7 @@ class TorchPolicy:
         t0 = time.perf_counter_ns()
         if handle.event is not None:
             from ._gpu_lock import gpu_guard
-            with gpu_guard(sync_cuda=False):
+            with gpu_guard(sync_cuda=False, high_priority=True):
                 handle.event.synchronize()
         t_wait = time.perf_counter_ns() - t0
         out = handle.out

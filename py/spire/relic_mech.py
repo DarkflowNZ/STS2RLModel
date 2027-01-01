@@ -917,11 +917,15 @@ class RelicMech(nn.Module):
             ).to(out_dtype) * is_relic_f
             ent_parts = [mech_dt, oh_cr, r_flags_b[:, :4], (progress.to(out_dtype) * is_relic_f.squeeze(-1)).unsqueeze(-1), r_flags_b[:, 4:]]
 
+        ent_w, g_pre_w, g_post_w = self.extract_mech_weights(out_dtype)
+        return ent_parts, ent_w, g_feat, g_pre_w, g_post_w
+
+    def extract_mech_weights(self, out_dtype: torch.dtype) -> tuple[Tensor, Tensor, Tensor]:
         w = self.relic_in.weight.to(out_dtype)
-        w_cnt = F.linear(w[:, 32:48], self.cnt_emb.weight.to(out_dtype))  # (d, 18)
-        w_rem = F.linear(w[:, 48:64], self.rem_emb.weight.to(out_dtype))  # (d, 12)
-        ent_w = torch.cat([w[:, :32], w_cnt, w_rem, w[:, 64:72]], dim=1)  # (d, 70)
-        return ent_parts, ent_w, g_feat, self.global_in.weight.to(out_dtype), self.global_post.weight.to(out_dtype)
+        w_cnt = F.linear(w[:, 32:48], self.cnt_emb.weight.to(out_dtype))
+        w_rem = F.linear(w[:, 48:64], self.rem_emb.weight.to(out_dtype))
+        ent_w = torch.cat([w[:, :32], w_cnt, w_rem, w[:, 64:72]], dim=1)
+        return ent_w, self.global_in.weight.to(out_dtype), self.global_post.weight.to(out_dtype)
 
     def forward(
         self,
