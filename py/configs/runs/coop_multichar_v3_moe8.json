@@ -148,7 +148,7 @@
     "aux_floors": 0.1,
     "aux_hp": 0.1,
     "floors_scale": 50.0,
-    "lr": 2.0e-05,
+    "lr": 1.5e-05,
     "lr_schedule": "constant",
     "warmup_updates": 0,
     "total_updates": 0,
@@ -161,7 +161,7 @@
     "adam_eps": 1e-05,
     "grad_clip": 1.0,
     "target_kl": 0.03,
-    "kl_lr_target": 0.008,
+    "kl_lr_target": 0.004,
     "ema_decay": 0.9985,
     "bf16": true,
     "recompute_values": false,
@@ -231,7 +231,7 @@
           "../checkpoints/v01111/SILENT-S35v3-v133333-ema.pt"
         ]
       ],
-      "pi_coef": 0.05,
+      "pi_coef": 0.08,
       "v_coef": 0.0,
       "solo_only": true
     }
@@ -276,63 +276,63 @@
       ],
       [
         "DEFECT+IRONCLAD",
-        0.0225
+        0.027
       ],
       [
         "DEFECT+NECROBINDER",
-        0.0225
+        0.027
       ],
       [
         "DEFECT+REGENT",
-        0.0225
+        0.027
       ],
       [
         "DEFECT+SILENT",
-        0.0225
+        0.027
       ],
       [
         "IRONCLAD+NECROBINDER",
-        0.0225
+        0.027
       ],
       [
         "IRONCLAD+REGENT",
-        0.0225
+        0.027
       ],
       [
         "IRONCLAD+SILENT",
-        0.0225
+        0.027
       ],
       [
         "NECROBINDER+REGENT",
-        0.0225
+        0.027
       ],
       [
         "NECROBINDER+SILENT",
-        0.0225
+        0.027
       ],
       [
         "REGENT+SILENT",
-        0.0225
+        0.027
       ],
       [
         "IRONCLAD+IRONCLAD",
-        0.01
+        0.011
       ],
       [
         "SILENT+SILENT",
-        0.01
+        0.011
       ],
       [
         "DEFECT+DEFECT",
-        0.01
+        0.011
       ],
       [
         "REGENT+REGENT",
-        0.01
+        0.011
       ],
       [
         "NECROBINDER+NECROBINDER",
-        0.01
+        0.011
       ],
       [
         "DEFECT+IRONCLAD+SILENT",
@@ -376,43 +376,43 @@
       ],
       [
         "DEFECT+IRONCLAD+REGENT+SILENT",
-        0.019
+        0.011
       ],
       [
         "DEFECT+IRONCLAD+NECROBINDER+SILENT",
-        0.019
+        0.011
       ],
       [
         "DEFECT+IRONCLAD+NECROBINDER+REGENT",
-        0.019
+        0.011
       ],
       [
         "DEFECT+NECROBINDER+REGENT+SILENT",
-        0.019
+        0.011
       ],
       [
         "IRONCLAD+NECROBINDER+REGENT+SILENT",
-        0.019
+        0.011
       ],
       [
         "IRONCLAD+IRONCLAD+SILENT+SILENT",
-        0.005
+        0.003
       ],
       [
         "DEFECT+DEFECT+REGENT+REGENT",
-        0.005
+        0.003
       ],
       [
         "IRONCLAD+NECROBINDER+NECROBINDER+SILENT",
-        0.005
+        0.003
       ],
       [
         "DEFECT+IRONCLAD+IRONCLAD+REGENT",
-        0.005
+        0.003
       ],
       [
         "NECROBINDER+NECROBINDER+REGENT+SILENT",
-        0.005
+        0.003
       ]
     ],
     "ascensions": [
@@ -722,7 +722,7 @@
     "max_pending_forks": 4,
     "max_replays": 3,
     "max_age_updates": 3000,
-    "fork_floor_min": 6,
+    "fork_floor_min": 24,
     "fork_floor_max": 48,
     "fork_on_card_reward": true,
     "max_snapshots_per_ep": 2,

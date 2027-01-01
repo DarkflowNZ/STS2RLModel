@@ -155,3 +155,50 @@ def test_a10_ramp_uses_pooled_seat_group_when_per_lineup_n_is_low() -> None:
     for _name, pairs in updated["lineup_ascensions"]:
         assert pairs == [[5, 0.1], [10, 0.9]]
     assert sum("[pooled 2p]" in ln for ln in lines) == 3
+
+
+def test_repeated_steps_anchored_to_base_weights_do_not_compound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    run_dir = tmp_path / "demo-run"
+    run_dir.mkdir()
+    base_lineups = [
+        ["IRONCLAD", 0.10],
+        ["SILENT", 0.20],
+        ["NECROBINDER", 0.20],
+    ]
+    (run_dir / "config.json").write_text(
+        json.dumps({"episodes": {"lineups": base_lineups}}),
+        encoding="utf-8",
+    )
+    (run_dir / "sampling.json").write_text(
+        json.dumps({
+            "lineups": [["IRONCLAD", 0.01], ["SILENT", 0.29], ["NECROBINDER", 0.20]],
+            "ascensions": [[10, 1.0]],
+            "lineup_ascensions": [["IRONCLAD+SILENT", [[10, 1.0]]]],
+        }),
+        encoding="utf-8",
+    )
+    metrics_row = {
+        "kind": "train",
+        "version": 100,
+        "outcomes": {
+            "IRONCLAD|A10": {"n": 50, "win_rate": 0.60},
+            "SILENT|A10": {"n": 50, "win_rate": 0.10},
+            "NECROBINDER|A10": {"n": 50, "win_rate": 0.10},
+        },
+    }
+    (run_dir / "metrics.jsonl").write_text(json.dumps(metrics_row) + "\n", encoding="utf-8")
+    monkeypatch.setattr(_MOD, "RUNS", tmp_path)
+
+    for _ in range(10):
+        _MOD.step("demo-run", min_games=30, min_mult=0.5, max_mult=2.0)
+
+    final = json.loads((run_dir / "sampling.json").read_text(encoding="utf-8"))
+    ws = {name: w for name, w in final["lineups"]}
+    base = dict(base_lineups)
+    assert sum(ws.values()) == pytest.approx(sum(base.values()), abs=1e-4)
+    for name, bw in base.items():
+        ratio = ws[name] / bw
+        assert 0.5 - 1e-4 <= ratio <= 2.0 + 1e-4
+    assert final["lineup_ascensions"] == [["IRONCLAD+SILENT", [[10, 1.0]]]]

@@ -73,7 +73,6 @@ def _clamp_renorm(base_ws: list[float], raw_mults: list[float], *, min_mult: flo
     u_sum = sum(unclamped)
     if u_sum <= 0.0:
         return list(base_ws)
-    scale = group_sum / u_sum
     # Water-filling clamp so ratios stay inside [min_mult, max_mult] and sum == group_sum exactly.
     lo = [w * min_mult for w in base_ws]
     hi = [w * max_mult for w in base_ws]
@@ -107,10 +106,29 @@ def _clamp_renorm(base_ws: list[float], raw_mults: list[float], *, min_mult: flo
     return out
 
 
+def _base_lineup_weights(run_dir: Path) -> dict[str, float] | None:
+    cfg_path = run_dir / "config.json"
+    if not cfg_path.exists():
+        return None
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    raw = (cfg.get("episodes") or {}).get("lineups")
+    if not isinstance(raw, list) or not raw:
+        return None
+    out: dict[str, float] = {}
+    for entry in raw:
+        if isinstance(entry, list) and len(entry) >= 2:
+            out[str(entry[0])] = float(entry[1])
+    return out or None
+
+
 def compute_rebalanced_sampling(
     sampling: dict[str, Any],
     outcomes: dict[str, Any],
     *,
+    base_weights: dict[str, float] | None = None,
     min_games: int = 30,
     power: float = 1.0,
     smooth: float = 0.05,
@@ -141,7 +159,11 @@ def compute_rebalanced_sampling(
     for n_seats in sorted(groups):
         idxs = groups[n_seats]
         names = [str(lineups[i][0]) for i in idxs]
-        base_ws = [float(lineups[i][1]) for i in idxs]
+        cur_ws = [float(lineups[i][1]) for i in idxs]
+        base_ws = [
+            float(base_weights[nm]) if (base_weights is not None and nm in base_weights) else cw
+            for nm, cw in zip(names, cur_ws)
+        ]
         stats = [_lineup_winrate(nm, outcomes, min_games=min_games) for nm in names]
         known_raws = [(1.0 - wr + smooth) ** power for wr, _n, _lbl in stats if wr is not None]
         neutral = statistics.median(known_raws) if known_raws else 1.0
@@ -150,10 +172,10 @@ def compute_rebalanced_sampling(
             for wr, _n, _lbl in stats
         ]
         new_ws = _clamp_renorm(base_ws, raw_mults, min_mult=min_mult, max_mult=max_mult)
-        for i, nm, bw, nw, (wr, n, lbl) in zip(idxs, names, base_ws, new_ws, stats):
+        for i, nm, cw, nw, (wr, n, lbl) in zip(idxs, names, cur_ws, new_ws, stats):
             lineups[i][1] = round(nw, 6)
             wr_s = f"{wr:.3f}" if wr is not None else "n/a"
-            log_lines.append(f"{n_seats}p {nm}: {bw:.5f} -> {nw:.5f} (wr={wr_s}, n={n}, src={lbl})")
+            log_lines.append(f"{n_seats}p {nm}: {cw:.5f} -> {nw:.5f} (wr={wr_s}, n={n}, src={lbl})")
         known_n = sum(n for wr, n, _lbl in stats if wr is not None)
         known_w = sum(wr * n for wr, n, _lbl in stats if wr is not None)
         group_wr = (known_w / known_n) if known_n > 0 else None
@@ -283,9 +305,11 @@ def step(
             except (OSError, json.JSONDecodeError):
                 pass
     outcomes = row.get("outcomes") or {}
+    base_weights = _base_lineup_weights(rd)
     updated, lines = compute_rebalanced_sampling(
         sampling,
         outcomes,
+        base_weights=base_weights,
         min_games=min_games,
         power=power,
         smooth=smooth,
