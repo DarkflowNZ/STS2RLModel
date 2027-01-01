@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -70,13 +71,19 @@ public static class ModEntry
             Path.Combine(modDir, "SpireNetMod", "runtimes", "win-x64", "native"),
         };
 
+        var missingManaged = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        var missingNative = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+
         alc.Resolving += (_, name) =>
         {
-            if (string.IsNullOrEmpty(name.Name))
+            string? asmName = name.Name;
+            if (string.IsNullOrEmpty(asmName)
+                || asmName.EndsWith(".resources", StringComparison.OrdinalIgnoreCase)
+                || missingManaged.ContainsKey(asmName))
             {
                 return null;
             }
-            string dll = name.Name + ".dll";
+            string dll = asmName + ".dll";
             for (int i = 0; i < managedDirs.Length; i++)
             {
                 string candidate = Path.Combine(managedDirs[i], dll);
@@ -85,12 +92,13 @@ public static class ModEntry
                     return alc.LoadFromAssemblyPath(candidate);
                 }
             }
+            missingManaged.TryAdd(asmName, 0);
             return null;
         };
 
         alc.ResolvingUnmanagedDll += (_, libraryName) =>
         {
-            if (string.IsNullOrEmpty(libraryName))
+            if (string.IsNullOrEmpty(libraryName) || missingNative.ContainsKey(libraryName))
             {
                 return IntPtr.Zero;
             }
@@ -105,6 +113,7 @@ public static class ModEntry
                     return handle;
                 }
             }
+            missingNative.TryAdd(libraryName, 0);
             return IntPtr.Zero;
         };
 

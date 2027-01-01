@@ -116,10 +116,6 @@ internal static class VirtualBotPatches
             nameof(WaitForRemoteChoicePrefix));
 
         PatchPostfix(
-            AccessTools.Method(typeof(NCharacterSelectScreen), nameof(NCharacterSelectScreen.InitializeMultiplayerAsHost)),
-            nameof(CharSelectInitHostPostfix));
-
-        PatchPostfix(
             AccessTools.Method(typeof(NMultiplayerLoadGameScreen), nameof(NMultiplayerLoadGameScreen.InitializeAsHost)),
             nameof(LoadGameInitHostPostfix));
 
@@ -251,14 +247,8 @@ internal static class VirtualBotPatches
         }
     }
 
-    private static void CharSelectInitHostPostfix(NCharacterSelectScreen __instance)
-    {
-        VirtualBotLobbyBridge.TrackLobby(__instance._lobby);
-    }
-
     private static void LoadGameInitHostPostfix(NMultiplayerLoadGameScreen __instance)
     {
-        VirtualBotLobbyBridge.TrackLoadLobby(__instance._runLobby);
         _ = GameThread.InvokeAsync(async () =>
         {
             await GameThread.WaitForNextFrameAsync();

@@ -30,6 +30,9 @@ public sealed class ModSettings
     [JsonPropertyName("record_frames")]
     public bool RecordFrames { get; set; } = false;
 
+    [JsonPropertyName("perf_monitor_enabled")]
+    public bool PerfMonitorEnabled { get; set; } = true;
+
     [JsonPropertyName("stall_threshold")]
     public int StallThreshold { get; set; } = 8;
 

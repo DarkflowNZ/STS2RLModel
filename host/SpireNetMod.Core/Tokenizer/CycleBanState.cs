@@ -126,6 +126,7 @@ public sealed class CycleBanState
     public CycleStatus Status { get; private set; }
     public int? RuleRow { get; private set; }
     public string? RuleClass { get; private set; }
+    public string? LastStateKeyHex => _key;
 
     public CycleBanState(
         VocabCatalog vocab,
@@ -180,6 +181,20 @@ public sealed class CycleBanState
 
     public static byte[] ComputeStateKey(SpireSample sample)
     {
+        byte[] hash = new byte[32];
+        ComputeStateKeyInto(sample, hash);
+        return hash;
+    }
+
+    public static string ComputeStateKeyHex(SpireSample sample)
+    {
+        Span<byte> hash = stackalloc byte[32];
+        ComputeStateKeyInto(sample, hash);
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    private static void ComputeStateKeyInto(SpireSample sample, Span<byte> destination)
+    {
         using IncrementalHash sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         Span<byte> countsBytes = stackalloc byte[4 * 4];
         for (int i = 0; i < 4; i++)
@@ -192,12 +207,7 @@ public sealed class CycleBanState
         sha.AppendData(MemoryMarshal.AsBytes(sample.Rel.AsSpan()));
         sha.AppendData(MemoryMarshal.AsBytes(sample.Edges.AsSpan()));
         sha.AppendData(MemoryMarshal.AsBytes(sample.Cond.AsSpan()));
-        return sha.GetHashAndReset();
-    }
-
-    public static string ComputeStateKeyHex(SpireSample sample)
-    {
-        return Convert.ToHexString(ComputeStateKey(sample)).ToLowerInvariant();
+        sha.GetHashAndReset(destination);
     }
 
     public void Clear()

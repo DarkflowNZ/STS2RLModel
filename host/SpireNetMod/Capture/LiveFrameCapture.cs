@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -18,6 +19,8 @@ using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
 using MegaCrit.Sts2.Core.Nodes.Combat;
 using MegaCrit.Sts2.Core.Nodes.Potions;
 using MegaCrit.Sts2.Core.Nodes.Rooms;
+using MegaCrit.Sts2.Core.Nodes.Screens;
+using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using MegaCrit.Sts2.Core.Nodes.Screens.ScreenContext;
@@ -31,6 +34,13 @@ using SpireHost.Obs.Vocab;
 
 namespace SpireNetMod.Capture;
 
+internal enum CaptureDeltaStatus
+{
+    None = 0,
+    Unchanged = 1,
+    Captured = 2,
+}
+
 internal static partial class LiveFrameCapture
 {
     public const int TrainingResetFlags = 15131;
@@ -38,6 +48,7 @@ internal static partial class LiveFrameCapture
 
     private static readonly object InitGate = new();
     private static string _vocabDir = "";
+    private static int _resetFlags = TrainingResetFlags;
     private static ObsEncoder? _encoder;
     private static RunState? _cachedRun;
     private static RunContext? _cachedCtx;
@@ -46,6 +57,19 @@ internal static partial class LiveFrameCapture
     private static int _episodeSeq = 1;
     private static int _stepSeq;
     private static (RunState Run, int Act, int Floor)? _lastOpenedShop;
+    private static RunState? _cachedHistoryRun;
+    private static int _cachedHistoryActs;
+    private static int _cachedHistoryLastActLen;
+    private static int _cachedHistoryLastRoomsLen;
+    private static bool _cachedHistoryInCombat;
+    private static int _cachedCombatsWon;
+    private static int _cachedElitesWon;
+    private static int _cachedBossesWon;
+    private static int _cachedLastWonRoomType = -1;
+    private static int _cachedLastWonTotalFloor = -1;
+    private static ulong? _skipPayloadHash;
+    private static bool _lastEncodeSkipped;
+    private static ulong _lastPayloadHash;
 
     public static void Configure(string vocabDir)
     {
@@ -54,6 +78,278 @@ internal static partial class LiveFrameCapture
             _vocabDir = vocabDir;
             _encoder = null;
         }
+    }
+
+    public static void ConfigureResetFlags(int? resetFlags)
+    {
+        int resolved = resetFlags ?? TrainingResetFlags;
+        lock (InitGate)
+        {
+            _resetFlags = resolved;
+            if (_encoder != null)
+            {
+                _encoder.Options = EncoderOptions.FromResetFlags(_resetFlags, viewMode: 0, viewSeat: -1);
+            }
+        }
+    }
+
+    public static (CaptureDeltaStatus Status, LiveFrameSnapshot? Snapshot) CaptureFrameIfChanged(
+        ref ulong lastQuickStamp,
+        ref ulong lastPayloadHash,
+        bool forceFull)
+    {
+        if (!TryComputeQuickStateStamp(out ulong quickStamp))
+        {
+            lastQuickStamp = 0;
+            lastPayloadHash = 0;
+            return (CaptureDeltaStatus.None, null);
+        }
+
+        if (!forceFull && quickStamp != 0 && quickStamp == lastQuickStamp)
+        {
+            return (CaptureDeltaStatus.Unchanged, null);
+        }
+
+        _skipPayloadHash = (!forceFull && lastPayloadHash != 0) ? lastPayloadHash : null;
+        _lastEncodeSkipped = false;
+        _lastPayloadHash = 0;
+        try
+        {
+            var snap = CaptureFrame();
+            if (_lastEncodeSkipped)
+            {
+                lastQuickStamp = quickStamp;
+                return (CaptureDeltaStatus.Unchanged, null);
+            }
+            if (snap == null || snap.Bindings.Count == 0)
+            {
+                lastQuickStamp = 0;
+                lastPayloadHash = 0;
+                return (CaptureDeltaStatus.None, null);
+            }
+            lastQuickStamp = quickStamp;
+            lastPayloadHash = _lastPayloadHash;
+            return (CaptureDeltaStatus.Captured, snap);
+        }
+        finally
+        {
+            _skipPayloadHash = null;
+        }
+    }
+
+    private static bool TryComputeQuickStateStamp(out ulong stamp)
+    {
+        stamp = 0;
+        var rm = RunManager.Instance;
+        var run = rm?.DebugOnlyGetState();
+        if (rm == null || run == null || run.Players.Count == 0)
+        {
+            return false;
+        }
+
+        var player = LocalContext.GetMe(run) ?? run.Players[0];
+        int seat = run.GetPlayerSlotIndex(player);
+        if (seat < 0 || seat >= run.Players.Count)
+        {
+            return false;
+        }
+
+        ulong h = 14695981039346656037UL;
+        Mix(ref h, (ulong)RuntimeHelpers.GetHashCode(run));
+        Mix(ref h, (ulong)_resetFlags);
+        Mix(ref h, (ulong)seat);
+        Mix(ref h, (ulong)run.CurrentActIndex);
+        Mix(ref h, (ulong)run.TotalFloor);
+        Mix(ref h, (ulong)RuntimeHelpers.GetHashCode(run.CurrentRoom));
+
+        var screen = ActiveScreenContext.Instance?.GetCurrentScreen();
+        var overlayTop = NOverlayStack.Instance?.Peek();
+        Mix(ref h, (ulong)RuntimeHelpers.GetHashCode(screen));
+        Mix(ref h, (ulong)RuntimeHelpers.GetHashCode(overlayTop));
+        Mix(ref h, rm.ActionQueueSet?.IsEmpty == false ? 1UL : 0UL);
+
+        for (int s = 0; s < run.Players.Count; s++)
+        {
+            var p = run.Players[s];
+            Mix(ref h, (ulong)p.Creature.CurrentHp);
+            Mix(ref h, (ulong)p.Creature.MaxHp);
+            Mix(ref h, (ulong)p.Creature.Block);
+            Mix(ref h, (ulong)p.Gold);
+            Mix(ref h, (ulong)p.Deck.Cards.Count);
+            Mix(ref h, (ulong)p.Relics.Count);
+            Mix(ref h, (ulong)p.PotionSlots.Count);
+            for (int pi = 0; pi < p.PotionSlots.Count; pi++)
+            {
+                var pot = p.PotionSlots[pi];
+                Mix(ref h, pot == null ? 0UL : (ulong)RuntimeHelpers.GetHashCode(pot));
+            }
+        }
+
+        var cm = CombatManager.Instance;
+        bool inCombat = cm != null && cm.IsInProgress && run.CurrentRoom is CombatRoom;
+        Mix(ref h, inCombat ? 1UL : 0UL);
+        if (inCombat && cm != null)
+        {
+            var cs = cm.DebugOnlyGetState();
+            if (cs != null)
+            {
+                Mix(ref h, (ulong)cs.RoundNumber);
+                Mix(ref h, (ulong)cs.CurrentSide);
+                for (int s = 0; s < run.Players.Count; s++)
+                {
+                    var p = run.Players[s];
+                    var pcs = p.PlayerCombatState;
+                    Mix(ref h, cm.IsPlayerReadyToEndTurn(p) ? 1UL : 0UL);
+                    if (pcs != null)
+                    {
+                        Mix(ref h, (ulong)pcs.Energy);
+                        Mix(ref h, (ulong)pcs.Stars);
+                        Mix(ref h, (ulong)pcs.Hand.Cards.Count);
+                        Mix(ref h, (ulong)pcs.DrawPile.Cards.Count);
+                        Mix(ref h, (ulong)pcs.DiscardPile.Cards.Count);
+                        Mix(ref h, (ulong)pcs.ExhaustPile.Cards.Count);
+                        Mix(ref h, (ulong)pcs.OrbQueue.Orbs.Count);
+                        for (int ci = 0; ci < pcs.Hand.Cards.Count; ci++)
+                        {
+                            var c = pcs.Hand.Cards[ci];
+                            Mix(ref h, (ulong)RuntimeHelpers.GetHashCode(c));
+                            Mix(ref h, (ulong)c.CurrentUpgradeLevel);
+                            Mix(ref h, (ulong)c.EnergyCost.GetWithModifiers(MegaCrit.Sts2.Core.Entities.Cards.CostModifiers.All));
+                        }
+                    }
+                    var pPowers = p.Creature.Powers;
+                    Mix(ref h, (ulong)pPowers.Count);
+                    for (int pw = 0; pw < pPowers.Count; pw++)
+                    {
+                        Mix(ref h, (ulong)pPowers[pw].Amount);
+                    }
+                }
+                for (int e = 0; e < cs.Enemies.Count; e++)
+                {
+                    var enemy = cs.Enemies[e];
+                    Mix(ref h, (ulong)enemy.CurrentHp);
+                    Mix(ref h, (ulong)enemy.Block);
+                    Mix(ref h, enemy.IsAlive ? 1UL : 0UL);
+                    var ePowers = enemy.Powers;
+                    Mix(ref h, (ulong)ePowers.Count);
+                    for (int pw = 0; pw < ePowers.Count; pw++)
+                    {
+                        Mix(ref h, (ulong)ePowers[pw].Amount);
+                    }
+                }
+            }
+
+            var hand = NCombatRoom.Instance?.Ui?.Hand;
+            if (hand != null && GodotObject.IsInstanceValid(hand))
+            {
+                Mix(ref h, hand.IsInCardSelection ? 1UL : 0UL);
+                Mix(ref h, (ulong)hand.CurrentMode);
+                if (hand.IsInCardSelection)
+                {
+                    var selectedRaw = GetPrivateField<System.Collections.ICollection>(hand, "_selectedCards");
+                    Mix(ref h, (ulong)(selectedRaw?.Count ?? 0));
+                }
+            }
+        }
+        else
+        {
+            var mapInst = NMapScreen.Instance;
+            if (mapInst != null && GodotObject.IsInstanceValid(mapInst))
+            {
+                Mix(ref h, mapInst.IsOpen ? 1UL : 0UL);
+                Mix(ref h, mapInst.IsTravelEnabled ? 1UL : 0UL);
+                Mix(ref h, mapInst.IsTraveling ? 1UL : 0UL);
+            }
+            var mapSync = rm.MapSelectionSynchronizer;
+            if (mapSync != null && run.Players.Count > 1)
+            {
+                for (int s = 0; s < run.Players.Count; s++)
+                {
+                    var v = mapSync.GetVote(run.Players[s]);
+                    Mix(ref h, v.HasValue ? ((ulong)(uint)v.Value.coord.row << 16) | (uint)v.Value.coord.col : 0xFFFF_FFFFUL);
+                }
+            }
+
+            if (run.CurrentRoom is RestSiteRoom)
+            {
+                var restSync = rm.RestSiteSynchronizer;
+                Mix(ref h, (ulong)(restSync?.GetChosenOptionIndex(player.NetId) ?? -1));
+                Mix(ref h, (ulong)(restSync?.GetLocalOptions()?.Count ?? 0));
+            }
+            else if (run.CurrentRoom is EventRoom)
+            {
+                var ev = rm.EventSynchronizer?.GetLocalEvent();
+                Mix(ref h, (ulong)RuntimeHelpers.GetHashCode(ev));
+                Mix(ref h, ev?.IsFinished == true ? 1UL : 0UL);
+                Mix(ref h, (ulong)(ev?.CurrentOptions?.Count ?? 0));
+                string? descKey = ev?.Description?.LocEntryKey;
+                Mix(ref h, descKey == null ? 0UL : (ulong)StringComparer.Ordinal.GetHashCode(descKey));
+            }
+            else if (run.CurrentRoom is TreasureRoom)
+            {
+                var trSync = rm.TreasureRoomRelicSynchronizer;
+                Mix(ref h, (ulong)(trSync?.CurrentRelics?.Count ?? 0));
+                if (trSync != null)
+                {
+                    for (int s = 0; s < run.Players.Count; s++)
+                    {
+                        var v = trSync.GetPlayerVote(run.Players[s]);
+                        Mix(ref h, v.voteReceived ? (ulong)((v.index ?? -1) + 2) : 0UL);
+                    }
+                }
+            }
+        }
+
+        if (overlayTop is NRewardsScreen rewScreen && rewScreen._rewardsSet?.Rewards != null)
+        {
+            var rws = rewScreen._rewardsSet.Rewards;
+            Mix(ref h, (ulong)rws.Count);
+            for (int i = 0; i < rws.Count; i++)
+            {
+                Mix(ref h, rws[i].SuccessfullySelected ? 1UL : 0UL);
+            }
+            Mix(ref h, rewScreen._proceedButton?.IsEnabled == true ? 1UL : 0UL);
+        }
+        else if (overlayTop is NCardRewardSelectionScreen crScreen)
+        {
+            Mix(ref h, (ulong)(crScreen._options?.Count ?? 0));
+        }
+        else if (overlayTop is NChooseACardSelectionScreen chScreen)
+        {
+            Mix(ref h, (ulong)(chScreen._cards?.Count ?? 0));
+        }
+        else if (overlayTop is NCardGridSelectionScreen gridScreen)
+        {
+            Mix(ref h, (ulong)(gridScreen._cards?.Count ?? 0));
+            var selCol = GetPrivateField<System.Collections.ICollection>(gridScreen, "_selectedCards");
+            Mix(ref h, (ulong)(selCol?.Count ?? 0));
+            var cBtn = FindGridConfirmButton(gridScreen, out bool isPrev);
+            Mix(ref h, cBtn != null ? (isPrev ? 2UL : 1UL) : 0UL);
+        }
+        else if (overlayTop is NMerchantInventory merchInv && merchInv.Inventory != null)
+        {
+            Mix(ref h, merchInv.IsOpen ? 1UL : 0UL);
+            int stocked = 0;
+            foreach (var entry in merchInv.Inventory.AllEntries)
+            {
+                if (entry.IsStocked) stocked++;
+            }
+            Mix(ref h, (ulong)stocked);
+        }
+        else if (screen is NMerchantRoom merchRoom && merchRoom.Inventory != null)
+        {
+            Mix(ref h, merchRoom.Inventory.IsOpen ? 1UL : 0UL);
+        }
+
+        stamp = h == 0 ? 1UL : h;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Mix(ref ulong h, ulong value)
+    {
+        h ^= value;
+        h *= 1099511628211UL;
     }
 
     public static LiveFrameSnapshot? CaptureFrame(int? seatOverride = null)
@@ -214,10 +510,28 @@ internal static partial class LiveFrameCapture
         ObsEncoder encoder,
         RunContext ctx,
         CombatManager cm,
+        RunState run,
+        Player player,
+        int seat,
+        bool resolveUiNodes = true)
+    {
+        var rm = RunManager.Instance;
+        if (rm == null)
+        {
+            return null;
+        }
+        return CaptureCombat(encoder, ctx, cm, rm, run, player, seat, resolveUiNodes);
+    }
+
+    private static LiveFrameSnapshot? CaptureCombat(
+        ObsEncoder encoder,
+        RunContext ctx,
+        CombatManager cm,
         RunManager rm,
         RunState run,
         Player player,
-        int seat)
+        int seat,
+        bool resolveUiNodes = true)
     {
         var combatContext = new CombatContext();
         var decision = new Decision(DecisionKind.Combat, source: null, actingSeat: seat, context: combatContext)
@@ -241,7 +555,7 @@ internal static partial class LiveFrameCapture
         decision.ActingSeat = seat;
         decision.SealForTest(allowAbandon: false);
 
-        var bindings = BuildCombatBindings(combatContext, run, player, seat, decision.Actions);
+        var bindings = BuildCombatBindings(combatContext, run, player, seat, decision.Actions, resolveUiNodes);
         if (bindings == null || bindings.Count != decision.Actions.Count || bindings.Count == 0)
         {
             return null;
@@ -423,7 +737,8 @@ internal static partial class LiveFrameCapture
         RunState run,
         Player player,
         int seat,
-        IReadOnlyList<LegalAction> actions)
+        IReadOnlyList<LegalAction> actions,
+        bool resolveUiNodes = true)
     {
         var cs = info.State;
         if (cs == null)
@@ -431,24 +746,41 @@ internal static partial class LiveFrameCapture
             return null;
         }
 
-        var combatRoom = NCombatRoom.Instance;
-        if (combatRoom != null && !GodotObject.IsInstanceValid(combatRoom))
+        NCombatRoom? combatRoom = null;
+        NEndTurnButton? endTurnBtn = null;
+        IReadOnlyList<NHandCardHolder>? handHolders = null;
+        NPotionHolder[]? potionHolders = null;
+
+        if (resolveUiNodes)
         {
-            combatRoom = null;
+            combatRoom = NCombatRoom.Instance;
+            if (combatRoom != null && !GodotObject.IsInstanceValid(combatRoom))
+            {
+                combatRoom = null;
+            }
+            endTurnBtn = combatRoom?.Ui?.EndTurnButton;
+            if (endTurnBtn != null && !GodotObject.IsInstanceValid(endTurnBtn))
+            {
+                endTurnBtn = null;
+            }
+            handHolders = combatRoom?.Ui?.Hand?.ActiveHolders;
         }
-        var endTurnBtn = combatRoom?.Ui?.EndTurnButton;
-        if (endTurnBtn != null && !GodotObject.IsInstanceValid(endTurnBtn))
+
+        NPotionHolder[] GetPotionHolders()
         {
-            endTurnBtn = null;
+            if (potionHolders != null)
+            {
+                return potionHolders;
+            }
+            var potionContainer = NRun.Instance?.GlobalUi?.TopBar?.PotionContainer;
+            potionHolders = potionContainer != null && GodotObject.IsInstanceValid(potionContainer)
+                ? FindDescendants<NPotionHolder>(potionContainer)
+                    .Where(GodotObject.IsInstanceValid)
+                    .OrderBy(h => h.GlobalPosition.X)
+                    .ToArray()
+                : Array.Empty<NPotionHolder>();
+            return potionHolders;
         }
-        var handHolders = combatRoom?.Ui?.Hand?.ActiveHolders;
-        var potionContainer = NRun.Instance?.GlobalUi?.TopBar?.PotionContainer;
-        NPotionHolder[] potionHolders = potionContainer != null && GodotObject.IsInstanceValid(potionContainer)
-            ? FindDescendants<NPotionHolder>(potionContainer)
-                .Where(GodotObject.IsInstanceValid)
-                .OrderBy(h => h.GlobalPosition.X)
-                .ToArray()
-            : Array.Empty<NPotionHolder>();
 
         var list = new List<LiveActionBinding>(actions.Count);
         for (var i = 0; i < actions.Count; i++)
@@ -489,7 +821,7 @@ internal static partial class LiveFrameCapture
                         label = $"Play {cardName}";
                     }
                     Node? cardNode = null;
-                    if (card != null && handHolders != null)
+                    if (resolveUiNodes && card != null && handHolders != null)
                     {
                         foreach (var holder in handHolders)
                         {
@@ -500,7 +832,7 @@ internal static partial class LiveFrameCapture
                             }
                         }
                     }
-                    Node? targetNode = target != null ? combatRoom?.GetCreatureNode(target) : null;
+                    Node? targetNode = resolveUiNodes && target != null ? combatRoom?.GetCreatureNode(target) : null;
                     if (targetNode != null && !GodotObject.IsInstanceValid(targetNode))
                     {
                         targetNode = null;
@@ -536,8 +868,16 @@ internal static partial class LiveFrameCapture
                         }
                         target = tgt;
                     }
-                    Node? potionNode = slotIdx >= 0 && slotIdx < potionHolders.Length ? potionHolders[slotIdx] : null;
-                    Node? targetNode = target != null ? combatRoom?.GetCreatureNode(target) : null;
+                    Node? potionNode = null;
+                    if (resolveUiNodes && slotIdx >= 0)
+                    {
+                        var holders = GetPotionHolders();
+                        if (slotIdx < holders.Length)
+                        {
+                            potionNode = holders[slotIdx];
+                        }
+                    }
+                    Node? targetNode = resolveUiNodes && target != null ? combatRoom?.GetCreatureNode(target) : null;
                     if (targetNode != null && !GodotObject.IsInstanceValid(targetNode))
                     {
                         targetNode = null;
@@ -565,7 +905,15 @@ internal static partial class LiveFrameCapture
                     var potion = slotIdx >= 0 && slotIdx < player.PotionSlots.Count
                         ? player.PotionSlots[slotIdx]
                         : null;
-                    Node? potionNode = slotIdx >= 0 && slotIdx < potionHolders.Length ? potionHolders[slotIdx] : null;
+                    Node? potionNode = null;
+                    if (resolveUiNodes && slotIdx >= 0)
+                    {
+                        var holders = GetPotionHolders();
+                        if (slotIdx < holders.Length)
+                        {
+                            potionNode = holders[slotIdx];
+                        }
+                    }
                     list.Add(new LiveActionBinding
                     {
                         Index = i,
@@ -622,7 +970,7 @@ internal static partial class LiveFrameCapture
             var encoder = new ObsEncoder(vocab, new Templates())
             {
                 CatalogHash = catalogHash,
-                Options = EncoderOptions.FromResetFlags(TrainingResetFlags, viewMode: 0, viewSeat: -1),
+                Options = EncoderOptions.FromResetFlags(_resetFlags, viewMode: 0, viewSeat: -1),
             };
             _encoder = encoder;
             return encoder;
@@ -676,50 +1024,83 @@ internal static partial class LiveFrameCapture
     private static void SyncRunContextState(RunContext ctx, RunState run, int localSeat, bool mapOpen, bool inCombat)
     {
         var counters = ctx.Counters;
-        counters.CombatsWon = 0;
-        counters.ElitesWon = 0;
-        counters.BossesWon = 0;
-        counters.LastWonRoomType = -1;
-        counters.LastWonTotalFloor = -1;
-
         var history = run.MapPointHistory;
-        if (history != null)
+        int actCount = history?.Count ?? 0;
+        int lastActLen = actCount > 0 && history![actCount - 1] != null ? history[actCount - 1].Count : 0;
+        int lastRoomsLen = lastActLen > 0 && history![actCount - 1][lastActLen - 1]?.Rooms != null
+            ? history[actCount - 1][lastActLen - 1].Rooms.Count
+            : 0;
+
+        if (!ReferenceEquals(_cachedHistoryRun, run)
+            || _cachedHistoryActs != actCount
+            || _cachedHistoryLastActLen != lastActLen
+            || _cachedHistoryLastRoomsLen != lastRoomsLen
+            || _cachedHistoryInCombat != inCombat)
         {
-            var won = new List<(RoomType Type, int Floor)>();
-            var floor = 0;
-            foreach (var act in history)
+            int combatsWon = 0;
+            int elitesWon = 0;
+            int bossesWon = 0;
+            int lastType = -1;
+            int lastFloor = -1;
+            int prevType = -1;
+            int prevFloor = -1;
+
+            if (history != null)
             {
-                if (act == null) continue;
-                foreach (var entry in act)
+                int floor = 0;
+                for (int a = 0; a < history.Count; a++)
                 {
-                    floor++;
-                    if (entry?.Rooms == null) continue;
-                    foreach (var r in entry.Rooms)
+                    var act = history[a];
+                    if (act == null) continue;
+                    for (int e = 0; e < act.Count; e++)
                     {
-                        if (r.RoomType == RoomType.Monster || r.RoomType == RoomType.Elite || r.RoomType == RoomType.Boss)
+                        floor++;
+                        var rooms = act[e]?.Rooms;
+                        if (rooms == null) continue;
+                        for (int r = 0; r < rooms.Count; r++)
                         {
-                            won.Add((r.RoomType, floor));
+                            var rt = rooms[r].RoomType;
+                            if (rt == RoomType.Monster || rt == RoomType.Elite || rt == RoomType.Boss)
+                            {
+                                prevType = lastType;
+                                prevFloor = lastFloor;
+                                lastType = (int)rt;
+                                lastFloor = floor;
+                                combatsWon++;
+                                if (rt == RoomType.Elite) elitesWon++;
+                                else if (rt == RoomType.Boss) bossesWon++;
+                            }
                         }
                     }
                 }
-            }
-            if (inCombat && won.Count > 0)
-            {
-                won.RemoveAt(won.Count - 1);
-            }
-            if (won.Count > 0)
-            {
-                foreach (var (type, _) in won)
+
+                if (inCombat && combatsWon > 0)
                 {
-                    counters.CombatsWon++;
-                    if (type == RoomType.Elite) counters.ElitesWon++;
-                    else if (type == RoomType.Boss) counters.BossesWon++;
+                    combatsWon--;
+                    if (lastType == (int)RoomType.Elite) elitesWon--;
+                    else if (lastType == (int)RoomType.Boss) bossesWon--;
+                    lastType = prevType;
+                    lastFloor = prevFloor;
                 }
-                var last = won[^1];
-                counters.LastWonRoomType = (int)last.Type;
-                counters.LastWonTotalFloor = last.Floor;
             }
+
+            _cachedHistoryRun = run;
+            _cachedHistoryActs = actCount;
+            _cachedHistoryLastActLen = lastActLen;
+            _cachedHistoryLastRoomsLen = lastRoomsLen;
+            _cachedHistoryInCombat = inCombat;
+            _cachedCombatsWon = combatsWon;
+            _cachedElitesWon = elitesWon;
+            _cachedBossesWon = bossesWon;
+            _cachedLastWonRoomType = combatsWon > 0 ? lastType : -1;
+            _cachedLastWonTotalFloor = combatsWon > 0 ? lastFloor : -1;
         }
+
+        counters.CombatsWon = _cachedCombatsWon;
+        counters.ElitesWon = _cachedElitesWon;
+        counters.BossesWon = _cachedBossesWon;
+        counters.LastWonRoomType = _cachedLastWonRoomType;
+        counters.LastWonTotalFloor = _cachedLastWonTotalFloor;
 
         if (run.Players.Count > 1)
         {

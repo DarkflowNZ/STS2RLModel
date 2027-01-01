@@ -94,6 +94,17 @@ public sealed class AdvisorDebounceGate
         }
     }
 
+    public void RevertIfInFlight(long generation)
+    {
+        lock (_gate)
+        {
+            if (generation == _inFlightGeneration && generation > _appliedGeneration)
+            {
+                _lastFingerprint = null;
+            }
+        }
+    }
+
     public void Clear()
     {
         lock (_gate)

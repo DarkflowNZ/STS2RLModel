@@ -71,7 +71,7 @@ public sealed class BugHuntCoreTests
             0, 0, 0, 0, 0, 0, 0, 0);
 
     [Fact]
-    public void C2_InferenceWorker_InvokesDroppedCallbacksOnOverwriteAndDispose()
+    public async Task C2_InferenceWorker_InvokesDroppedCallbacksOnOverwriteAndDispose()
     {
         var entered = new ManualResetEventSlim(false);
         var release = new ManualResetEventSlim(false);
@@ -87,13 +87,13 @@ public sealed class BugHuntCoreTests
         worker.Submit(2, DummyBatch(), 1, null, (g, r, e) => cb2.TrySetResult((g, r, e)));
         worker.Submit(3, DummyBatch(), 1, null, (g, r, e) => cb3.TrySetResult((g, r, e)));
 
-        Assert.True(cb2.Task.Wait(TimeSpan.FromSeconds(2)));
-        Assert.Null(cb2.Task.Result.Item2);
+        var res2 = await cb2.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Null(res2.Item2);
 
         release.Set();
         worker.Dispose();
 
-        Assert.True(cb3.Task.Wait(TimeSpan.FromSeconds(2)));
+        await cb3.Task.WaitAsync(TimeSpan.FromSeconds(2));
     }
 
     [Fact]
@@ -155,7 +155,7 @@ public sealed class BugHuntCoreTests
     }
 
     [Fact]
-    public void M14_SettingsStore_ConcurrentSavesDoNotCollideOnFixedTempFile()
+    public async Task M14_SettingsStore_ConcurrentSavesDoNotCollideOnFixedTempFile()
     {
         string dir = Path.Combine(Path.GetTempPath(), "spire_bughunt_m14_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -178,7 +178,7 @@ public sealed class BugHuntCoreTests
                     lock (errors) errors.Add(ex);
                 }
             })).ToArray();
-            Task.WaitAll(tasks);
+            await Task.WhenAll(tasks);
             Assert.Empty(errors);
         }
         finally
@@ -221,5 +221,124 @@ public sealed class BugHuntCoreTests
         {
             try { File.Delete(tmp); } catch { }
         }
+    }
+
+    [Fact]
+    public async Task P0_InferenceWorker_KeyedSourcesDoNotDropEachOther()
+    {
+        var entered = new ManualResetEventSlim(false);
+        var release = new ManualResetEventSlim(false);
+        using var worker = new InferenceWorker(new BlockingBackend(entered, release));
+
+        var cb1 = new TaskCompletionSource<(long, InferenceResult?, Exception?)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cbAdvisor = new TaskCompletionSource<(long, InferenceResult?, Exception?)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cbBot = new TaskCompletionSource<(long, InferenceResult?, Exception?)>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        worker.Submit(1, DummyBatch(), 1, null, (g, r, e) => cb1.TrySetResult((g, r, e)), sourceKey: "autoplay");
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+
+        worker.Submit(2, DummyBatch(), 1, null, (g, r, e) => cbAdvisor.TrySetResult((g, r, e)), sourceKey: "advisor");
+        worker.Submit(3, DummyBatch(), 1, null, (g, r, e) => cbBot.TrySetResult((g, r, e)), sourceKey: "bot:1");
+
+        Assert.False(cbAdvisor.Task.IsCompleted);
+        Assert.False(cbBot.Task.IsCompleted);
+        Assert.Equal(0, worker.DroppedCount);
+
+        release.Set();
+
+        var advRes = await cbAdvisor.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var botRes = await cbBot.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.NotNull(advRes.Item2);
+        Assert.NotNull(botRes.Item2);
+    }
+
+    [Fact]
+    public void P0_AdvisorDebounceGate_RevertIfInFlightAllowsRetry()
+    {
+        var gate = new SpireNetMod.Core.Policy.AdvisorDebounceGate();
+        Assert.True(gate.ShouldDispatch("fp1"));
+        long g1 = gate.BeginDispatch("fp1");
+        Assert.False(gate.ShouldDispatch("fp1"));
+
+        gate.RevertIfInFlight(g1);
+        Assert.True(gate.ShouldDispatch("fp1"));
+
+        long g2 = gate.BeginDispatch("fp1");
+        Assert.True(gate.TryAccept(g2));
+        gate.RevertIfInFlight(g2);
+        Assert.False(gate.ShouldDispatch("fp1"));
+    }
+
+    [Fact]
+    public void P1_ModSettings_PerfMonitorDefaultsOnAndRoundTrips()
+    {
+        var defaults = new ModSettings();
+        Assert.True(defaults.PerfMonitorEnabled);
+
+        string dir = Path.Combine(Path.GetTempPath(), "spire_perf_toggle_" + Guid.NewGuid().ToString("N"));
+        string path = Path.Combine(dir, "settings.json");
+        try
+        {
+            var custom = new ModSettings { PerfMonitorEnabled = false };
+            SettingsStore.Save(path, custom);
+            var loaded = SettingsStore.Load(path);
+            Assert.False(loaded.PerfMonitorEnabled);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void P1_OnnxInferenceBackend_DisablesIntraOpSpinningAndUsesOrtValue()
+    {
+        string src = File.ReadAllText(Path.Combine(TestPaths.RepoRoot, "host", "SpireNetMod.Core", "Inference", "OnnxInferenceBackend.cs"));
+        Assert.Contains("session.intra_op.allow_spinning", src);
+        Assert.Contains("OrtValue.CreateTensorValueFromMemory", src);
+    }
+
+    [Fact]
+    public void P2_ActionSampler_TopKSelectionPreservesOrderAndTieBreaking()
+    {
+        float[] tiedLogits = { 1.0f, 2.0f, 2.0f, 0.5f, 2.0f };
+        var (chosen, probs, top) = ActionSampler.Select(tiedLogits, tiedLogits.Length, topK: 3);
+        Assert.Equal(1, chosen);
+        Assert.Equal(3, top.Length);
+        Assert.Equal(1, top[0].ActionIndex);
+        Assert.Equal(2, top[1].ActionIndex);
+        Assert.Equal(4, top[2].ActionIndex);
+        Assert.Equal(probs[1], top[0].Probability);
+
+        float[] largeLogits = new float[160];
+        for (int i = 0; i < largeLogits.Length; i++)
+        {
+            largeLogits[i] = i * 0.01f;
+        }
+        largeLogits[42] = 10.0f;
+        largeLogits[150] = 10.0f;
+        var (chosenLarge, _, topLarge) = ActionSampler.Select(largeLogits, largeLogits.Length, bannedActions: new[] { 150 }, topK: 3);
+        Assert.Equal(42, chosenLarge);
+        Assert.Equal(42, topLarge[0].ActionIndex);
+        Assert.Equal(159, topLarge[1].ActionIndex);
+        Assert.Equal(158, topLarge[2].ActionIndex);
+    }
+
+    [Fact]
+    public void P2_CycleBanState_ExposesLastStateKeyHexAndMatchesComputeStateKey()
+    {
+        Assert.NotNull(typeof(CycleBanState).GetProperty(nameof(CycleBanState.LastStateKeyHex)));
+        var sample = new SpireSample(
+            new sbyte[] { 1, 2 },
+            new short[] { 10, 20, 30, 40 },
+            new short[] { -1, -1, -1, -1, -1, -1 },
+            Array.Empty<short>(),
+            new short[] { 0, 1, 2, 0, 0, 0 },
+            new[] { 2, 0, 0, 0 },
+            new short[4],
+            2);
+        string hex = CycleBanState.ComputeStateKeyHex(sample);
+        string expected = Convert.ToHexString(CycleBanState.ComputeStateKey(sample)).ToLowerInvariant();
+        Assert.Equal(expected, hex);
     }
 }

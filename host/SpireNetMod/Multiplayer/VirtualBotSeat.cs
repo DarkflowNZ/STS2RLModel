@@ -38,7 +38,7 @@ internal sealed class VirtualBotSeat
     public ulong NetId { get; }
     public int SeatIndex { get; set; }
     public string CharacterId { get; set; }
-    public CycleBanState CycleBan { get; }
+    public CycleBanState CycleBan { get; set; }
     public StallGuard StallGuard { get; }
     public string Status { get; set; } = "Waiting";
     public (int Act, int Floor)? LastChestOpenedFloor { get; set; }

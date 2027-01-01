@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.IO;
+using System.Runtime.InteropServices;
 
 namespace SpireNetMod.Core.Schema;
 
@@ -119,9 +120,16 @@ public sealed class ObsFrame
 
         int wordCount = payload.Length / 4;
         int[] words = new int[wordCount];
-        for (int i = 0; i < wordCount; i++)
+        if (BitConverter.IsLittleEndian)
         {
-            words[i] = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(i * 4, 4));
+            MemoryMarshal.Cast<byte, int>(payload).CopyTo(words);
+        }
+        else
+        {
+            for (int i = 0; i < wordCount; i++)
+            {
+                words[i] = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(i * 4, 4));
+            }
         }
 
         if (words[H.Magic] != ObsSchemaV1.FrameMagic)

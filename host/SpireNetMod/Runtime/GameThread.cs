@@ -15,7 +15,8 @@ internal static class GameThread
     private static readonly object Gate = new();
     private static volatile SynchronizationContext? _syncContext;
     private static volatile int _threadId;
-    private static Task? _pendingFrameWait;
+    private static SceneTree? _hookedTree;
+    private static TaskCompletionSource<bool>? _nextFrameTcs;
 
     public static void Initialize()
     {
@@ -162,41 +163,35 @@ internal static class GameThread
             return;
         }
 
-        if (_pendingFrameWait == null || _pendingFrameWait.IsCompleted)
+        if (!ReferenceEquals(_hookedTree, tree))
         {
-            var pending = AwaitProcessFrame(game, tree);
-            _ = pending.ContinueWith(
-                static t => _ = t.Exception,
-                CancellationToken.None,
-                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
-            _pendingFrameWait = pending;
+            if (_hookedTree != null && GodotObject.IsInstanceValid(_hookedTree))
+            {
+                _hookedTree.ProcessFrame -= OnProcessFrame;
+            }
+            _hookedTree = tree;
+            tree.ProcessFrame += OnProcessFrame;
         }
 
-        var frame = _pendingFrameWait;
-        using var delayCts = new CancellationTokenSource();
-        var delay = Task.Delay(50, delayCts.Token);
-        var completed = await Task.WhenAny(frame, delay);
-        if (completed == frame)
+        var tcs = _nextFrameTcs;
+        if (tcs == null || tcs.Task.IsCompleted)
         {
-            delayCts.Cancel();
+            tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _nextFrameTcs = tcs;
         }
 
-        if (frame.IsCompleted && ReferenceEquals(_pendingFrameWait, frame))
+        try
         {
-            _pendingFrameWait = null;
+            await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(50));
         }
-
-        if (completed != frame)
+        catch (TimeoutException)
         {
-            return;
         }
-
-        await frame;
     }
 
-    private static async Task AwaitProcessFrame(NGame game, SceneTree tree)
+    private static void OnProcessFrame()
     {
-        await game.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        var tcs = Interlocked.Exchange(ref _nextFrameTcs, null);
+        tcs?.TrySetResult(true);
     }
 }

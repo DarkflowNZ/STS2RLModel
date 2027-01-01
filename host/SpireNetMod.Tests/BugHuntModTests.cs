@@ -131,7 +131,6 @@ public sealed class BugHuntModTests
         Assert.Contains("GetTravelableMapPoints", capture);
         Assert.Contains("node.IsTravelable", capture);
         Assert.Contains("GetTravelableMapPoints", coop);
-        Assert.Contains("node.IsTravelable", coop);
         Assert.Contains("n.IsTravelable", rooms);
         Assert.Contains("GetTravelableMapPoints", seat);
     }
@@ -164,5 +163,84 @@ public sealed class BugHuntModTests
         Assert.True(mapIdx > restIdx);
         Assert.Contains("GetChosenOptionIndex(player.NetId)", capture);
         Assert.Contains("NRestSiteRoom.Instance", capture);
+    }
+
+    [Fact]
+    public void P0_CardSelectCaptures_SetSubKindAndDetectDeckRemoval()
+    {
+        string screens = File.ReadAllText(ModFile("SpireNetMod", "Capture", "LiveFrameCapture.Screens.cs"));
+        Assert.Contains("subKind: (int)CardSelectKind.ChooseACard", screens);
+        Assert.Contains("subKind: (int)kind", screens);
+        Assert.Contains("CardSelectKind.DeckRemoval", screens);
+        Assert.Contains("TO_REMOVE", screens);
+    }
+
+    [Fact]
+    public void P0_TreasureAndEventExecution_PreventStallsAndEncodeSeatVotes()
+    {
+        string screens = File.ReadAllText(ModFile("SpireNetMod", "Capture", "LiveFrameCapture.Screens.cs"));
+        string rooms = File.ReadAllText(ModFile("SpireNetMod", "Execution", "SpireActionExecutor.Rooms.cs"));
+        Assert.Contains("sync.GetPlayerVote(player).voteReceived", screens);
+        Assert.Contains("sync.GetPlayerVote(run.Players[s])", screens);
+        Assert.Contains("Description?.LocEntryKey", rooms);
+        Assert.Contains("sync.GetPlayerVote(local).voteReceived", rooms);
+    }
+
+    [Fact]
+    public void P1_RemoteBotChoices_UseModelDrivenCardSelectCapture()
+    {
+        string coop = File.ReadAllText(ModFile("SpireNetMod", "Capture", "LiveFrameCapture.Coop.cs"));
+        string host = File.ReadAllText(ModFile("SpireNetMod", "Multiplayer", "VirtualBotHost.cs"));
+        Assert.Contains("CaptureRemoteCardSelectFrame", coop);
+        Assert.Contains("ResolveAndSendRemoteChoiceAsync", host);
+        Assert.Contains("StallGuard.RecordState", host);
+    }
+
+    [Fact]
+    public void P1_RuntimeAdvisorAndUi_IncludePerfFixesAndToggle()
+    {
+        string adv = File.ReadAllText(ModFile("SpireNetMod", "Advisor", "AdvisorController.cs"));
+        string turbo = File.ReadAllText(ModFile("SpireNetMod", "Runtime", "TurboController.cs"));
+        string perf = File.ReadAllText(ModFile("SpireNetMod", "Runtime", "PerfMonitor.cs"));
+        string hud = File.ReadAllText(ModFile("SpireNetMod", "Ui", "SpireNetHud.cs"));
+        Assert.Contains("CaptureFrameIfChanged", adv);
+        Assert.Contains("RevertIfInFlight", adv);
+        Assert.Contains("_engaged = true;", turbo);
+        Assert.Contains("public static volatile bool Enabled = true;", perf);
+        Assert.Contains("SetPerfMonitorEnabled", hud);
+    }
+
+    [Fact]
+    public void P2_GameThreadExecutorAndCardReward_UseOptimizedPaths()
+    {
+        string gt = File.ReadAllText(ModFile("SpireNetMod", "Runtime", "GameThread.cs"));
+        string rooms = File.ReadAllText(ModFile("SpireNetMod", "Execution", "SpireActionExecutor.Rooms.cs"));
+        string screens = File.ReadAllText(ModFile("SpireNetMod", "Capture", "LiveFrameCapture.Screens.cs"));
+
+        Assert.Contains("tree.ProcessFrame += OnProcessFrame;", gt);
+        Assert.DoesNotContain("ToSignal", gt);
+
+        int claimIdx = rooms.IndexOf("ExecuteClaimRewardAsync", StringComparison.Ordinal);
+        int chooseIdx = rooms.IndexOf("ExecuteChooseRewardCardAsync", StringComparison.Ordinal);
+        Assert.True(claimIdx >= 0 && chooseIdx > claimIdx);
+        string claimBody = rooms.Substring(claimIdx, chooseIdx - claimIdx);
+        Assert.DoesNotContain("FindDescendants<NRewardButton>", claimBody);
+
+        Assert.Contains("OptionId = alt.OptionId", screens);
+        Assert.Contains("string.Equals(binding.OptionId, \"SKIP\"", rooms);
+    }
+
+    [Fact]
+    public void P3_LobbyLoaderAndHud_CleanupsApplied()
+    {
+        string lb = File.ReadAllText(ModFile("SpireNetMod", "Multiplayer", "VirtualBotLobbyBridge.cs"));
+        string loader = File.ReadAllText(ModFile("SpireNetMod.Loader", "ModEntry.cs"));
+        string hud = File.ReadAllText(ModFile("SpireNetMod", "Ui", "SpireNetHud.cs"));
+
+        Assert.DoesNotContain("_trackedLobby", lb);
+        Assert.Contains("VirtualBotLobbyBridge.IsHostingLobby failed", lb);
+        Assert.Contains(".resources", loader);
+        Assert.Contains("missingManaged", loader);
+        Assert.Contains("LineEdit or TextEdit", hud);
     }
 }

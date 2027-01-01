@@ -22,11 +22,13 @@ public sealed class InferenceWorker : IDisposable
     private readonly object _gate = new object();
     private readonly AutoResetEvent _signal = new AutoResetEvent(false);
     private readonly Thread _thread;
-    private WorkItem? _pending;
+    private readonly Dictionary<string, WorkItem> _pendingBySource = new Dictionary<string, WorkItem>(StringComparer.Ordinal);
+    private readonly Queue<string> _readyOrder = new Queue<string>();
     private bool _stopping;
     private bool _disposed;
+    private long _droppedCount;
 
-    public long DroppedCount { get; private set; }
+    public long DroppedCount => Interlocked.Read(ref _droppedCount);
 
     public InferenceWorker(ISpireInferenceBackend backend)
     {
@@ -46,8 +48,10 @@ public sealed class InferenceWorker : IDisposable
         IReadOnlyCollection<int>? bannedActions,
         Action<long, InferenceResult?, Exception?> callback,
         float temperature = 0f,
-        int topK = 3)
+        int topK = 3,
+        string sourceKey = "default")
     {
+        string key = string.IsNullOrEmpty(sourceKey) ? "default" : sourceKey;
         WorkItem? dropped = null;
         bool reject = false;
         lock (_gate)
@@ -58,12 +62,16 @@ public sealed class InferenceWorker : IDisposable
             }
             else
             {
-                if (_pending != null)
+                if (_pendingBySource.TryGetValue(key, out WorkItem? existing))
                 {
-                    dropped = _pending;
-                    DroppedCount++;
+                    dropped = existing;
+                    Interlocked.Increment(ref _droppedCount);
                 }
-                _pending = new WorkItem
+                else
+                {
+                    _readyOrder.Enqueue(key);
+                }
+                _pendingBySource[key] = new WorkItem
                 {
                     Generation = generation,
                     Batch = batch,
@@ -97,27 +105,40 @@ public sealed class InferenceWorker : IDisposable
     {
         while (true)
         {
-            try
-            {
-                _signal.WaitOne();
-            }
-            catch (ObjectDisposedException)
-            {
-                return;
-            }
-            WorkItem? item;
+            WorkItem? item = null;
+            bool shouldWait = false;
             lock (_gate)
             {
-                item = _pending;
-                _pending = null;
+                while (_readyOrder.Count > 0)
+                {
+                    string key = _readyOrder.Dequeue();
+                    if (_pendingBySource.Remove(key, out WorkItem? next))
+                    {
+                        item = next;
+                        break;
+                    }
+                }
                 if (item == null)
                 {
                     if (_stopping)
                     {
                         return;
                     }
-                    continue;
+                    shouldWait = true;
                 }
+            }
+
+            if (shouldWait)
+            {
+                try
+                {
+                    _signal.WaitOne();
+                }
+                catch (ObjectDisposedException)
+                {
+                    return;
+                }
+                continue;
             }
 
             InferenceResult? result = null;
@@ -125,7 +146,7 @@ public sealed class InferenceWorker : IDisposable
             try
             {
                 result = _backend.Infer(
-                    item.Batch,
+                    item!.Batch,
                     item.NActions,
                     item.BannedActions,
                     item.Temperature,
@@ -136,13 +157,13 @@ public sealed class InferenceWorker : IDisposable
                 error = ex;
             }
 
-            item.Callback(item.Generation, result, error);
+            item!.Callback(item.Generation, result, error);
         }
     }
 
     public void Dispose()
     {
-        WorkItem? dropped;
+        List<WorkItem>? dropped = null;
         lock (_gate)
         {
             if (_disposed)
@@ -150,10 +171,20 @@ public sealed class InferenceWorker : IDisposable
                 return;
             }
             _stopping = true;
-            dropped = _pending;
-            _pending = null;
+            if (_pendingBySource.Count > 0)
+            {
+                dropped = new List<WorkItem>(_pendingBySource.Values);
+                _pendingBySource.Clear();
+            }
+            _readyOrder.Clear();
         }
-        dropped?.Callback(dropped.Generation, null, null);
+        if (dropped != null)
+        {
+            for (int i = 0; i < dropped.Count; i++)
+            {
+                dropped[i].Callback(dropped[i].Generation, null, null);
+            }
+        }
         try
         {
             _signal.Set();

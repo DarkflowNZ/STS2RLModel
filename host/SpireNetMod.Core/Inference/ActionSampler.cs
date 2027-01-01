@@ -33,7 +33,7 @@ public static class ActionSampler
             throw new ArgumentException($"Logits length {rawLogits.Length} < nActions {nActions}.");
         }
 
-        float[] masked = new float[nActions];
+        Span<float> masked = nActions <= 128 ? stackalloc float[nActions] : new float[nActions];
         for (int i = 0; i < nActions; i++)
         {
             masked[i] = rawLogits[i];
@@ -42,7 +42,7 @@ public static class ActionSampler
         if (bannedActions != null && bannedActions.Count > 0)
         {
             int allowed = nActions;
-            bool[] toBan = new bool[nActions];
+            Span<bool> toBan = nActions <= 128 ? stackalloc bool[nActions] : new bool[nActions];
             foreach (int b in bannedActions)
             {
                 if (b >= 0 && b < nActions && !toBan[b])
@@ -125,8 +125,8 @@ public static class ActionSampler
         else
         {
             int fallbackCount = 0;
-            bool[] unbanned = new bool[nActions];
-            Array.Fill(unbanned, true);
+            Span<bool> unbanned = nActions <= 128 ? stackalloc bool[nActions] : new bool[nActions];
+            unbanned.Fill(true);
             if (bannedActions != null && bannedActions.Count > 0)
             {
                 foreach (int b in bannedActions)
@@ -143,7 +143,7 @@ public static class ActionSampler
             }
             if (fallbackCount == 0)
             {
-                Array.Fill(unbanned, true);
+                unbanned.Fill(true);
                 fallbackCount = nActions;
             }
             float uni = 1f / fallbackCount;
@@ -192,20 +192,27 @@ public static class ActionSampler
         }
 
         int k = Math.Clamp(topK, 1, nActions);
-        List<ActionCandidate> all = new List<ActionCandidate>(nActions);
+        ActionCandidate[] top = new ActionCandidate[k];
+        int count = 0;
         for (int i = 0; i < nActions; i++)
         {
-            all.Add(new ActionCandidate(i, probs[i], masked[i]));
-        }
-        all.Sort((a, b) =>
-        {
-            int cmp = b.Probability.CompareTo(a.Probability);
-            return cmp != 0 ? cmp : a.ActionIndex.CompareTo(b.ActionIndex);
-        });
-        ActionCandidate[] top = new ActionCandidate[k];
-        for (int i = 0; i < k; i++)
-        {
-            top[i] = all[i];
+            float p = probs[i];
+            if (count == k && p.CompareTo(top[k - 1].Probability) <= 0)
+            {
+                continue;
+            }
+
+            int pos = count < k ? count : k - 1;
+            while (pos > 0 && p.CompareTo(top[pos - 1].Probability) > 0)
+            {
+                top[pos] = top[pos - 1];
+                pos--;
+            }
+            top[pos] = new ActionCandidate(i, p, masked[i]);
+            if (count < k)
+            {
+                count++;
+            }
         }
 
         return (chosen, probs, top);

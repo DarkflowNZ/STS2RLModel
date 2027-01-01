@@ -20,6 +20,10 @@ internal sealed class AdvisorController
     private readonly object _gate = new();
     private CancellationTokenSource? _cts;
     private Task? _task;
+    private ulong _lastQuickStamp;
+    private ulong _lastPayloadHash;
+    private long _lastFullCaptureUtcTicks;
+    private volatile bool _forceCapture;
 
     public AdvisorController(SpireNetRuntime runtime)
     {
@@ -52,6 +56,9 @@ internal sealed class AdvisorController
             _task = null;
         }
         _debounce.Clear();
+        _lastQuickStamp = 0;
+        _lastPayloadHash = 0;
+        _forceCapture = true;
         if (cts != null)
         {
             cts.Cancel();
@@ -69,6 +76,9 @@ internal sealed class AdvisorController
     public void Invalidate()
     {
         _debounce.Clear();
+        _lastQuickStamp = 0;
+        _lastPayloadHash = 0;
+        _forceCapture = true;
     }
 
     private async Task RunLoopAsync(CancellationToken ct)
@@ -98,22 +108,35 @@ internal sealed class AdvisorController
                 continue;
             }
 
-            LiveFrameSnapshot? snapshot;
+            long nowTicks = DateTime.UtcNow.Ticks;
+            bool forceFull = _forceCapture || (nowTicks - _lastFullCaptureUtcTicks >= 1500 * TimeSpan.TicksPerMillisecond);
+            (CaptureDeltaStatus Status, LiveFrameSnapshot? Snapshot) capture;
             long tCap = PerfMonitor.Start();
             try
             {
-                snapshot = await GameThread.InvokeAsync(() =>
+                ulong quickStamp = _lastQuickStamp;
+                ulong payloadHash = _lastPayloadHash;
+                var resultTuple = await GameThread.InvokeAsync(() =>
                 {
                     long tInner = PerfMonitor.Start();
                     try
                     {
-                        return LiveFrameCapture.CaptureFrame();
+                        var r = LiveFrameCapture.CaptureFrameIfChanged(ref quickStamp, ref payloadHash, forceFull);
+                        return (r.Status, r.Snapshot, quickStamp, payloadHash);
                     }
                     finally
                     {
                         PerfMonitor.Record("adv.cap.gt", PerfMonitor.ElapsedMs(tInner), 20.0);
                     }
                 });
+                _lastQuickStamp = resultTuple.quickStamp;
+                _lastPayloadHash = resultTuple.payloadHash;
+                if (forceFull)
+                {
+                    _forceCapture = false;
+                    _lastFullCaptureUtcTicks = nowTicks;
+                }
+                capture = (resultTuple.Status, resultTuple.Snapshot);
                 PerfMonitor.Record("adv.cap.wait", PerfMonitor.ElapsedMs(tCap), 80.0);
             }
             catch (Exception ex)
@@ -127,7 +150,13 @@ internal sealed class AdvisorController
                 continue;
             }
 
-            if (snapshot == null || snapshot.Bindings.Count == 0)
+            if (capture.Status == CaptureDeltaStatus.Unchanged)
+            {
+                continue;
+            }
+
+            var snapshot = capture.Snapshot;
+            if (capture.Status == CaptureDeltaStatus.None || snapshot == null || snapshot.Bindings.Count == 0)
             {
                 _debounce.Clear();
                 _runtime.ClearAdvisorSnapshot();
@@ -145,7 +174,7 @@ internal sealed class AdvisorController
                 sample = tokenizer.Encode(frame);
                 cycleBan.Observe(frame, sample);
                 banned = cycleBan.ActiveBans;
-                var stateKey = CycleBanState.ComputeStateKeyHex(sample);
+                var stateKey = cycleBan.LastStateKeyHex ?? CycleBanState.ComputeStateKeyHex(sample);
                 fingerprint = $"{modelPath}|{snapshot.Kind}|{snapshot.Seat}|{snapshot.Bindings.Count}|{stateKey}";
                 if (!_debounce.ShouldDispatch(fingerprint))
                 {
@@ -176,11 +205,15 @@ internal sealed class AdvisorController
                 {
                     if (error != null)
                     {
+                        _debounce.RevertIfInFlight(resultGen);
+                        _forceCapture = true;
                         Log.Warn($"{LogPrefix} Inference error: {error.Message}");
                         return;
                     }
                     if (result == null)
                     {
+                        _debounce.RevertIfInFlight(resultGen);
+                        _forceCapture = true;
                         return;
                     }
                     PerfMonitor.Record("adv.infer", result.LatencyMs, 150.0);
@@ -198,7 +231,8 @@ internal sealed class AdvisorController
                     _runtime.PublishAdvisorSnapshot(advSnap);
                 },
                 temperature: 0f,
-                topK: topK);
+                topK: topK,
+                sourceKey: "advisor");
         }
     }
 }

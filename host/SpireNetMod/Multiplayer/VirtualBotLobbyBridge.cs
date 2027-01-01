@@ -16,18 +16,6 @@ namespace SpireNetMod.Multiplayer;
 internal static class VirtualBotLobbyBridge
 {
     private const string LogPrefix = "[SpireNetMod.LobbyBridge]";
-    private static WeakReference<StartRunLobby>? _trackedLobby;
-    private static WeakReference<LoadRunLobby>? _trackedLoadLobby;
-
-    public static void TrackLobby(StartRunLobby? lobby)
-    {
-        _trackedLobby = lobby != null ? new WeakReference<StartRunLobby>(lobby) : null;
-    }
-
-    public static void TrackLoadLobby(LoadRunLobby? lobby)
-    {
-        _trackedLoadLobby = lobby != null ? new WeakReference<LoadRunLobby>(lobby) : null;
-    }
 
     public static bool IsHostingAnyLobby()
     {
@@ -41,7 +29,6 @@ internal static class VirtualBotLobbyBridge
 
         if (MegaCrit.Sts2.Core.Runs.RunManager.Instance?.DebugOnlyGetState() != null)
         {
-            _trackedLoadLobby = null;
             return false;
         }
 
@@ -52,7 +39,6 @@ internal static class VirtualBotLobbyBridge
                 && loadScreen._runLobby.NetService is NetHostGameService screenHs
                 && screenHs.IsConnected)
             {
-                _trackedLoadLobby = new WeakReference<LoadRunLobby>(loadScreen._runLobby);
                 lobby = loadScreen._runLobby;
                 hostService = screenHs;
                 return true;
@@ -60,10 +46,9 @@ internal static class VirtualBotLobbyBridge
         }
         catch (Exception ex)
         {
-            Log.Warn($"VirtualBotLobbyBridge.TryGetActiveLoadLobby failed: {ex.GetType().Name}: {ex.Message}");
+            Log.Warn($"VirtualBotLobbyBridge.IsHostingLoadLobby failed: {ex.GetType().Name}: {ex.Message}");
         }
 
-        _trackedLoadLobby = null;
         return false;
     }
 
@@ -94,7 +79,6 @@ internal static class VirtualBotLobbyBridge
 
         if (MegaCrit.Sts2.Core.Runs.RunManager.Instance?.DebugOnlyGetState() != null)
         {
-            _trackedLobby = null;
             return false;
         }
 
@@ -105,7 +89,6 @@ internal static class VirtualBotLobbyBridge
                 && charSelect._lobby.NetService is NetHostGameService screenHs
                 && screenHs.IsConnected)
             {
-                _trackedLobby = new WeakReference<StartRunLobby>(charSelect._lobby);
                 lobby = charSelect._lobby;
                 hostService = screenHs;
                 return true;
@@ -113,10 +96,9 @@ internal static class VirtualBotLobbyBridge
         }
         catch (Exception ex)
         {
-            Log.Warn($"VirtualBotLobbyBridge.TryGetActiveLoadLobby failed: {ex.GetType().Name}: {ex.Message}");
+            Log.Warn($"VirtualBotLobbyBridge.IsHostingLobby failed: {ex.GetType().Name}: {ex.Message}");
         }
 
-        _trackedLobby = null;
         return false;
     }
 
@@ -302,13 +284,15 @@ internal static class VirtualBotLobbyBridge
 
     private static CharacterModel? ResolveCharacter(string characterId)
     {
-        var all = ModelDb.AllCharacters.ToList();
-        if (all.Count == 0)
+        CharacterModel? first = null;
+        foreach (var c in ModelDb.AllCharacters)
         {
-            return null;
+            first ??= c;
+            if (string.Equals(c.Id?.Entry, characterId, StringComparison.OrdinalIgnoreCase))
+            {
+                return c;
+            }
         }
-        var match = all.FirstOrDefault(c =>
-            string.Equals(c.Id?.Entry, characterId, StringComparison.OrdinalIgnoreCase));
-        return match ?? all[0];
+        return first;
     }
 }

@@ -98,9 +98,8 @@ internal static partial class SpireActionExecutor
         }
 
         var prevScreen = ActiveScreenContext.Instance?.GetCurrentScreen();
-        var prevCount = prevScreen is Node root
-            ? FindDescendants<NRewardButton>(root).Count(b => GodotObject.IsInstanceValid(b) && b.IsEnabled)
-            : 0;
+        var rewardsScreen = prevScreen as NRewardsScreen;
+        var prevRewardCount = rewardsScreen?._rewardsSet?.Rewards?.Count ?? -1;
 
         btn.ForceClick();
 
@@ -117,13 +116,14 @@ internal static partial class SpireActionExecutor
                 }
                 return ActionExecutionResult.Ok(true);
             }
-            if (curScreen is Node curRoot)
+            if (!GodotObject.IsInstanceValid(btn) || !btn.IsEnabled)
             {
-                var curCount = FindDescendants<NRewardButton>(curRoot).Count(b => GodotObject.IsInstanceValid(b) && b.IsEnabled);
-                if (curCount != prevCount)
-                {
-                    return ActionExecutionResult.Ok(true);
-                }
+                return ActionExecutionResult.Ok(true);
+            }
+            if (rewardsScreen != null && prevRewardCount >= 0
+                && (rewardsScreen._rewardsSet?.Rewards?.Count ?? 0) != prevRewardCount)
+            {
+                return ActionExecutionResult.Ok(true);
             }
         }
         return ActionExecutionResult.Ok(false, "Claim reward pending");
@@ -164,19 +164,29 @@ internal static partial class SpireActionExecutor
     {
         var prevScreen = ActiveScreenContext.Instance?.GetCurrentScreen();
         var prevOverlay = NOverlayStack.Instance?.Peek();
+        var prevCardScreen = prevScreen as NCardRewardSelectionScreen;
+        var prevOptCount = prevCardScreen?._options?.Count ?? 0;
+        var prevFirstCard = prevOptCount > 0 ? prevCardScreen!._options[0].Card : null;
         var btn = binding.UiNode as NCardRewardAlternativeButton;
         if (btn == null || !GodotObject.IsInstanceValid(btn) || !btn.IsEnabled)
         {
             if (prevScreen is Node root)
             {
-                btn = FindDescendants<NCardRewardAlternativeButton>(root)
-                    .FirstOrDefault(b => GodotObject.IsInstanceValid(b) && b.IsVisibleInTree() && b.IsEnabled);
+                var buttons = FindDescendants<NCardRewardAlternativeButton>(root)
+                    .Where(b => GodotObject.IsInstanceValid(b) && b.IsVisibleInTree() && b.IsEnabled)
+                    .ToArray();
+                btn = binding.OptionIndex >= 0 && binding.OptionIndex < buttons.Length
+                    ? buttons[binding.OptionIndex]
+                    : buttons.FirstOrDefault();
             }
         }
         if (btn == null || !GodotObject.IsInstanceValid(btn))
         {
             return ActionExecutionResult.Fail("Skip reward button unavailable");
         }
+
+        bool isSkip = string.IsNullOrEmpty(binding.OptionId)
+            || string.Equals(binding.OptionId, "SKIP", StringComparison.OrdinalIgnoreCase);
 
         btn.ForceClick();
 
@@ -187,8 +197,22 @@ internal static partial class SpireActionExecutor
             if (!ReferenceEquals(ActiveScreenContext.Instance?.GetCurrentScreen(), prevScreen)
                 || !ReferenceEquals(NOverlayStack.Instance?.Peek(), prevOverlay))
             {
-                LiveFrameCapture.MarkCardRewardSkipped(binding.OwnerReward);
+                if (isSkip)
+                {
+                    LiveFrameCapture.MarkCardRewardSkipped(binding.OwnerReward);
+                }
                 return ActionExecutionResult.Ok(true);
+            }
+            if (!isSkip && prevCardScreen != null)
+            {
+                var curOpts = prevCardScreen._options;
+                if ((curOpts?.Count ?? 0) != prevOptCount
+                    || (curOpts is { Count: > 0 } && !ReferenceEquals(curOpts[0].Card, prevFirstCard))
+                    || !GodotObject.IsInstanceValid(btn)
+                    || !btn.IsEnabled)
+                {
+                    return ActionExecutionResult.Ok(true);
+                }
             }
         }
         return ActionExecutionResult.Ok(false, "Skip reward cards pending");
@@ -305,7 +329,11 @@ internal static partial class SpireActionExecutor
         }
 
         var prevId = eventModel.Id?.Entry;
-        var prevCount = eventModel.CurrentOptions?.Count ?? 0;
+        var prevDescKey = eventModel.Description?.LocEntryKey;
+        var prevOptions = eventModel.CurrentOptions;
+        var prevCount = prevOptions?.Count ?? 0;
+        var prevFirstOpt = prevCount > 0 ? prevOptions![0] : null;
+        var prevFirstKey = prevFirstOpt?.TextKey;
         if (binding.OptionIndex < 0 || binding.OptionIndex >= prevCount)
         {
             return ActionExecutionResult.Fail("Event option index out of range");
@@ -326,7 +354,14 @@ internal static partial class SpireActionExecutor
                 return ActionExecutionResult.Ok(true);
             }
             var cur = sync.GetLocalEvent();
-            if (cur == null || cur.IsFinished || cur.Id?.Entry != prevId || cur.CurrentOptions.Count != prevCount)
+            if (cur == null
+                || cur.IsFinished
+                || cur.Id?.Entry != prevId
+                || cur.Description?.LocEntryKey != prevDescKey
+                || cur.CurrentOptions.Count != prevCount
+                || (prevCount > 0 && cur.CurrentOptions.Count > 0
+                    && (!ReferenceEquals(cur.CurrentOptions[0], prevFirstOpt)
+                        || cur.CurrentOptions[0].TextKey != prevFirstKey)))
             {
                 return ActionExecutionResult.Ok(true);
             }
@@ -377,6 +412,8 @@ internal static partial class SpireActionExecutor
             return ActionExecutionResult.Fail("Treasure relic unavailable");
         }
 
+        var run = RunManager.Instance?.DebugOnlyGetState();
+        var isMultiplayer = run != null && RunManager.Instance?.NetService.Type.IsMultiplayer() == true && run.Players.Count > 1;
         sync.PickRelicLocally(binding.OptionIndex);
 
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(8);
@@ -390,6 +427,14 @@ internal static partial class SpireActionExecutor
             if (ActiveScreenContext.Instance?.GetCurrentScreen() is not NTreasureRoom)
             {
                 return ActionExecutionResult.Ok(true);
+            }
+            if (isMultiplayer)
+            {
+                var local = GetLocalPlayer();
+                if (local != null && sync.GetPlayerVote(local).voteReceived)
+                {
+                    return ActionExecutionResult.Ok(true, "Relic vote cast");
+                }
             }
         }
         return ActionExecutionResult.Ok(false, "Treasure relic pending");
@@ -469,6 +514,11 @@ internal static partial class SpireActionExecutor
         if (!task.Result)
         {
             return ActionExecutionResult.Fail("Purchase rejected");
+        }
+
+        if (!entry.IsStocked || inv.Player.Gold != prevGold)
+        {
+            return ActionExecutionResult.Ok(true);
         }
 
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(4);

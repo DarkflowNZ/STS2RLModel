@@ -25,6 +25,7 @@ internal sealed class SpireNetRuntime
     public static SpireNetRuntime Instance { get; } = new();
 
     private readonly object _gate = new();
+    private readonly SemaphoreSlim _modelLoadGate = new(1, 1);
     private readonly ModeController _modeController = new();
     private readonly List<string> _availableModels = new();
     private readonly AdvisorController _advisorController;
@@ -44,8 +45,14 @@ internal sealed class SpireNetRuntime
     private CancellationTokenSource? _loopCts;
     private Task? _loopTask;
     private long _inferenceGeneration;
+    private long _modelGeneration;
+    private int _savePending;
+    private Task _saveTask = Task.CompletedTask;
     private bool _initialized;
-    private bool _maskRewardRelicBeforeCard;
+    private bool _commitSelect = true;
+    private string _rulesMode = "free";
+    private bool _maskRewardRelicBeforeCard = true;
+    private bool _maskDominatedPotionDiscard;
 
     public SpireNetRuntime()
     {
@@ -59,13 +66,20 @@ internal sealed class SpireNetRuntime
     public bool TurboEnabled => _settings.TurboEnabled;
     public bool ShowHighlights => _settings.ShowHighlights;
     public bool RecordFrames => _settings.RecordFrames;
+    public bool PerfMonitorEnabled => _settings.PerfMonitorEnabled;
     public int RecordedFrames => _recorder?.RecordedCount ?? 0;
+    public long ModelGeneration => Volatile.Read(ref _modelGeneration);
     public int AdvisorDebounceMs => _settings.AdvisorDebounceMs;
     public float AdvisorSecondaryMinProb => _settings.AdvisorSecondaryMinProb;
     public int AdvisorTopK => _settings.AdvisorTopK;
     public int StallThreshold => _settings.StallThreshold;
     public int CoopBotCount => _settings.CoopBotCount;
     public string[] CoopBotCharacters => _settings.CoopBotCharacters.ToArray();
+    internal string GetCoopBotCharacter(int slot)
+    {
+        var chars = _settings.CoopBotCharacters;
+        return slot >= 0 && slot < chars.Length ? chars[slot] : VirtualBotIds.NormalizeCharacterId(null, slot);
+    }
     public MapVoteMode MapVoteMode => _settings.MapVoteMode;
     public bool ShouldRunAdvisorLoop => _modeController.Mode == SpireNetMode.Advisor || (_modeController.Mode == SpireNetMode.AutoPlay && _modeController.IsPaused);
     public AdvisorSnapshot? CurrentAdvisorSnapshot { get; private set; }
@@ -105,6 +119,7 @@ internal sealed class SpireNetRuntime
             "SpireNetMod",
             "settings.json");
         _settings = SettingsStore.Load(_settingsPath);
+        PerfMonitor.Enabled = _settings.PerfMonitorEnabled;
         _stallGuard = new StallGuard(_settings.StallThreshold);
         _modeController.SetMode(_settings.Mode);
         _recorder = new FrameRecorder(
@@ -200,6 +215,7 @@ internal sealed class SpireNetRuntime
         }
 
         DisposeInference();
+        FlushSettingsSave();
         _recorder?.Dispose();
         _recorder = null;
         TurboController.Release();
@@ -258,31 +274,44 @@ internal sealed class SpireNetRuntime
         RaiseChanged();
     }
 
+    public void SetPerfMonitorEnabled(bool enabled)
+    {
+        _settings.PerfMonitorEnabled = enabled;
+        PerfMonitor.Enabled = enabled;
+        SaveSettings();
+        RaiseChanged();
+    }
+
     public void ReloadModels()
     {
-        RefreshAvailableModels();
-        int count;
-        string? first = null;
-        bool hasActive;
-        lock (_gate)
-        {
-            count = _availableModels.Count;
-            if (count > 0)
-            {
-                first = _availableModels[0];
-            }
-            hasActive = !string.IsNullOrWhiteSpace(ActiveManifestPath);
-        }
-
-        if (!hasActive && first != null)
-        {
-            TryLoadModel(first);
-        }
-        else
-        {
-            SetStatus(count > 0 ? $"Found {count} model(s)" : "No model manifest found in models/");
-        }
+        SetStatus("Scanning models...");
         RaiseChanged();
+        _ = Task.Run(() =>
+        {
+            RefreshAvailableModels();
+            int count;
+            string? first = null;
+            bool hasActive;
+            lock (_gate)
+            {
+                count = _availableModels.Count;
+                if (count > 0)
+                {
+                    first = _availableModels[0];
+                }
+                hasActive = !string.IsNullOrWhiteSpace(ActiveManifestPath);
+            }
+
+            if (!hasActive && first != null)
+            {
+                TryLoadModel(first);
+            }
+            else
+            {
+                SetStatus(count > 0 ? $"Found {count} model(s)" : "No model manifest found in models/");
+            }
+            RaiseChanged();
+        });
     }
 
     internal void RecordDecision(
@@ -328,7 +357,7 @@ internal sealed class SpireNetRuntime
             LatencyMs = result?.LatencyMs ?? 0,
             ModelName = ActiveModelName,
             TopK = topK,
-        });
+        }, cloneBuffer: false);
     }
 
     public void SetCoopBotCount(int count)
@@ -385,7 +414,11 @@ internal sealed class SpireNetRuntime
         out InferenceWorker? worker,
         out VocabCatalog? vocab,
         out RemovalRuleTable? removalTable,
-        out bool maskRewardRelicBeforeCard)
+        out bool commitSelect,
+        out string rulesMode,
+        out bool maskRewardRelicBeforeCard,
+        out bool maskDominatedPotionDiscard,
+        out long modelGeneration)
     {
         lock (_gate)
         {
@@ -393,7 +426,11 @@ internal sealed class SpireNetRuntime
             worker = _worker;
             vocab = _vocab;
             removalTable = _removalTable;
+            commitSelect = _commitSelect;
+            rulesMode = _rulesMode;
             maskRewardRelicBeforeCard = _maskRewardRelicBeforeCard;
+            maskDominatedPotionDiscard = _maskDominatedPotionDiscard;
+            modelGeneration = _modelGeneration;
             return tokenizer != null && worker != null && vocab != null;
         }
     }
@@ -494,12 +531,19 @@ internal sealed class SpireNetRuntime
             return;
         }
 
-        if (TryLoadModel(manifestPath))
-        {
-            _settings.ManifestPath = manifestPath;
-            SaveSettings();
-        }
+        string name = Path.GetFileName(manifestPath).Replace(".manifest.json", "", StringComparison.OrdinalIgnoreCase);
+        SetStatus($"Loading {name}...");
         RaiseChanged();
+
+        _ = Task.Run(() =>
+        {
+            if (TryLoadModel(manifestPath))
+            {
+                _settings.ManifestPath = manifestPath;
+                SaveSettings();
+            }
+            RaiseChanged();
+        });
     }
 
     public void RefreshAvailableModels()
@@ -542,6 +586,7 @@ internal sealed class SpireNetRuntime
             return false;
         }
 
+        _modelLoadGate.Wait();
         try
         {
             ModelManifest manifest = ModelManifest.Load(manifestPath);
@@ -551,21 +596,30 @@ internal sealed class SpireNetRuntime
                 _vocab,
                 tokenizer.Layout,
                 expectedCatalogHash: manifest.CatalogHash,
-                intraOpThreads: _settings.IntraOpThreads);
+                intraOpThreads: _settings.IntraOpThreads,
+                preloadedManifest: manifest);
             var worker = new InferenceWorker(backend);
+            bool commitSelect = manifest.Tokenizer.CommitSelect;
+            string rulesMode = string.IsNullOrWhiteSpace(manifest.Tokenizer.RulesMode) ? "free" : manifest.Tokenizer.RulesMode;
+            bool maskRewardRelic = manifest.Tokenizer.MaskRewardRelicBeforeCard;
+            bool maskPotionDiscard = manifest.Tokenizer.MaskDominatedPotionDiscard;
+
             var cycleBan = new CycleBanState(
                 _vocab,
-                commitSelect: true,
+                commitSelect: commitSelect,
                 removal: _removalTable,
-                mode: "free",
-                maskRewardRelicBeforeCard: manifest.Tokenizer.MaskRewardRelicBeforeCard);
+                mode: rulesMode,
+                maskRewardRelicBeforeCard: maskRewardRelic,
+                maskDominatedPotionDiscard: maskPotionDiscard);
             var advisorCycleBan = new CycleBanState(
                 _vocab,
-                commitSelect: true,
+                commitSelect: commitSelect,
                 removal: _removalTable,
-                mode: "free",
-                maskRewardRelicBeforeCard: manifest.Tokenizer.MaskRewardRelicBeforeCard);
+                mode: rulesMode,
+                maskRewardRelicBeforeCard: maskRewardRelic,
+                maskDominatedPotionDiscard: maskPotionDiscard);
 
+            LiveFrameCapture.ConfigureResetFlags(manifest.ResetFlags);
             DisposeInference();
 
             lock (_gate)
@@ -575,7 +629,11 @@ internal sealed class SpireNetRuntime
                 _worker = worker;
                 _cycleBan = cycleBan;
                 _advisorCycleBan = advisorCycleBan;
-                _maskRewardRelicBeforeCard = manifest.Tokenizer.MaskRewardRelicBeforeCard;
+                _commitSelect = commitSelect;
+                _rulesMode = rulesMode;
+                _maskRewardRelicBeforeCard = maskRewardRelic;
+                _maskDominatedPotionDiscard = maskPotionDiscard;
+                Interlocked.Increment(ref _modelGeneration);
                 ActiveManifestPath = manifestPath;
                 ActiveModelName = Path.GetFileName(manifestPath).Replace(".manifest.json", "", StringComparison.OrdinalIgnoreCase);
                 LastError = null;
@@ -593,6 +651,10 @@ internal sealed class SpireNetRuntime
             SetStatus($"Load failed: {ex.Message}");
             Log.Error($"{LogPrefix} Failed to load model {manifestPath}: {ex}");
             return false;
+        }
+        finally
+        {
+            _modelLoadGate.Release();
         }
     }
 
@@ -630,16 +692,19 @@ internal sealed class SpireNetRuntime
 
     private async Task AutoPlayLoopAsync(CancellationToken ct)
     {
+        int nextDelayMs = 120;
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                await Task.Delay(120, ct);
+                await Task.Delay(nextDelayMs, ct);
             }
             catch (OperationCanceledException)
             {
                 return;
             }
+
+            nextDelayMs = 120;
 
             if (!_modeController.CanAutoAct)
             {
@@ -661,32 +726,35 @@ internal sealed class SpireNetRuntime
                 continue;
             }
 
-            if (_settings.TurboEnabled)
-            {
-                try
-                {
-                    await GameThread.InvokeAsync(() =>
-                    {
-                        if (!TurboController.Engaged)
-                        {
-                            TurboController.Engage();
-                        }
-                        else
-                        {
-                            TurboController.CapForMultiplayer();
-                        }
-                    });
-                }
-                catch (Exception ex)
-                {
-                    Log.Warn($"TurboController marshal failed: {ex.GetType().Name}: {ex.Message}");
-                }
-            }
-
+            bool wantTurbo = _settings.TurboEnabled;
             LiveFrameSnapshot? snapshot;
+            long tCap = PerfMonitor.Start();
             try
             {
-                snapshot = await GameThread.InvokeAsync(() => LiveFrameCapture.CaptureFrame());
+                snapshot = await GameThread.InvokeAsync(() =>
+                {
+                    long tInner = PerfMonitor.Start();
+                    try
+                    {
+                        if (wantTurbo)
+                        {
+                            if (!TurboController.Engaged)
+                            {
+                                TurboController.Engage();
+                            }
+                            else
+                            {
+                                TurboController.CapForMultiplayer();
+                            }
+                        }
+                        return LiveFrameCapture.CaptureFrame();
+                    }
+                    finally
+                    {
+                        PerfMonitor.Record("auto.cap.gt", PerfMonitor.ElapsedMs(tInner), 20.0);
+                    }
+                });
+                PerfMonitor.Record("auto.cap.wait", PerfMonitor.ElapsedMs(tCap), 80.0);
             }
             catch (Exception ex)
             {
@@ -706,13 +774,15 @@ internal sealed class SpireNetRuntime
             SpireSample sample;
             int[] banned;
             string stateKeyHex;
+            long tTok = PerfMonitor.Start();
             try
             {
                 frame = ObsFrame.Parse(snapshot.FrameBytes);
                 sample = tokenizer.Encode(frame);
                 cycleBan.Observe(frame, sample);
                 banned = cycleBan.ActiveBans;
-                stateKeyHex = CycleBanState.ComputeStateKeyHex(sample);
+                stateKeyHex = cycleBan.LastStateKeyHex ?? CycleBanState.ComputeStateKeyHex(sample);
+                PerfMonitor.Record("auto.tok", PerfMonitor.ElapsedMs(tTok), 25.0);
             }
             catch (Exception ex)
             {
@@ -737,6 +807,10 @@ internal sealed class SpireNetRuntime
                 CollatedBatch batch = tokenizer.Collate(sample);
                 long gen = Interlocked.Increment(ref _inferenceGeneration);
                 result = await InferAsync(worker, gen, batch, sample.NActions, banned, _settings.Temperature, _settings.AdvisorTopK, ct);
+                if (result != null)
+                {
+                    PerfMonitor.Record("auto.infer", result.LatencyMs, 150.0);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -799,6 +873,7 @@ internal sealed class SpireNetRuntime
             }
 
             ActionExecutionResult exec;
+            long tExec = PerfMonitor.Start();
             try
             {
                 exec = await GameThread.InvokeAsync(() => SpireActionExecutor.ExecuteAsync(binding));
@@ -807,6 +882,7 @@ internal sealed class SpireNetRuntime
             {
                 exec = ActionExecutionResult.Fail(ex.Message);
             }
+            PerfMonitor.Record("auto.exec", PerfMonitor.ElapsedMs(tExec), 500.0);
 
             if (exec.Success)
             {
@@ -814,6 +890,10 @@ internal sealed class SpireNetRuntime
                 _stallGuard.RecordSuccess();
                 LastError = null;
                 SetStatus(exec.Stable ? $"Done: {binding.Label}" : $"Pending: {binding.Label}");
+                if (exec.Stable)
+                {
+                    nextDelayMs = wantTurbo ? 20 : 40;
+                }
             }
             else
             {
@@ -865,7 +945,8 @@ internal sealed class SpireNetRuntime
                 }
             },
             temperature,
-            topK);
+            topK,
+            sourceKey: "autoplay");
         return await tcs.Task.ConfigureAwait(false);
     }
 
@@ -888,14 +969,63 @@ internal sealed class SpireNetRuntime
 
     private void SaveSettings()
     {
+        if (string.IsNullOrWhiteSpace(_settingsPath))
+        {
+            return;
+        }
+        if (Interlocked.Exchange(ref _savePending, 1) != 0)
+        {
+            return;
+        }
+        _saveTask = Task.Run(() =>
+        {
+            while (Interlocked.Exchange(ref _savePending, 0) != 0)
+            {
+                try
+                {
+                    var snapshot = SnapshotSettings();
+                    SettingsStore.Save(_settingsPath, snapshot);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"{LogPrefix} Save settings failed: {ex.Message}");
+                }
+            }
+        });
+    }
+
+    private void FlushSettingsSave()
+    {
         try
         {
-            SettingsStore.Save(_settingsPath, _settings);
+            _saveTask.Wait(1500);
         }
         catch (Exception ex)
         {
-            Log.Warn($"{LogPrefix} Save settings failed: {ex.Message}");
+            Log.Warn($"{LogPrefix} Settings flush failed: {ex.Message}");
         }
+    }
+
+    private ModSettings SnapshotSettings()
+    {
+        return new ModSettings
+        {
+            Mode = _settings.Mode,
+            ManifestPath = _settings.ManifestPath,
+            Temperature = _settings.Temperature,
+            IntraOpThreads = _settings.IntraOpThreads,
+            TurboEnabled = _settings.TurboEnabled,
+            AdvisorTopK = _settings.AdvisorTopK,
+            MapVoteMode = _settings.MapVoteMode,
+            RecordFrames = _settings.RecordFrames,
+            PerfMonitorEnabled = _settings.PerfMonitorEnabled,
+            StallThreshold = _settings.StallThreshold,
+            ShowHighlights = _settings.ShowHighlights,
+            AdvisorDebounceMs = _settings.AdvisorDebounceMs,
+            AdvisorSecondaryMinProb = _settings.AdvisorSecondaryMinProb,
+            CoopBotCount = _settings.CoopBotCount,
+            CoopBotCharacters = _settings.CoopBotCharacters.ToArray(),
+        };
     }
 
     private void SetStatus(string text)

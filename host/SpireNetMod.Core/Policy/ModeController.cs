@@ -9,18 +9,21 @@ public enum SpireNetMode
 
 public sealed class ModeController
 {
-    public SpireNetMode Mode { get; private set; } = SpireNetMode.Off;
-    public bool IsPaused { get; private set; }
+    private volatile int _mode = (int)SpireNetMode.Off;
+    private volatile bool _isPaused;
+
+    public SpireNetMode Mode => (SpireNetMode)_mode;
+    public bool IsPaused => _isPaused;
 
     public bool CanAdvise => Mode == SpireNetMode.Advisor || Mode == SpireNetMode.AutoPlay;
-    public bool CanAutoAct => Mode == SpireNetMode.AutoPlay && !IsPaused;
+    public bool CanAutoAct => Mode == SpireNetMode.AutoPlay && !_isPaused;
 
     public void SetMode(SpireNetMode mode)
     {
-        Mode = mode;
+        _mode = (int)mode;
         if (mode != SpireNetMode.AutoPlay)
         {
-            IsPaused = false;
+            _isPaused = false;
         }
     }
 
@@ -28,17 +31,17 @@ public sealed class ModeController
     {
         if (Mode == SpireNetMode.AutoPlay)
         {
-            IsPaused = !IsPaused;
+            _isPaused = !_isPaused;
         }
     }
 
     public void Pause()
     {
-        IsPaused = true;
+        _isPaused = true;
     }
 
     public void Resume()
     {
-        IsPaused = false;
+        _isPaused = false;
     }
 }

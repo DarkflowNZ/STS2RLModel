@@ -11,6 +11,7 @@ using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using SpireHost.Driver;
+using SpireHost.Driver.Combat;
 using SpireHost.Obs.Encoding;
 
 namespace SpireNetMod.Capture;
@@ -39,7 +40,7 @@ internal static partial class LiveFrameCapture
                 return null;
             }
             SyncRunContextState(ctx, run, seat, mapOpen: false, inCombat: true);
-            return CaptureCombat(encoder, ctx, cm, rm, run, player, seat);
+            return CaptureCombat(encoder, ctx, cm, rm, run, player, seat, resolveUiNodes: false);
         }
 
         var rewardSnap = TryCaptureRemoteRewards(encoder, ctx, rm, run, player, seat);
@@ -427,6 +428,168 @@ internal static partial class LiveFrameCapture
         return ordered == null ? null : EncodeAndValidate(encoder, decision, ordered, player, seat);
     }
 
+    internal static LiveFrameSnapshot? CaptureRemoteCardSelectFrame(
+        RunState run,
+        Player player,
+        int seat,
+        SelectionPrompt prompt,
+        IReadOnlyList<CardModel> raw,
+        IReadOnlyList<CardModel> picked)
+    {
+        if (raw.Count == 0 || seat < 0 || seat >= run.Players.Count)
+        {
+            return null;
+        }
+
+        var encoder = EnsureEncoder();
+        var ctx = EnsureRunContext(run);
+        var cm = CombatManager.Instance;
+        bool inCombat = cm != null && cm.IsInProgress && run.CurrentRoom is CombatRoom;
+        SyncRunContextState(ctx, run, seat, mapOpen: false, inCombat: inCombat);
+
+        int effMin = Math.Clamp(prompt.ExpectMin, 0, raw.Count);
+        int effMax = Math.Clamp(Math.Max(effMin, prompt.ExpectMax), 0, raw.Count);
+        bool isDeckKind = prompt.Kind is CardSelectKind.DeckUpgrade
+            or CardSelectKind.DeckTransform
+            or CardSelectKind.DeckEnchant
+            or CardSelectKind.DeckRemoval
+            or CardSelectKind.DeckGeneric;
+        bool cancelable = isDeckKind && prompt.HasPrefs && prompt.Prefs.Cancelable;
+        bool canSkip = prompt.Kind == CardSelectKind.ChooseACard ? prompt.CanSkip : (effMin == 0 && !cancelable);
+        bool requireConfirm = prompt.HasPrefs && prompt.Prefs.RequireManualConfirmation;
+
+        string promptTable = prompt.HasPrefs ? (prompt.Prefs.Prompt?.LocTable ?? "") : "";
+        string promptKey = prompt.HasPrefs ? (prompt.Prefs.Prompt?.LocEntryKey ?? "") : "";
+        if (promptKey.Length == 0)
+        {
+            if (prompt.Kind == CardSelectKind.ChooseACard)
+            {
+                promptTable = "gameplay_ui";
+                promptKey = "CHOOSE_CARD_HEADER";
+            }
+            else if (prompt.Kind == CardSelectKind.HandUpgrade)
+            {
+                promptTable = "gameplay_ui";
+                promptKey = "CHOOSE_CARD_UPGRADE_HEADER";
+            }
+        }
+
+        var pickedSet = new HashSet<CardModel>(ReferenceEqualityComparer.Instance);
+        for (int i = 0; i < picked.Count; i++)
+        {
+            pickedSet.Add(picked[i]);
+        }
+
+        var selCtx = new CardSelectContext
+        {
+            Kind = prompt.Kind,
+            Entry = prompt.Entry,
+            Player = player,
+            Options = raw,
+            Pile = prompt.PileType,
+            MinSelect = effMin,
+            MaxSelect = effMax,
+            Cancelable = cancelable,
+            CanSkip = canSkip,
+            RequireManualConfirmation = requireConfirm,
+            Prefs = prompt.HasPrefs ? prompt.Prefs : null,
+            InCombat = inCombat,
+            RawMin = prompt.ExpectMin,
+            RawMax = prompt.ExpectMax,
+            InstanceCount = raw.Count,
+            OptionPicked = new int[raw.Count],
+            PromptTable = promptTable,
+            PromptKey = promptKey,
+            SourceModel = prompt.SourceModel,
+            Enchantment = prompt.Enchantment,
+            EnchantmentAmount = prompt.EnchantmentAmount,
+            CardToTransformation = prompt.CardToTransformation,
+        };
+
+        for (int i = 0; i < raw.Count; i++)
+        {
+            if (pickedSet.Contains(raw[i]))
+            {
+                selCtx.Picked.Add(raw[i]);
+                selCtx.PickedOrdinals.Add(i);
+                selCtx.OptionPicked[i] = 1;
+            }
+        }
+
+        var decision = new Decision(
+            DecisionKind.CardSelect,
+            source: null,
+            actingSeat: seat,
+            subKind: (int)prompt.Kind,
+            context: selCtx)
+        {
+            Episode = ctx,
+        };
+
+        var bindingByKey = new Dictionary<(Verb, int), LiveActionBinding>();
+        if (picked.Count < effMax)
+        {
+            for (int i = 0; i < raw.Count; i++)
+            {
+                if (pickedSet.Contains(raw[i]))
+                {
+                    continue;
+                }
+                decision.Add(Verb.SelectCard, seat, GameRef.OfCard(raw[i], i));
+                bindingByKey[(Verb.SelectCard, i)] = new LiveActionBinding
+                {
+                    Kind = SpireActionKind.SelectDeckCard,
+                    Seat = seat,
+                    Label = $"Select {raw[i].Id.Entry}",
+                    OptionIndex = i,
+                    Card = raw[i],
+                };
+            }
+        }
+
+        if (picked.Count >= effMin && (picked.Count > 0 || (effMin == 0 && !canSkip && !cancelable)))
+        {
+            decision.Add(Verb.ConfirmSelection, seat);
+            bindingByKey[(Verb.ConfirmSelection, -1)] = new LiveActionBinding
+            {
+                Kind = SpireActionKind.ConfirmSelection,
+                Seat = seat,
+                Label = "Confirm",
+            };
+        }
+
+        if (picked.Count == 0 && canSkip)
+        {
+            decision.Add(Verb.Skip, seat);
+            bindingByKey[(Verb.Skip, -1)] = new LiveActionBinding
+            {
+                Kind = SpireActionKind.SkipCardSelection,
+                Seat = seat,
+                Label = "Skip",
+            };
+        }
+
+        if (cancelable)
+        {
+            decision.Add(Verb.Cancel, seat);
+            bindingByKey[(Verb.Cancel, -1)] = new LiveActionBinding
+            {
+                Kind = SpireActionKind.SkipCardSelection,
+                Seat = seat,
+                Label = "Cancel",
+            };
+        }
+
+        if (decision.Actions.Count == 0)
+        {
+            return null;
+        }
+
+        decision.SealForTest(allowAbandon: false);
+        var ordered = OrderBindings(decision, bindingByKey);
+        return ordered == null ? null : EncodeAndValidate(encoder, decision, ordered, player, seat);
+    }
+
     private static LiveFrameSnapshot? TryCaptureRemoteMap(
         ObsEncoder encoder,
         RunContext ctx,
@@ -447,49 +610,10 @@ internal static partial class LiveFrameCapture
             return null;
         }
 
-        var travelable = new List<MapPoint>(8);
-        var seen = new HashSet<MapPoint>();
-
-        var mapScreen = NMapScreen.Instance;
-        if (mapScreen != null && GodotObject.IsInstanceValid(mapScreen) && mapScreen.IsTravelEnabled && !mapScreen.IsTraveling)
+        var travelable = new List<MapPoint>(allowedPoints.Count);
+        foreach (var pt in allowedPoints)
         {
-            var stack = new Stack<Node>();
-            stack.Push(mapScreen);
-            while (stack.Count > 0)
-            {
-                var cur = stack.Pop();
-                if (cur is NMapPoint node
-                    && GodotObject.IsInstanceValid(node)
-                    && node.IsEnabled
-                    && node.IsTravelable
-                    && node.Point != null
-                    && allowedPoints.Contains(node.Point))
-                {
-                    if (seen.Add(node.Point))
-                    {
-                        travelable.Add(node.Point);
-                    }
-                }
-                int count = cur.GetChildCount();
-                for (int c = 0; c < count; c++)
-                {
-                    var child = cur.GetChild(c);
-                    if (child != null)
-                    {
-                        stack.Push(child);
-                    }
-                }
-            }
-        }
-        else
-        {
-            foreach (var pt in allowedPoints)
-            {
-                if (seen.Add(pt))
-                {
-                    travelable.Add(pt);
-                }
-            }
+            travelable.Add(pt);
         }
 
         if (travelable.Count == 0)

@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -68,14 +69,39 @@ internal static partial class LiveFrameCapture
             return null;
         }
 
+        var payloadSpan = encoder.Payload;
+        ulong payloadHash = ComputePayloadHash(payloadSpan);
+        _lastPayloadHash = payloadHash;
+        if (_skipPayloadHash.HasValue && payloadHash == _skipPayloadHash.Value)
+        {
+            _lastEncodeSkipped = true;
+            return null;
+        }
+
         return new LiveFrameSnapshot
         {
-            FrameBytes = encoder.Payload.ToArray(),
+            FrameBytes = payloadSpan.ToArray(),
             Bindings = bindings,
             Character = player.Character?.Id.Entry ?? "IRONCLAD",
             Seat = seat,
             Kind = decision.Kind,
         };
+    }
+
+    private static ulong ComputePayloadHash(ReadOnlySpan<byte> payload)
+    {
+        ulong h = 14695981039346656037UL;
+        int len = payload.Length;
+        for (int i = 0; i < len; i++)
+        {
+            if ((i >= 24 && i < 28) || (i >= 56 && i < 60))
+            {
+                continue;
+            }
+            h ^= payload[i];
+            h *= 1099511628211UL;
+        }
+        return h == 0 ? 1UL : h;
     }
 
     private static LiveFrameSnapshot? CaptureOverlay(
@@ -223,15 +249,6 @@ internal static partial class LiveFrameCapture
         }
 
         var alts = screen._extraOptions ?? Array.Empty<CardRewardAlternative>();
-        var skipAltIdx = -1;
-        for (var k = 0; k < alts.Count; k++)
-        {
-            if (string.Equals(alts[k].OptionId, "SKIP", StringComparison.OrdinalIgnoreCase))
-            {
-                skipAltIdx = k;
-                break;
-            }
-        }
 
         CardReward? cardReward = null;
         var parent = screen.GetParent();
@@ -306,22 +323,76 @@ internal static partial class LiveFrameCapture
             };
         }
 
-        if (skipAltIdx >= 0 && cardReward.CanSkip)
+        if (alts.Count > 0)
         {
-            var altButtons = FindDescendants<NCardRewardAlternativeButton>(screen)
+            Node searchRoot = screen._rewardAlternativesContainer != null
+                && GodotObject.IsInstanceValid(screen._rewardAlternativesContainer)
+                ? screen._rewardAlternativesContainer
+                : screen;
+            var altButtons = FindDescendants<NCardRewardAlternativeButton>(searchRoot)
                 .Where(b => GodotObject.IsInstanceValid(b) && b.IsVisibleInTree() && b.IsEnabled)
                 .ToArray();
             if (altButtons.Length > 0)
             {
-                decision.Add(Verb.ChooseOption, seat, GameRef.OfCardRewardAlt(alts[skipAltIdx], skipAltIdx));
-                bindingByKey[(Verb.ChooseOption, skipAltIdx)] = new LiveActionBinding
+                Span<bool> usedButtons = altButtons.Length <= 16
+                    ? stackalloc bool[altButtons.Length]
+                    : new bool[altButtons.Length];
+                for (var k = 0; k < alts.Count; k++)
                 {
-                    Kind = SpireActionKind.SkipRewardCards,
-                    Seat = seat,
-                    Label = "Skip Cards",
-                    OwnerReward = cardReward,
-                    UiNode = altButtons[0],
-                };
+                    var alt = alts[k];
+                    bool isSkip = string.Equals(alt.OptionId, "SKIP", StringComparison.OrdinalIgnoreCase);
+                    bool isReroll = string.Equals(alt.OptionId, "REROLL", StringComparison.OrdinalIgnoreCase);
+                    if ((isSkip && !cardReward.CanSkip) || (isReroll && !cardReward.CanReroll))
+                    {
+                        continue;
+                    }
+
+                    int matchedIdx = -1;
+                    string? altTitle = null;
+                    try
+                    {
+                        altTitle = alt.Title?.GetFormattedText();
+                    }
+                    catch
+                    {
+                    }
+                    if (!string.IsNullOrEmpty(altTitle))
+                    {
+                        for (int b = 0; b < altButtons.Length; b++)
+                        {
+                            if (!usedButtons[b] && string.Equals(altButtons[b]._optionName, altTitle, StringComparison.Ordinal))
+                            {
+                                matchedIdx = b;
+                                break;
+                            }
+                        }
+                    }
+                    if (matchedIdx < 0 && altButtons.Length == alts.Count && !usedButtons[k])
+                    {
+                        matchedIdx = k;
+                    }
+                    if (matchedIdx < 0 && isSkip && altButtons.Length == 1 && !usedButtons[0])
+                    {
+                        matchedIdx = 0;
+                    }
+                    if (matchedIdx < 0)
+                    {
+                        continue;
+                    }
+
+                    usedButtons[matchedIdx] = true;
+                    decision.Add(Verb.ChooseOption, seat, GameRef.OfCardRewardAlt(alt, k));
+                    bindingByKey[(Verb.ChooseOption, k)] = new LiveActionBinding
+                    {
+                        Kind = SpireActionKind.SkipRewardCards,
+                        Seat = seat,
+                        Label = isSkip ? "Skip Cards" : $"Alt {alt.OptionId}",
+                        OptionIndex = k,
+                        OptionId = alt.OptionId,
+                        OwnerReward = cardReward,
+                        UiNode = altButtons[matchedIdx],
+                    };
+                }
             }
         }
 
@@ -385,7 +456,12 @@ internal static partial class LiveFrameCapture
             PromptKey = "CHOOSE_CARD_HEADER",
         };
 
-        var decision = new Decision(DecisionKind.CardSelect, source: null, actingSeat: seat, context: selCtx)
+        var decision = new Decision(
+            DecisionKind.CardSelect,
+            source: null,
+            actingSeat: seat,
+            subKind: (int)CardSelectKind.ChooseACard,
+            context: selCtx)
         {
             Episode = ctx,
         };
@@ -661,6 +737,10 @@ internal static partial class LiveFrameCapture
 
         if (relics != null && relics.Count > 0 && (!canProceed || run.Players.Count == 1))
         {
+            if (run.Players.Count > 1 && sync != null && sync.GetPlayerVote(player).voteReceived)
+            {
+                return null;
+            }
             var relicCtx = new TreasureContext
             {
                 Room = treasureRoomModel,
@@ -668,11 +748,12 @@ internal static partial class LiveFrameCapture
                 GoldGained = 0,
                 Finished = false,
             };
-            if (run.Players.Count > 1)
+            if (run.Players.Count > 1 && sync != null)
             {
                 for (var s = 0; s < run.Players.Count; s++)
                 {
-                    relicCtx.SeatVotes.Add(-1);
+                    var vote = sync.GetPlayerVote(run.Players[s]);
+                    relicCtx.SeatVotes.Add(vote.voteReceived && vote.index.HasValue ? vote.index.Value : -1);
                 }
             }
 
@@ -856,36 +937,43 @@ internal static partial class LiveFrameCapture
             Episode = ctx,
         };
 
-        var cards = inv.CharacterCardEntries.Concat(inv.ColorlessCardEntries).ToList();
-        var relics = inv.RelicEntries.ToList();
-        var potions = inv.PotionEntries.ToList();
-        var allEntries = inv.AllEntries.ToList();
-        var slots = FindDescendants<NMerchantSlot>(screen)
-            .Where(GodotObject.IsInstanceValid)
-            .ToArray();
+        var slotByEntry = new Dictionary<MerchantEntry, NMerchantSlot>(ReferenceEqualityComparer.Instance);
+        foreach (var slot in FindDescendants<NMerchantSlot>(screen))
+        {
+            if (GodotObject.IsInstanceValid(slot) && slot.Entry != null)
+            {
+                slotByEntry.TryAdd(slot.Entry, slot);
+            }
+        }
 
         var bindingByKey = new Dictionary<(Verb, int), LiveActionBinding>();
-        for (var i = 0; i < allEntries.Count; i++)
+        int entryIndex = 0;
+        int cardIdx = 0;
+        int relicIdx = 0;
+        int potionIdx = 0;
+        foreach (var entry in inv.AllEntries)
         {
-            var entry = allEntries[i];
+            int i = entryIndex++;
+            int curCardIdx = entry is MerchantCardEntry ? cardIdx++ : -1;
+            int curRelicIdx = entry is MerchantRelicEntry ? relicIdx++ : -1;
+            int curPotionIdx = entry is MerchantPotionEntry ? potionIdx++ : -1;
+
             if (!entry.IsStocked || !entry.EnoughGold)
             {
                 continue;
             }
 
-            var slotNode = slots.FirstOrDefault(s => ReferenceEquals(s.Entry, entry));
+            slotByEntry.TryGetValue(entry, out var slotNode);
 
             if (entry is MerchantCardEntry ce && ce.CreationResult?.Card != null)
             {
-                var cardIdx = cards.FindIndex(x => ReferenceEquals(x, ce));
-                if (cardIdx < 0) continue;
                 decision.Add(Verb.ChooseOption, seat, GameRef.OfShopEntry(entry, i));
                 bindingByKey[(Verb.ChooseOption, i)] = new LiveActionBinding
                 {
                     Kind = SpireActionKind.BuyCard,
                     Seat = seat,
                     Label = $"Buy {ce.CreationResult.Card.Id.Entry} ({entry.Cost}g)",
-                    OptionIndex = cardIdx,
+                    OptionIndex = curCardIdx,
                     Card = ce.CreationResult.Card,
                     ShopEntry = entry,
                     UiNode = slotNode,
@@ -893,30 +981,26 @@ internal static partial class LiveFrameCapture
             }
             else if (entry is MerchantRelicEntry re && re.Model != null)
             {
-                var relicIdx = relics.FindIndex(x => ReferenceEquals(x, re));
-                if (relicIdx < 0) continue;
                 decision.Add(Verb.ChooseOption, seat, GameRef.OfShopEntry(entry, i));
                 bindingByKey[(Verb.ChooseOption, i)] = new LiveActionBinding
                 {
                     Kind = SpireActionKind.BuyRelic,
                     Seat = seat,
                     Label = $"Buy {re.Model.Id.Entry} ({entry.Cost}g)",
-                    OptionIndex = relicIdx,
+                    OptionIndex = curRelicIdx,
                     ShopEntry = entry,
                     UiNode = slotNode,
                 };
             }
             else if (entry is MerchantPotionEntry pe && pe.Model != null && player.HasOpenPotionSlots)
             {
-                var potionIdx = potions.FindIndex(x => ReferenceEquals(x, pe));
-                if (potionIdx < 0) continue;
                 decision.Add(Verb.ChooseOption, seat, GameRef.OfShopEntry(entry, i));
                 bindingByKey[(Verb.ChooseOption, i)] = new LiveActionBinding
                 {
                     Kind = SpireActionKind.BuyPotion,
                     Seat = seat,
                     Label = $"Buy {pe.Model.Id.Entry} ({entry.Cost}g)",
-                    OptionIndex = potionIdx,
+                    OptionIndex = curPotionIdx,
                     ShopEntry = entry,
                     UiNode = slotNode,
                 };
@@ -992,20 +1076,46 @@ internal static partial class LiveFrameCapture
         var maxSelect = prefs?.MaxSelect ?? 1;
         var requireConfirm = prefs?.RequireManualConfirmation ?? false;
         var cancelable = prefs?.Cancelable ?? false;
+        var promptTable = prefs?.Prompt?.LocTable ?? "";
+        var promptKey = prefs?.Prompt?.LocEntryKey ?? "";
+        var isRemovePrompt = string.Equals(promptKey, "TO_REMOVE", StringComparison.OrdinalIgnoreCase);
 
-        var kind = screen switch
+        (CardSelectKind kind, CardSelectEntry entryKind, PileType? pile) = screen switch
         {
-            NDeckUpgradeSelectScreen => CardSelectKind.DeckUpgrade,
-            NDeckTransformSelectScreen => CardSelectKind.DeckTransform,
-            NDeckEnchantSelectScreen => CardSelectKind.DeckEnchant,
-            _ => CardSelectKind.SimpleGrid,
+            NDeckUpgradeSelectScreen => (CardSelectKind.DeckUpgrade, CardSelectEntry.DeckForUpgrade, (PileType?)PileType.Deck),
+            NDeckTransformSelectScreen => (CardSelectKind.DeckTransform, CardSelectEntry.DeckForTransformation, (PileType?)PileType.Deck),
+            NDeckEnchantSelectScreen => (CardSelectKind.DeckEnchant, CardSelectEntry.DeckForEnchantment, (PileType?)PileType.Deck),
+            NDeckCardSelectScreen => (
+                isRemovePrompt ? CardSelectKind.DeckRemoval : CardSelectKind.DeckGeneric,
+                isRemovePrompt ? CardSelectEntry.DeckForRemoval : CardSelectEntry.DeckGeneric,
+                (PileType?)PileType.Deck),
+            _ when string.Equals(screen.GetType().Name, "NCombatPileCardSelectScreen", StringComparison.Ordinal) => (
+                CardSelectKind.CombatPile,
+                CardSelectEntry.CombatPile,
+                GetPrivateField<CardPile>(screen, "_pile")?.Type),
+            _ => (
+                isRemovePrompt ? CardSelectKind.DeckRemoval : CardSelectKind.SimpleGrid,
+                isRemovePrompt ? CardSelectEntry.DeckForRemoval : CardSelectEntry.SimpleGrid,
+                isRemovePrompt ? (PileType?)PileType.Deck : null),
         };
+
+        var enchantment = screen is NDeckEnchantSelectScreen
+            ? GetPrivateField<EnchantmentModel>(screen, "_enchantment")
+            : null;
+        var enchantmentAmount = screen is NDeckEnchantSelectScreen
+            ? GetPrivateIntField(screen, "_amount", 1)
+            : 0;
+        var cardToTransform = screen is NDeckTransformSelectScreen
+            ? GetPrivateField<Func<CardModel, CardTransformation>>(screen, "_cardToTransformation")
+            : null;
 
         var selCtx = new CardSelectContext
         {
             Kind = kind,
+            Entry = entryKind,
             Player = player,
             Options = cards,
+            Pile = pile,
             MinSelect = minSelect,
             MaxSelect = maxSelect,
             Cancelable = cancelable,
@@ -1017,6 +1127,11 @@ internal static partial class LiveFrameCapture
             RawMax = maxSelect,
             InstanceCount = cards.Count,
             OptionPicked = new int[cards.Count],
+            PromptTable = promptTable,
+            PromptKey = promptKey,
+            Enchantment = enchantment,
+            EnchantmentAmount = enchantmentAmount,
+            CardToTransformation = cardToTransform,
         };
 
         for (var i = 0; i < cards.Count; i++)
@@ -1029,7 +1144,12 @@ internal static partial class LiveFrameCapture
             }
         }
 
-        var decision = new Decision(DecisionKind.CardSelect, source: null, actingSeat: seat, context: selCtx)
+        var decision = new Decision(
+            DecisionKind.CardSelect,
+            source: null,
+            actingSeat: seat,
+            subKind: (int)kind,
+            context: selCtx)
         {
             Episode = ctx,
         };
@@ -1216,7 +1336,12 @@ internal static partial class LiveFrameCapture
             }
         }
 
-        var decision = new Decision(DecisionKind.CardSelect, source: null, actingSeat: seat, context: selCtx)
+        var decision = new Decision(
+            DecisionKind.CardSelect,
+            source: null,
+            actingSeat: seat,
+            subKind: (int)kind,
+            context: selCtx)
         {
             Episode = ctx,
         };
@@ -1323,19 +1448,35 @@ internal static partial class LiveFrameCapture
         return null;
     }
 
+    private static readonly ConcurrentDictionary<(Type, string), FieldInfo?> CachedFields = new();
+
+    private static FieldInfo? ResolveField(Type rootType, string fieldName)
+    {
+        return CachedFields.GetOrAdd((rootType, fieldName), static key =>
+        {
+            for (var type = key.Item1; type != null; type = type.BaseType)
+            {
+                var field = type.GetField(
+                    key.Item2,
+                    BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                if (field != null)
+                {
+                    return field;
+                }
+            }
+            return null;
+        });
+    }
+
     private static T? GetPrivateField<T>(object instance, string fieldName) where T : class
     {
-        for (var type = instance.GetType(); type != null; type = type.BaseType)
-        {
-            var field = type.GetField(
-                fieldName,
-                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            if (field != null)
-            {
-                return field.GetValue(instance) as T;
-            }
-        }
-        return null;
+        return ResolveField(instance.GetType(), fieldName)?.GetValue(instance) as T;
+    }
+
+    private static int GetPrivateIntField(object instance, string fieldName, int fallback)
+    {
+        var value = ResolveField(instance.GetType(), fieldName)?.GetValue(instance);
+        return value is int i ? i : fallback;
     }
 
     private static IEnumerable<T> FindDescendants<T>(Node root) where T : Node

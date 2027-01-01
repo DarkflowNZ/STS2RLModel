@@ -210,4 +210,51 @@ public sealed class FrameRecorderTests
             }
         }
     }
+
+    [Fact]
+    public void EnabledRecorder_TracksDropsOnOverflowAndSupportsNoCloneEnqueue()
+    {
+        string root = CreateTempDir();
+        string? sessionDir;
+
+        try
+        {
+            const int total = 400;
+            int recorded;
+            int dropped;
+            using (var recorder = new FrameRecorder(root, maxFramesPerFile: 1000, queueCapacity: 1) { Enabled = true })
+            {
+                for (int i = 0; i < total; i++)
+                {
+                    bool accepted = recorder.TryEnqueue(new RecordedFrameEntry
+                    {
+                        Source = "autoplay",
+                        Seat = 0,
+                        DecisionKind = "Combat",
+                        FrameBytes = new byte[] { (byte)(i & 0xFF), 1, 2, 3 },
+                        ChosenAction = i,
+                        ChosenLabel = "Strike",
+                        ModelName = "test",
+                    }, cloneBuffer: false);
+                    Assert.True(accepted);
+                }
+                recorder.Dispose();
+                recorded = recorder.RecordedCount;
+                dropped = recorder.DroppedCount;
+                sessionDir = recorder.CurrentSessionDir;
+            }
+
+            Assert.Equal(total, recorded + dropped);
+            Assert.True(recorded > 0);
+            Assert.NotNull(sessionDir);
+            Assert.Equal(recorded, FrameRecorder.ReadBinaryFrames(Path.Combine(sessionDir!, "frames_000.bin")).Count);
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, true);
+            }
+        }
+    }
 }

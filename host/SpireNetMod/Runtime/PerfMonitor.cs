@@ -26,6 +26,8 @@ internal static class PerfMonitor
     private static int _lastGc1 = GC.CollectionCount(1);
     private static int _lastGc2 = GC.CollectionCount(2);
 
+    public static volatile bool Enabled = true;
+
     public static long Start() => Stopwatch.GetTimestamp();
 
     public static double ElapsedMs(long startTimestamp) =>
@@ -36,6 +38,11 @@ internal static class PerfMonitor
         if (ms >= warnThresholdMs)
         {
             Log.Warn($"{LogPrefix} Slow {name}: {ms:0.0}ms");
+        }
+
+        if (!Enabled)
+        {
+            return;
         }
 
         string? summary = null;

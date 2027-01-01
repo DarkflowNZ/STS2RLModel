@@ -32,6 +32,14 @@ internal sealed class SpireNetHud
     private CheckBox? _turboCheck;
     private CheckBox? _highlightsCheck;
     private CheckBox? _recordCheck;
+    private CheckBox? _perfCheck;
+    private StyleBoxFlat? _modeActiveBox;
+    private StyleBoxFlat? _modeInactiveBox;
+    private SpireNetMode? _renderedMode;
+    private int _renderedCoopCount = -1;
+    private MapVoteMode? _renderedMapVote;
+    private string[] _renderedCoopChars = Array.Empty<string>();
+    private string _renderedActiveManifest = "";
     private OptionButton? _modelSelect;
     private Button? _reloadModelsBtn;
     private string[] _renderedModels = Array.Empty<string>();
@@ -133,6 +141,14 @@ internal sealed class SpireNetHud
             _tree.ProcessFrame += OnProcessFrame;
         }
 
+        _modeActiveBox = MakeBox(Accent, Accent, 1, 4, 3);
+        _modeInactiveBox = MakeBox(BgHeader, EdgeColor, 1, 4, 3);
+        _renderedMode = null;
+        _renderedCoopCount = -1;
+        _renderedMapVote = null;
+        _renderedCoopChars = Array.Empty<string>();
+        _renderedActiveManifest = "";
+
         _layer = new CanvasLayer
         {
             Name = "SpireNetHudLayer",
@@ -204,7 +220,7 @@ internal sealed class SpireNetHud
         ctrlRow.AddChild(_btnPause);
 
         var toggleRow = new HBoxContainer();
-        toggleRow.AddThemeConstantOverride("separation", 12);
+        toggleRow.AddThemeConstantOverride("separation", 8);
         root.AddChild(toggleRow);
 
         _turboCheck = new CheckBox
@@ -216,18 +232,27 @@ internal sealed class SpireNetHud
 
         _highlightsCheck = new CheckBox
         {
-            Text = "Highlights",
+            Text = "HL",
+            TooltipText = "Show Advisor highlights",
         };
         _highlightsCheck.Toggled += pressed => SpireNetRuntime.Instance.SetShowHighlights(pressed);
         toggleRow.AddChild(_highlightsCheck);
 
         _recordCheck = new CheckBox
         {
-            Text = "Record",
+            Text = "Rec",
             TooltipText = "Record frames to %AppData%/SpireNetMod/recordings",
         };
         _recordCheck.Toggled += pressed => SpireNetRuntime.Instance.SetRecordFrames(pressed);
         toggleRow.AddChild(_recordCheck);
+
+        _perfCheck = new CheckBox
+        {
+            Text = "Perf",
+            TooltipText = "Log 5s PerfMonitor summary stats",
+        };
+        _perfCheck.Toggled += pressed => SpireNetRuntime.Instance.SetPerfMonitorEnabled(pressed);
+        toggleRow.AddChild(_perfCheck);
 
         var modelRow = new HBoxContainer();
         modelRow.AddThemeConstantOverride("separation", 4);
@@ -446,15 +471,18 @@ internal sealed class SpireNetHud
 
     private void OnProcessFrame()
     {
+        var focusOwner = _panel?.GetViewport()?.GuiGetFocusOwner();
+        bool typing = focusOwner is LineEdit or TextEdit;
+
         var f8 = Input.IsKeyPressed(Key.F8);
-        if (f8 && !_f8Down)
+        if (f8 && !_f8Down && !typing)
         {
             SpireNetRuntime.Instance.TogglePause();
         }
         _f8Down = f8;
 
         var f9 = Input.IsKeyPressed(Key.F9);
-        if (f9 && !_f9Down)
+        if (f9 && !_f9Down && !typing)
         {
             ToggleVisibility();
         }
@@ -560,14 +588,26 @@ internal sealed class SpireNetHud
         }
 
         var rt = SpireNetRuntime.Instance;
-        StyleModeButton(_btnOff, rt.Mode == SpireNetMode.Off);
-        StyleModeButton(_btnAdvisor, rt.Mode == SpireNetMode.Advisor);
-        StyleModeButton(_btnAuto, rt.Mode == SpireNetMode.AutoPlay);
+        if (_renderedMode != rt.Mode)
+        {
+            _renderedMode = rt.Mode;
+            StyleModeButton(_btnOff, rt.Mode == SpireNetMode.Off);
+            StyleModeButton(_btnAdvisor, rt.Mode == SpireNetMode.Advisor);
+            StyleModeButton(_btnAuto, rt.Mode == SpireNetMode.AutoPlay);
+        }
 
         if (_btnPause != null)
         {
-            _btnPause.Disabled = rt.Mode != SpireNetMode.AutoPlay;
-            _btnPause.Text = rt.IsPaused ? "Resume (F8)" : "Pause (F8)";
+            bool pauseDisabled = rt.Mode != SpireNetMode.AutoPlay;
+            if (_btnPause.Disabled != pauseDisabled)
+            {
+                _btnPause.Disabled = pauseDisabled;
+            }
+            string pauseText = rt.IsPaused ? "Resume (F8)" : "Pause (F8)";
+            if (!string.Equals(_btnPause.Text, pauseText, StringComparison.Ordinal))
+            {
+                _btnPause.Text = pauseText;
+            }
         }
 
         if (_turboCheck != null && _turboCheck.ButtonPressed != rt.TurboEnabled)
@@ -585,60 +625,70 @@ internal sealed class SpireNetHud
             _recordCheck.SetPressedNoSignal(rt.RecordFrames);
         }
 
+        if (_perfCheck != null && _perfCheck.ButtonPressed != rt.PerfMonitorEnabled)
+        {
+            _perfCheck.SetPressedNoSignal(rt.PerfMonitorEnabled);
+        }
+
         if (_modelSelect != null)
         {
-            _syncingModelList = true;
-            try
+            var models = rt.AvailableModels;
+            bool changed = models.Count != _renderedModels.Length;
+            if (!changed)
             {
-                var models = rt.AvailableModels;
-                bool changed = models.Count != _renderedModels.Length;
-                if (!changed)
-                {
-                    for (var i = 0; i < models.Count; i++)
-                    {
-                        if (!string.Equals(models[i], _renderedModels[i], StringComparison.OrdinalIgnoreCase))
-                        {
-                            changed = true;
-                            break;
-                        }
-                    }
-                }
-                if (changed)
-                {
-                    _modelSelect.Clear();
-                    if (models.Count == 0)
-                    {
-                        _modelSelect.AddItem("(No models in models/)");
-                        _modelSelect.SetItemDisabled(0, true);
-                        _modelSelect.Select(0);
-                    }
-                    else
-                    {
-                        foreach (var m in models)
-                        {
-                            var label = Path.GetFileName(m).Replace(".manifest.json", "", StringComparison.OrdinalIgnoreCase);
-                            _modelSelect.AddItem(label);
-                        }
-                    }
-                    var copy = new string[models.Count];
-                    for (var i = 0; i < models.Count; i++)
-                    {
-                        copy[i] = models[i];
-                    }
-                    _renderedModels = copy;
-                }
                 for (var i = 0; i < models.Count; i++)
                 {
-                    if (string.Equals(models[i], rt.ActiveManifestPath, StringComparison.OrdinalIgnoreCase))
+                    if (!string.Equals(models[i], _renderedModels[i], StringComparison.OrdinalIgnoreCase))
                     {
-                        _modelSelect.Select(i);
+                        changed = true;
                         break;
                     }
                 }
             }
-            finally
+            bool activeChanged = !string.Equals(_renderedActiveManifest, rt.ActiveManifestPath, StringComparison.OrdinalIgnoreCase);
+            if (changed || activeChanged)
             {
-                _syncingModelList = false;
+                _syncingModelList = true;
+                try
+                {
+                    if (changed)
+                    {
+                        _modelSelect.Clear();
+                        if (models.Count == 0)
+                        {
+                            _modelSelect.AddItem("(No models in models/)");
+                            _modelSelect.SetItemDisabled(0, true);
+                            _modelSelect.Select(0);
+                        }
+                        else
+                        {
+                            foreach (var m in models)
+                            {
+                                var label = Path.GetFileName(m).Replace(".manifest.json", "", StringComparison.OrdinalIgnoreCase);
+                                _modelSelect.AddItem(label);
+                            }
+                        }
+                        var copy = new string[models.Count];
+                        for (var i = 0; i < models.Count; i++)
+                        {
+                            copy[i] = models[i];
+                        }
+                        _renderedModels = copy;
+                    }
+                    _renderedActiveManifest = rt.ActiveManifestPath;
+                    for (var i = 0; i < models.Count; i++)
+                    {
+                        if (string.Equals(models[i], rt.ActiveManifestPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _modelSelect.Select(i);
+                            break;
+                        }
+                    }
+                }
+                finally
+                {
+                    _syncingModelList = false;
+                }
             }
         }
 
@@ -682,36 +732,63 @@ internal sealed class SpireNetHud
             _statusLabel.TooltipText = rt.LastError ?? rt.StatusText;
         }
 
-        _syncingCoopUi = true;
-        try
+        bool coopChanged = _renderedCoopCount != rt.CoopBotCount || _renderedMapVote != rt.MapVoteMode;
+        string[]? chars = null;
+        if (!coopChanged)
         {
-            if (_botCountSelect != null)
+            chars = rt.CoopBotCharacters;
+            if (chars.Length != _renderedCoopChars.Length)
             {
-                _botCountSelect.Select(Math.Clamp(rt.CoopBotCount, 0, VirtualBotIds.MaxBots));
+                coopChanged = true;
             }
-            var chars = rt.CoopBotCharacters;
-            for (var i = 0; i < _botCharRows.Length; i++)
+            else
             {
-                _botCharRows[i].Visible = i < rt.CoopBotCount;
-                if (i < chars.Length)
+                for (var i = 0; i < chars.Length; i++)
                 {
-                    var charIdx = Array.FindIndex(
-                        VirtualBotIds.ValidCharacters,
-                        c => string.Equals(c, chars[i], StringComparison.OrdinalIgnoreCase));
-                    if (charIdx >= 0)
+                    if (!string.Equals(chars[i], _renderedCoopChars[i], StringComparison.OrdinalIgnoreCase))
                     {
-                        _botCharSelects[i].Select(charIdx);
+                        coopChanged = true;
+                        break;
                     }
                 }
             }
-            if (_mapVoteSelect != null)
-            {
-                _mapVoteSelect.Select((int)rt.MapVoteMode);
-            }
         }
-        finally
+        if (coopChanged)
         {
-            _syncingCoopUi = false;
+            chars ??= rt.CoopBotCharacters;
+            _renderedCoopCount = rt.CoopBotCount;
+            _renderedMapVote = rt.MapVoteMode;
+            _renderedCoopChars = chars;
+            _syncingCoopUi = true;
+            try
+            {
+                if (_botCountSelect != null)
+                {
+                    _botCountSelect.Select(Math.Clamp(rt.CoopBotCount, 0, VirtualBotIds.MaxBots));
+                }
+                for (var i = 0; i < _botCharRows.Length; i++)
+                {
+                    _botCharRows[i].Visible = i < rt.CoopBotCount;
+                    if (i < chars.Length)
+                    {
+                        var charIdx = Array.FindIndex(
+                            VirtualBotIds.ValidCharacters,
+                            c => string.Equals(c, chars[i], StringComparison.OrdinalIgnoreCase));
+                        if (charIdx >= 0)
+                        {
+                            _botCharSelects[i].Select(charIdx);
+                        }
+                    }
+                }
+                if (_mapVoteSelect != null)
+                {
+                    _mapVoteSelect.Select((int)rt.MapVoteMode);
+                }
+            }
+            finally
+            {
+                _syncingCoopUi = false;
+            }
         }
         if (_coopExpanded)
         {
@@ -719,16 +796,18 @@ internal sealed class SpireNetHud
         }
     }
 
-    private static void StyleModeButton(Button? btn, bool active)
+    private void StyleModeButton(Button? btn, bool active)
     {
         if (btn == null)
         {
             return;
         }
         btn.AddThemeColorOverride("font_color", active ? Colors.White : TextMuted);
-        btn.AddThemeStyleboxOverride(
-            "normal",
-            MakeBox(active ? Accent : BgHeader, active ? Accent : EdgeColor, 1, 4, 3));
+        var box = active ? _modeActiveBox : _modeInactiveBox;
+        if (box != null)
+        {
+            btn.AddThemeStyleboxOverride("normal", box);
+        }
     }
 
     private static StyleBoxFlat MakeBox(Color bg, Color border, int borderWidth, int radius, int margin)

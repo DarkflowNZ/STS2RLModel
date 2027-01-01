@@ -20,6 +20,23 @@ public sealed class SpireFrameTokenizer
     private readonly int _stRelic;
     private readonly int _stPotion;
     private readonly int _stPower;
+    private readonly int _dGlobKindSub;
+    private readonly int _dDecPrompt;
+    private readonly int _dSeatActs;
+    private readonly int _dCardStatic;
+    private readonly int _dCardPile;
+    private readonly int _dCardGroup;
+    private readonly int _dCreModel;
+    private readonly int _dCreStatic;
+    private readonly int _dCreLethal;
+    private readonly int _dRelicStatic;
+    private readonly int _dPotionStatic;
+    private readonly int _dMapDrow;
+    private readonly int _dOptKey;
+    private readonly int _dOptVotes;
+    private readonly int _dPowStatic;
+    private readonly int _dPowAppKind;
+    private readonly int _dRefVocab;
 
     private static readonly int[] TokEnts =
     {
@@ -53,6 +70,23 @@ public sealed class SpireFrameTokenizer
         _stRelic = Layout.Static["relic"].Offset;
         _stPotion = Layout.Static["potion"].Offset;
         _stPower = Layout.Static["power"].Offset;
+        _dGlobKindSub = Layout.Derived(Ent.Global, "kind_sub");
+        _dDecPrompt = Layout.Derived(Ent.Decision, "prompt_source");
+        _dSeatActs = Layout.Derived(Ent.Seat, "acts");
+        _dCardStatic = Layout.Derived(Ent.Card, "static");
+        _dCardPile = Layout.Derived(Ent.Card, "pile");
+        _dCardGroup = Layout.Derived(Ent.Card, "group");
+        _dCreModel = Layout.Derived(Ent.Creature, "model");
+        _dCreStatic = Layout.Derived(Ent.Creature, "static");
+        _dCreLethal = Layout.Derived(Ent.Creature, "poison_lethal");
+        _dRelicStatic = Layout.Derived(Ent.Relic, "static");
+        _dPotionStatic = Layout.Derived(Ent.Potion, "static");
+        _dMapDrow = Layout.Derived(Ent.MapNode, "drow");
+        _dOptKey = Layout.Derived(Ent.Option, "key");
+        _dOptVotes = config.CoopFeatures ? Layout.Derived(Ent.Option, "vote_count") : -1;
+        _dPowStatic = Layout.Derived(Ent.Power, "static");
+        _dPowAppKind = Layout.Derived(Ent.Power, "applier_kind");
+        _dRefVocab = Layout.Derived(Ent.Ref, "vocab");
     }
 
     public SpireSample Encode(ObsFrame frame, short[]? history = null)
@@ -127,7 +161,7 @@ public sealed class SpireFrameTokenizer
         int[] baseRow = new int[ObsSchemaV1.NTables];
         Array.Fill(baseRow, -1);
 
-        int[] cnt = new int[ObsSchemaV1.NTables];
+        Span<int> cnt = stackalloc int[ObsSchemaV1.NTables];
         for (int t = 0; t < ObsSchemaV1.NTables; t++)
         {
             cnt[t] = tabs[t].Rows;
@@ -156,9 +190,9 @@ public sealed class SpireFrameTokenizer
         bool[]? isTokVar = null;
         if (!pooled)
         {
-            AddChildSeg(Ent.Power, TableId.Powers);
-            AddChildSeg(Ent.Intent, TableId.Intents);
-            AddChildSeg(Ent.Ref, TableId.Refs);
+            AddChildSeg(baseRow, cnt, segs, ref cursor, Ent.Power, TableId.Powers);
+            AddChildSeg(baseRow, cnt, segs, ref cursor, Ent.Intent, TableId.Intents);
+            AddChildSeg(baseRow, cnt, segs, ref cursor, Ent.Ref, TableId.Refs);
             isTokVar = new bool[vars.Rows];
             for (int i = 0; i < vars.Rows; i++)
             {
@@ -177,9 +211,9 @@ public sealed class SpireFrameTokenizer
 
         if (pooled)
         {
-            AddChildSeg(Ent.Power, TableId.Powers);
-            AddChildSeg(Ent.Intent, TableId.Intents);
-            AddChildSeg(Ent.Ref, TableId.Refs);
+            AddChildSeg(baseRow, cnt, segs, ref cursor, Ent.Power, TableId.Powers);
+            AddChildSeg(baseRow, cnt, segs, ref cursor, Ent.Intent, TableId.Intents);
+            AddChildSeg(baseRow, cnt, segs, ref cursor, Ent.Ref, TableId.Refs);
         }
 
         int fcBase = cursor;
@@ -291,7 +325,7 @@ public sealed class SpireFrameTokenizer
         int total = cursor;
         int w = Layout.Width;
         sbyte[] types = new sbyte[total];
-        int[] rawI = new int[total * w];
+        short[] raw = new short[total * w];
         short[] rel = new short[total * 3];
         Array.Fill(rel, (short)-1);
 
@@ -303,73 +337,73 @@ public sealed class SpireFrameTokenizer
             }
         }
 
-        CopyGlobRow(rawI, 0, w, g, Layout.SlotCols[(int)Ent.Global]);
-        CopyGlobRow(rawI, 1, w, g, Layout.SlotCols[(int)Ent.Decision]);
+        CopyGlobRow(raw, 0, w, g, Layout.SlotCols[(int)Ent.Global]);
+        CopyGlobRow(raw, 1, w, g, Layout.SlotCols[(int)Ent.Decision]);
 
         for (int i = 0; i < TokEnts.Length; i++)
         {
-            CopyTableRows(rawI, baseRow[TokTabs[i]], w, tabs[TokTabs[i]], Layout.SlotCols[TokEnts[i]]);
+            CopyTableRows(raw, baseRow[TokTabs[i]], w, tabs[TokTabs[i]], Layout.SlotCols[TokEnts[i]]);
         }
-        CopyTableRows(rawI, baseRow[(int)TableId.Powers], w, pw, Layout.SlotCols[(int)Ent.Power]);
-        CopyTableRows(rawI, baseRow[(int)TableId.Intents], w, it, Layout.SlotCols[(int)Ent.Intent]);
-        CopyTableRows(rawI, baseRow[(int)TableId.Refs], w, refs, Layout.SlotCols[(int)Ent.Ref]);
+        CopyTableRows(raw, baseRow[(int)TableId.Powers], w, pw, Layout.SlotCols[(int)Ent.Power]);
+        CopyTableRows(raw, baseRow[(int)TableId.Intents], w, it, Layout.SlotCols[(int)Ent.Intent]);
+        CopyTableRows(raw, baseRow[(int)TableId.Refs], w, refs, Layout.SlotCols[(int)Ent.Ref]);
         if (fcRows > 0)
         {
-            CopyTableRows(rawI, fcBase, w, fc!, Layout.SlotCols[(int)Ent.Forecast]);
+            CopyTableRows(raw, fcBase, w, fc!, Layout.SlotCols[(int)Ent.Forecast]);
         }
         if (turnRows > 0)
         {
-            CopyTableRows(rawI, turnBase, w, turn!, Layout.SlotCols[(int)Ent.Turn]);
+            CopyTableRows(raw, turnBase, w, turn!, Layout.SlotCols[(int)Ent.Turn]);
         }
         if (foeRows > 0)
         {
-            CopyTableRows(rawI, foeBase, w, foe!, Layout.SlotCols[(int)Ent.Foe]);
+            CopyTableRows(raw, foeBase, w, foe!, Layout.SlotCols[(int)Ent.Foe]);
         }
         if (routeRows > 0)
         {
-            CopyTableRows(rawI, routeBase, w, route!, Layout.SlotCols[(int)Ent.Route]);
+            CopyTableRows(raw, routeBase, w, route!, Layout.SlotCols[(int)Ent.Route]);
         }
         if (ahead != null)
         {
             int[] cols = Layout.SlotCols[(int)Ent.Ahead];
             for (int j = 0; j < cols.Length; j++)
             {
-                rawI[aheadRow * w + j] = ahead[cols[j]];
+                raw[aheadRow * w + j] = ClampShort(ahead[cols[j]]);
             }
         }
         if (srRows > 0)
         {
-            CopyTableRows(rawI, srBase, w, sr!, Layout.SlotCols[(int)Ent.StructRef]);
+            CopyTableRows(raw, srBase, w, sr!, Layout.SlotCols[(int)Ent.StructRef]);
         }
         if (prRows > 0)
         {
-            CopyTableRows(rawI, prBase, w, pr!, Layout.SlotCols[(int)Ent.PubRun]);
+            CopyTableRows(raw, prBase, w, pr!, Layout.SlotCols[(int)Ent.PubRun]);
         }
         if (pcmRows > 0)
         {
-            CopyTableRows(rawI, pcmBase, w, pcm!, Layout.SlotCols[(int)Ent.PubCardMeta]);
+            CopyTableRows(raw, pcmBase, w, pcm!, Layout.SlotCols[(int)Ent.PubCardMeta]);
         }
         if (pfoeRows > 0)
         {
-            CopyTableRows(rawI, pfoeBase, w, pfoe!, Layout.SlotCols[(int)Ent.PubFoePassive]);
+            CopyTableRows(raw, pfoeBase, w, pfoe!, Layout.SlotCols[(int)Ent.PubFoePassive]);
         }
         if (pcrexRows > 0)
         {
-            CopyTableRows(rawI, pcrexBase, w, pcrex!, Layout.SlotCols[(int)Ent.PubCardRowExtra]);
+            CopyTableRows(raw, pcrexBase, w, pcrex!, Layout.SlotCols[(int)Ent.PubCardRowExtra]);
         }
         if (pmnoRows > 0)
         {
-            CopyTableRows(rawI, pmnoBase, w, pmno!, Layout.SlotCols[(int)Ent.PubMapNodeOdds]);
+            CopyTableRows(raw, pmnoBase, w, pmno!, Layout.SlotCols[(int)Ent.PubMapNodeOdds]);
         }
         if (ppmRows > 0)
         {
-            CopyTableRows(rawI, ppmBase, w, ppm!, Layout.SlotCols[(int)Ent.PubParentMenu]);
+            CopyTableRows(raw, ppmBase, w, ppm!, Layout.SlotCols[(int)Ent.PubParentMenu]);
         }
 
         int[] varCols = Layout.SlotCols[(int)Ent.Var];
         if (pooled)
         {
-            CopyTableRows(rawI, varBase, w, vars, varCols);
+            CopyTableRows(raw, varBase, w, vars, varCols);
         }
         else
         {
@@ -380,29 +414,26 @@ public sealed class SpireFrameTokenizer
                 int dst = isTokVar![i] ? tokPos++ : grpPos++;
                 for (int j = 0; j < varCols.Length; j++)
                 {
-                    rawI[dst * w + j] = vars[i, varCols[j]];
+                    raw[dst * w + j] = ClampShort(vars[i, varCols[j]]);
                 }
             }
         }
-        CopyTableRows(rawI, actBase, w, acts, Layout.SlotCols[(int)Ent.Action]);
+        CopyTableRows(raw, actBase, w, acts, Layout.SlotCols[(int)Ent.Action]);
 
-        int dKindSub = Layout.Derived(Ent.Global, "kind_sub");
-        rawI[0 * w + dKindSub] = g[G.Kind] * 16 + Math.Clamp(g[G.KindSub], 0, 15);
+        raw[0 * w + _dGlobKindSub] = ClampShort(g[G.Kind] * 16 + Math.Clamp(g[G.KindSub], 0, 15));
 
-        int dPrompt = Layout.Derived(Ent.Decision, "prompt_source");
         int pCat = g[G.PromptSourceCat];
         int pSid = g[G.PromptSourceId];
         if (pCat > 0 && pCat < Layout.RefOff.Length && Layout.RefRows[pCat] > 0 && pSid > 0)
         {
-            rawI[1 * w + dPrompt] = Layout.RefOff[pCat] + pSid;
+            raw[1 * w + _dDecPrompt] = ClampShort(Layout.RefOff[pCat] + pSid);
         }
 
         int bs = baseRow[(int)TableId.Seats];
         int bcr = baseRow[(int)TableId.Creatures];
         if (seats.Rows > 0)
         {
-            int dActs = Layout.Derived(Ent.Seat, "acts");
-            bool[] seatActs = new bool[4];
+            Span<bool> seatActs = stackalloc bool[4];
             for (int a = 0; a < acts.Rows; a++)
             {
                 int sIdx = acts[a, ActionCol.Seat];
@@ -420,7 +451,7 @@ public sealed class SpireFrameTokenizer
                     int seatId = seats[i, SeatCol.Seat];
                     v |= (g[G.SeatScreen0 + seatId] << 1) | (g[G.SeatStatus0 + seatId] << 5);
                 }
-                rawI[row * w + dActs] = v;
+                raw[row * w + _dSeatActs] = ClampShort(v);
                 int cr = seats[i, SeatCol.CreatureRow];
                 if (cr >= 0)
                 {
@@ -432,9 +463,6 @@ public sealed class SpireFrameTokenizer
         if (cards.Rows > 0)
         {
             int bc = baseRow[(int)TableId.Cards];
-            int dStatic = Layout.Derived(Ent.Card, "static");
-            int dPile = Layout.Derived(Ent.Card, "pile");
-            int dGroup = Layout.Derived(Ent.Card, "group");
             for (int i = 0; i < cards.Rows; i++)
             {
                 int row = bc + i;
@@ -442,9 +470,9 @@ public sealed class SpireFrameTokenizer
                 int up = Math.Min(cards[i, CardCol.UpgradeLevel], TokenLayout.CardStaticLevels - 1);
                 int zone = cards[i, CardCol.Zone];
                 int aux = cards[i, CardCol.Aux];
-                rawI[row * w + dStatic] = _stCard + cardId * TokenLayout.CardStaticLevels + up;
-                rawI[row * w + dPile] = zone == (int)Zone.Choice ? aux : 0;
-                rawI[row * w + dGroup] = zone == (int)Zone.Offer ? aux : -1;
+                raw[row * w + _dCardStatic] = ClampShort(_stCard + cardId * TokenLayout.CardStaticLevels + up);
+                raw[row * w + _dCardPile] = ClampShort(zone == (int)Zone.Choice ? aux : 0);
+                raw[row * w + _dCardGroup] = ClampShort(zone == (int)Zone.Offer ? aux : -1);
                 int lr = cards[i, CardCol.LinkRow];
                 if (lr >= 0)
                 {
@@ -455,9 +483,6 @@ public sealed class SpireFrameTokenizer
 
         if (cre.Rows > 0)
         {
-            int dModel = Layout.Derived(Ent.Creature, "model");
-            int dStatic = Layout.Derived(Ent.Creature, "static");
-            int dLethal = Layout.Derived(Ent.Creature, "poison_lethal");
             for (int i = 0; i < cre.Rows; i++)
             {
                 int row = bcr + i;
@@ -465,57 +490,52 @@ public sealed class SpireFrameTokenizer
                 int mid = cre[i, CreatureCol.ModelId];
                 int hp = cre[i, CreatureCol.Hp];
                 int poison = cre[i, CreatureCol.PoisonNextTurn];
-                rawI[row * w + dModel] = ResolvePoly(Layout.CreatureOff, Layout.CreatureRows, kind, mid);
-                rawI[row * w + dStatic] = kind == (int)CreatureKind.Player ? 0 : _stMonster + mid;
-                rawI[row * w + dLethal] = (poison > 0 && poison >= hp && hp > 0) ? 1 : 0;
+                raw[row * w + _dCreModel] = ClampShort(ResolvePoly(Layout.CreatureOff, Layout.CreatureRows, kind, mid));
+                raw[row * w + _dCreStatic] = ClampShort(kind == (int)CreatureKind.Player ? 0 : _stMonster + mid);
+                raw[row * w + _dCreLethal] = (poison > 0 && poison >= hp && hp > 0) ? (short)1 : (short)0;
             }
         }
 
         if (relics.Rows > 0)
         {
             int b = baseRow[(int)TableId.Relics];
-            int dStatic = Layout.Derived(Ent.Relic, "static");
             for (int i = 0; i < relics.Rows; i++)
             {
-                rawI[(b + i) * w + dStatic] = _stRelic + relics[i, RelicCol.RelicId];
+                raw[(b + i) * w + _dRelicStatic] = ClampShort(_stRelic + relics[i, RelicCol.RelicId]);
             }
         }
 
         if (potions.Rows > 0)
         {
             int b = baseRow[(int)TableId.Potions];
-            int dStatic = Layout.Derived(Ent.Potion, "static");
             for (int i = 0; i < potions.Rows; i++)
             {
-                rawI[(b + i) * w + dStatic] = _stPotion + potions[i, PotionCol.PotionId];
+                raw[(b + i) * w + _dPotionStatic] = ClampShort(_stPotion + potions[i, PotionCol.PotionId]);
             }
         }
 
         if (nodes.Rows > 0)
         {
             int b = baseRow[(int)TableId.MapNodes];
-            int dDrow = Layout.Derived(Ent.MapNode, "drow");
             int curRow = g[G.CurRow];
             for (int i = 0; i < nodes.Rows; i++)
             {
-                rawI[(b + i) * w + dDrow] = nodes[i, MapNodeCol.Row] - curRow;
+                raw[(b + i) * w + _dMapDrow] = ClampShort(nodes[i, MapNodeCol.Row] - curRow);
             }
         }
 
         if (opts.Rows > 0)
         {
             int b = baseRow[(int)TableId.Options];
-            int dKey = Layout.Derived(Ent.Option, "key");
-            int dVotes = Config.CoopFeatures ? Layout.Derived(Ent.Option, "vote_count") : -1;
             for (int i = 0; i < opts.Rows; i++)
             {
                 int row = b + i;
-                rawI[row * w + dKey] = ResolvePoly(Layout.OptKeyOff, Layout.OptKeyRows, opts[i, OptionCol.Kind], opts[i, OptionCol.KeyId]);
+                raw[row * w + _dOptKey] = ClampShort(ResolvePoly(Layout.OptKeyOff, Layout.OptKeyRows, opts[i, OptionCol.Kind], opts[i, OptionCol.KeyId]));
                 rel[row * 3 + 1] = (short)RefTarget(baseRow, opts[i, OptionCol.RefTable], opts[i, OptionCol.RefRow]);
-                if (dVotes >= 0)
+                if (_dOptVotes >= 0)
                 {
                     int flags = opts[i, OptionCol.Flags];
-                    rawI[row * w + dVotes] = BitOperations.PopCount((uint)((flags >> 7) & 15));
+                    raw[row * w + _dOptVotes] = (short)BitOperations.PopCount((uint)((flags >> 7) & 15));
                 }
             }
         }
@@ -523,22 +543,20 @@ public sealed class SpireFrameTokenizer
         if (pw.Rows > 0)
         {
             int b = baseRow[(int)TableId.Powers];
-            int dStatic = Layout.Derived(Ent.Power, "static");
-            int dAppKind = Layout.Derived(Ent.Power, "applier_kind");
             for (int i = 0; i < pw.Rows; i++)
             {
                 int row = b + i;
-                rawI[row * w + dStatic] = _stPower + pw[i, PowerCol.PowerId];
+                raw[row * w + _dPowStatic] = ClampShort(_stPower + pw[i, PowerCol.PowerId]);
                 int app = pw[i, PowerCol.ApplierRow];
                 if (app >= 0)
                 {
                     int clipped = Math.Clamp(app, 0, Math.Max(0, cre.Rows - 1));
-                    rawI[row * w + dAppKind] = cre.Rows > 0 ? cre[clipped, CreatureCol.Kind] : 0;
+                    raw[row * w + _dPowAppKind] = ClampShort(cre.Rows > 0 ? cre[clipped, CreatureCol.Kind] : 0);
                     rel[row * 3 + 1] = (short)(bcr + app);
                 }
                 else
                 {
-                    rawI[row * w + dAppKind] = 0;
+                    raw[row * w + _dPowAppKind] = 0;
                 }
                 rel[row * 3 + 0] = (short)(bcr + pw[i, PowerCol.OwnerRow]);
             }
@@ -629,11 +647,10 @@ public sealed class SpireFrameTokenizer
         if (refs.Rows > 0)
         {
             int b = baseRow[(int)TableId.Refs];
-            int dVocab = Layout.Derived(Ent.Ref, "vocab");
             for (int i = 0; i < refs.Rows; i++)
             {
                 int row = b + i;
-                rawI[row * w + dVocab] = ResolvePoly(Layout.RefOff, Layout.RefRows, refs[i, RefCol.Category], refs[i, RefCol.VocabId]);
+                raw[row * w + _dRefVocab] = ClampShort(ResolvePoly(Layout.RefOff, Layout.RefRows, refs[i, RefCol.Category], refs[i, RefCol.VocabId]));
                 rel[row * 3 + 0] = (short)RefTarget(baseRow, refs[i, RefCol.OwnerTable], refs[i, RefCol.OwnerRow]);
                 rel[row * 3 + 1] = (short)RefTarget(baseRow, refs[i, RefCol.EntTable], refs[i, RefCol.EntRow]);
             }
@@ -727,23 +744,22 @@ public sealed class SpireFrameTokenizer
             cond[2 + i] = (short)Math.Clamp(seats[i, SeatCol.CharacterId], short.MinValue, short.MaxValue);
         }
 
-        short[] raw = new short[rawI.Length];
-        for (int i = 0; i < rawI.Length; i++)
-        {
-            int v = rawI[i];
-            raw[i] = v > short.MaxValue ? short.MaxValue : v < short.MinValue ? short.MinValue : (short)v;
-        }
-
         short[] hist = history != null ? (short[])history.Clone() : new short[HistoryWidth];
         int[] counts = { nTok, nKid, nGrpVar, nAct };
         return new SpireSample(types, raw, rel, edgeArr, cond, counts, hist, w);
+    }
 
-        void AddChildSeg(Ent e, TableId t)
-        {
-            baseRow[(int)t] = cursor;
-            segs.Add(((int)e, cursor, cnt[(int)t]));
-            cursor += cnt[(int)t];
-        }
+    private static void AddChildSeg(
+        int[] baseRow,
+        ReadOnlySpan<int> cnt,
+        List<(int EntId, int Start, int Count)> segs,
+        ref int cursor,
+        Ent e,
+        TableId t)
+    {
+        baseRow[(int)t] = cursor;
+        segs.Add(((int)e, cursor, cnt[(int)t]));
+        cursor += cnt[(int)t];
     }
 
     public CollatedBatch Collate(SpireSample sample)
@@ -791,8 +807,7 @@ public sealed class SpireFrameTokenizer
             types[i] = sample.Types[i];
         }
 
-        short[] raw = new short[sample.Raw.Length];
-        Array.Copy(sample.Raw, raw, raw.Length);
+        short[] raw = sample.Raw;
 
         long[] rel = new long[m * 3];
         for (int i = 0; i < rel.Length; i++)
@@ -994,16 +1009,21 @@ public sealed class SpireFrameTokenizer
         return b >= 0 ? b + row : -1;
     }
 
-    private static void CopyGlobRow(int[] raw, int dstRow, int width, int[] glob, int[] cols)
+    private static short ClampShort(int v)
+    {
+        return v > short.MaxValue ? short.MaxValue : v < short.MinValue ? short.MinValue : (short)v;
+    }
+
+    private static void CopyGlobRow(short[] raw, int dstRow, int width, int[] glob, int[] cols)
     {
         int off = dstRow * width;
         for (int j = 0; j < cols.Length; j++)
         {
-            raw[off + j] = glob[cols[j]];
+            raw[off + j] = ClampShort(glob[cols[j]]);
         }
     }
 
-    private static void CopyTableRows(int[] raw, int dstStart, int width, ObsTable table, int[] cols)
+    private static void CopyTableRows(short[] raw, int dstStart, int width, ObsTable table, int[] cols)
     {
         if (table.Rows == 0 || cols.Length == 0)
         {
@@ -1014,7 +1034,7 @@ public sealed class SpireFrameTokenizer
             int off = (dstStart + i) * width;
             for (int j = 0; j < cols.Length; j++)
             {
-                raw[off + j] = table[i, cols[j]];
+                raw[off + j] = ClampShort(table[i, cols[j]]);
             }
         }
     }

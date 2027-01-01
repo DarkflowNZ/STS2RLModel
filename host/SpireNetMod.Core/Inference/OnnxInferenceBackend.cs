@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using Microsoft.ML.OnnxRuntime;
-using Microsoft.ML.OnnxRuntime.Tensors;
 using SpireNetMod.Core.Schema;
 using SpireNetMod.Core.Tokenizer;
 
@@ -11,7 +10,26 @@ namespace SpireNetMod.Core.Inference;
 
 public sealed class OnnxInferenceBackend : ISpireInferenceBackend
 {
+    private static readonly string[] InputNames =
+    {
+        "types", "raw", "rel", "dest", "edges",
+        "tok_mask", "act_mask", "kid_mask", "var_mask", "cond", "history",
+    };
+
+    private static readonly string[] OutputNamesWithFightWin =
+    {
+        "logits", "value", "pwin_logit", "fight_win_logit",
+    };
+
+    private static readonly string[] OutputNamesBase =
+    {
+        "logits", "value", "pwin_logit",
+    };
+
     private readonly InferenceSession _session;
+    private readonly RunOptions _runOptions;
+    private readonly string[] _outputNames;
+    private readonly bool _hasFightWinLogit;
     private readonly object _lock = new object();
     private bool _disposed;
 
@@ -22,9 +40,10 @@ public sealed class OnnxInferenceBackend : ISpireInferenceBackend
         VocabCatalog vocab,
         TokenLayout layout,
         int? expectedCatalogHash = null,
-        int intraOpThreads = 1)
+        int intraOpThreads = 1,
+        ModelManifest? preloadedManifest = null)
     {
-        Manifest = ModelManifest.Load(manifestPath);
+        Manifest = preloadedManifest ?? ModelManifest.Load(manifestPath);
 
         if (Manifest.VocabHash != vocab.Hash)
         {
@@ -58,7 +77,11 @@ public sealed class OnnxInferenceBackend : ISpireInferenceBackend
             InterOpNumThreads = 1,
             GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
         };
+        opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
         _session = new InferenceSession(onnxPath, opts);
+        _runOptions = new RunOptions();
+        _hasFightWinLogit = _session.OutputMetadata.ContainsKey("fight_win_logit");
+        _outputNames = _hasFightWinLogit ? OutputNamesWithFightWin : OutputNamesBase;
     }
 
     public InferenceResult Infer(
@@ -71,58 +94,65 @@ public sealed class OnnxInferenceBackend : ISpireInferenceBackend
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        var inputs = new List<NamedOnnxValue>(11)
+        OrtValue[] inputs = new OrtValue[11];
+        try
         {
-            NamedOnnxValue.CreateFromTensor("types", new DenseTensor<long>(batch.Types, new[] { batch.M })),
-            NamedOnnxValue.CreateFromTensor("raw", new DenseTensor<short>(batch.Raw, new[] { batch.M, batch.Width })),
-            NamedOnnxValue.CreateFromTensor("rel", new DenseTensor<long>(batch.Rel, new[] { batch.M, 3 })),
-            NamedOnnxValue.CreateFromTensor("dest", new DenseTensor<long>(batch.Dest, new[] { batch.M })),
-            NamedOnnxValue.CreateFromTensor("edges", new DenseTensor<long>(batch.Edges, new[] { batch.Ne, 3 })),
-            NamedOnnxValue.CreateFromTensor("tok_mask", new DenseTensor<bool>(batch.TokMask, new[] { 1, batch.T })),
-            NamedOnnxValue.CreateFromTensor("act_mask", new DenseTensor<bool>(batch.ActMask, new[] { 1, batch.A })),
-            NamedOnnxValue.CreateFromTensor("kid_mask", new DenseTensor<bool>(batch.KidMask, new[] { batch.Nk })),
-            NamedOnnxValue.CreateFromTensor("var_mask", new DenseTensor<bool>(batch.VarMask, new[] { batch.Nv })),
-            NamedOnnxValue.CreateFromTensor("cond", new DenseTensor<long>(batch.Cond, new[] { 1, 6 })),
-            NamedOnnxValue.CreateFromTensor("history", new DenseTensor<short>(batch.History, new[] { 1, batch.HistoryWidth })),
-        };
+            inputs[0] = OrtValue.CreateTensorValueFromMemory(batch.Types, new long[] { batch.M });
+            inputs[1] = OrtValue.CreateTensorValueFromMemory(batch.Raw, new long[] { batch.M, batch.Width });
+            inputs[2] = OrtValue.CreateTensorValueFromMemory(batch.Rel, new long[] { batch.M, 3 });
+            inputs[3] = OrtValue.CreateTensorValueFromMemory(batch.Dest, new long[] { batch.M });
+            inputs[4] = OrtValue.CreateTensorValueFromMemory(batch.Edges, new long[] { batch.Ne, 3 });
+            inputs[5] = OrtValue.CreateTensorValueFromMemory(batch.TokMask, new long[] { 1, batch.T });
+            inputs[6] = OrtValue.CreateTensorValueFromMemory(batch.ActMask, new long[] { 1, batch.A });
+            inputs[7] = OrtValue.CreateTensorValueFromMemory(batch.KidMask, new long[] { batch.Nk });
+            inputs[8] = OrtValue.CreateTensorValueFromMemory(batch.VarMask, new long[] { batch.Nv });
+            inputs[9] = OrtValue.CreateTensorValueFromMemory(batch.Cond, new long[] { 1, 6 });
+            inputs[10] = OrtValue.CreateTensorValueFromMemory(batch.History, new long[] { 1, batch.HistoryWidth });
 
-        long t0 = Stopwatch.GetTimestamp();
-        float[] logits;
-        float value;
-        float pWinLogit;
-        float fightWinLogit;
+            long t0 = Stopwatch.GetTimestamp();
+            float[] logits;
+            float value;
+            float pWinLogit;
+            float fightWinLogit;
 
-        lock (_lock)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            using IDisposableReadOnlyCollection<DisposableNamedOnnxValue> outputs = _session.Run(inputs);
-            logits = outputs.First(o => o.Name == "logits").AsEnumerable<float>().ToArray();
-            value = outputs.First(o => o.Name == "value").AsEnumerable<float>().First();
-            pWinLogit = outputs.First(o => o.Name == "pwin_logit").AsEnumerable<float>().First();
-            DisposableNamedOnnxValue? fw = outputs.FirstOrDefault(o => o.Name == "fight_win_logit");
-            fightWinLogit = fw != null ? fw.AsEnumerable<float>().First() : 0f;
+            lock (_lock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                using IDisposableReadOnlyCollection<OrtValue> outputs = _session.Run(_runOptions, InputNames, inputs, _outputNames);
+                logits = outputs[0].GetTensorDataAsSpan<float>().ToArray();
+                value = outputs[1].GetTensorDataAsSpan<float>()[0];
+                pWinLogit = outputs[2].GetTensorDataAsSpan<float>()[0];
+                fightWinLogit = _hasFightWinLogit ? outputs[3].GetTensorDataAsSpan<float>()[0] : 0f;
+            }
+
+            double latencyMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+            (int chosen, float[] probs, ActionCandidate[] top) = ActionSampler.Select(
+                logits,
+                nActions,
+                bannedActions,
+                temperature,
+                topK,
+                rng);
+
+            return new InferenceResult(
+                logits,
+                probs,
+                chosen,
+                top,
+                value,
+                pWinLogit,
+                ActionSampler.Sigmoid(pWinLogit),
+                fightWinLogit,
+                ActionSampler.Sigmoid(fightWinLogit),
+                latencyMs);
         }
-
-        double latencyMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
-        (int chosen, float[] probs, ActionCandidate[] top) = ActionSampler.Select(
-            logits,
-            nActions,
-            bannedActions,
-            temperature,
-            topK,
-            rng);
-
-        return new InferenceResult(
-            logits,
-            probs,
-            chosen,
-            top,
-            value,
-            pWinLogit,
-            ActionSampler.Sigmoid(pWinLogit),
-            fightWinLogit,
-            ActionSampler.Sigmoid(fightWinLogit),
-            latencyMs);
+        finally
+        {
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                inputs[i]?.Dispose();
+            }
+        }
     }
 
     public void Dispose()
@@ -134,6 +164,7 @@ public sealed class OnnxInferenceBackend : ISpireInferenceBackend
                 return;
             }
             _disposed = true;
+            _runOptions.Dispose();
             _session.Dispose();
         }
     }

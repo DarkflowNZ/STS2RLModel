@@ -18,6 +18,9 @@ internal sealed class AdvisorHighlighter
     private CanvasLayer? _layer;
     private AdvisorOverlayCanvas? _canvas;
     private SceneTree? _tree;
+    private readonly List<HighlightItem> _itemsBuffer = new(8);
+    private AdvisorSnapshot? _lastBadgeSnap;
+    private string[] _cachedBadges = Array.Empty<string>();
     private bool _hadItems;
     private double _pulseTime;
 
@@ -127,7 +130,23 @@ internal sealed class AdvisorHighlighter
         }
 
         var recs = snap.Recommendations;
-        var items = new List<HighlightItem>(recs.Count);
+        if (!ReferenceEquals(_lastBadgeSnap, snap))
+        {
+            _lastBadgeSnap = snap;
+            if (_cachedBadges.Length < recs.Count)
+            {
+                _cachedBadges = new string[recs.Count];
+            }
+            for (var i = 0; i < recs.Count; i++)
+            {
+                var r = recs[i];
+                _cachedBadges[i] = r.IsTopChoice
+                    ? $"#1 {r.Probability * 100f:0}%"
+                    : $"#{r.Rank} {r.Probability * 100f:0}%";
+            }
+        }
+
+        _itemsBuffer.Clear();
         for (var i = 0; i < recs.Count; i++)
         {
             var rec = recs[i];
@@ -144,7 +163,7 @@ internal sealed class AdvisorHighlighter
             {
                 if (i == 0)
                 {
-                    items.Clear();
+                    _itemsBuffer.Clear();
                     break;
                 }
                 continue;
@@ -156,17 +175,16 @@ internal sealed class AdvisorHighlighter
                 targetRect = tRect;
             }
 
-            items.Add(new HighlightItem
-            {
-                Rank = rec.Rank,
-                Probability = rec.Probability,
-                IsTopChoice = rec.IsTopChoice,
-                SourceRect = srcRect,
-                TargetRect = targetRect,
-            });
+            _itemsBuffer.Add(new HighlightItem(
+                rec.Rank,
+                rec.Probability,
+                rec.IsTopChoice,
+                srcRect,
+                targetRect,
+                _cachedBadges[i]));
         }
 
-        if (items.Count == 0)
+        if (_itemsBuffer.Count == 0)
         {
             if (_hadItems)
             {
@@ -179,7 +197,7 @@ internal sealed class AdvisorHighlighter
         _pulseTime += _canvas.GetProcessDeltaTime();
         float pulse = 0.5f + 0.5f * (float)Math.Sin(_pulseTime * 4.5);
         _hadItems = true;
-        _canvas.SetItems(items, pulse);
+        _canvas.SetItems(_itemsBuffer, pulse);
     }
 
     private static bool TryGetScreenRect(Node? node, out Rect2 rect)
@@ -269,13 +287,24 @@ internal sealed class AdvisorHighlighter
         _hadItems = false;
     }
 
-    private sealed class HighlightItem
+    private readonly struct HighlightItem
     {
-        public int Rank;
-        public float Probability;
-        public bool IsTopChoice;
-        public Rect2 SourceRect;
-        public Rect2? TargetRect;
+        public readonly int Rank;
+        public readonly float Probability;
+        public readonly bool IsTopChoice;
+        public readonly Rect2 SourceRect;
+        public readonly Rect2? TargetRect;
+        public readonly string BadgeText;
+
+        public HighlightItem(int rank, float probability, bool isTopChoice, Rect2 sourceRect, Rect2? targetRect, string badgeText)
+        {
+            Rank = rank;
+            Probability = probability;
+            IsTopChoice = isTopChoice;
+            SourceRect = sourceRect;
+            TargetRect = targetRect;
+            BadgeText = badgeText;
+        }
     }
 
     private sealed class AdvisorOverlayCanvas : Control
@@ -284,6 +313,8 @@ internal sealed class AdvisorHighlighter
         private static readonly Color CyanBase = new(0.32f, 0.78f, 1.0f, 0.75f);
         private static readonly Color BadgeBg = new(0.06f, 0.08f, 0.12f, 0.90f);
 
+        private readonly Vector2[] _arrowPts = new Vector2[3];
+        private readonly Color[] _arrowCols = new Color[3];
         private IReadOnlyList<HighlightItem> _items = Array.Empty<HighlightItem>();
         private float _pulse;
 
@@ -308,7 +339,7 @@ internal sealed class AdvisorHighlighter
             }
         }
 
-        private void DrawItem(HighlightItem item, Font? font)
+        private void DrawItem(in HighlightItem item, Font? font)
         {
             if (item.IsTopChoice)
             {
@@ -333,7 +364,7 @@ internal sealed class AdvisorHighlighter
                     DrawRect(t, border, filled: false, width: 3f);
                 }
 
-                DrawBadge(font, item.SourceRect.Position, $"#1 {item.Probability * 100f:0}%", border, 13);
+                DrawBadge(font, item.SourceRect.Position, item.BadgeText, border, 13);
             }
             else
             {
@@ -355,7 +386,7 @@ internal sealed class AdvisorHighlighter
                     DrawRect(t, lineCol, filled: false, width: 2f);
                 }
 
-                DrawBadge(font, item.SourceRect.Position, $"#{item.Rank} {item.Probability * 100f:0}%", border, 11);
+                DrawBadge(font, item.SourceRect.Position, item.BadgeText, border, 11);
             }
         }
 
@@ -372,9 +403,13 @@ internal sealed class AdvisorHighlighter
 
             float headLen = Math.Min(14f, len * 0.35f);
             var perp = new Vector2(-unit.Y, unit.X);
-            var left = to - unit * headLen + perp * (headLen * 0.55f);
-            var right = to - unit * headLen - perp * (headLen * 0.55f);
-            DrawPolygon(new[] { to, left, right }, new[] { color, color, color });
+            _arrowPts[0] = to;
+            _arrowPts[1] = to - unit * headLen + perp * (headLen * 0.55f);
+            _arrowPts[2] = to - unit * headLen - perp * (headLen * 0.55f);
+            _arrowCols[0] = color;
+            _arrowCols[1] = color;
+            _arrowCols[2] = color;
+            DrawPolygon(_arrowPts, _arrowCols);
         }
 
         private void DrawBadge(Font? font, Vector2 anchor, string text, Color borderColor, int fontSize)

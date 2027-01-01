@@ -42,6 +42,7 @@ public sealed class LiveActionBinding
     public int Seat { get; init; }
     public required string Label { get; init; }
     public int OptionIndex { get; init; } = -1;
+    public string? OptionId { get; init; }
     public CardModel? Card { get; init; }
     public Creature? Target { get; init; }
     public PotionModel? Potion { get; init; }

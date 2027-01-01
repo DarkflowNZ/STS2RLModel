@@ -16,6 +16,7 @@ internal static class TurboController
     private static readonly object Gate = new();
     private static FastModeType? _applied;
     private static FastModeType? _original;
+    private static bool _engaged;
     private static bool _guardInstalled;
     private static bool _guardAvailable;
 
@@ -25,7 +26,7 @@ internal static class TurboController
         {
             lock (Gate)
             {
-                return _applied != null;
+                return _engaged;
             }
         }
     }
@@ -83,6 +84,10 @@ internal static class TurboController
             var target = multiplayer || !guardAvailable ? FastModeType.Fast : FastModeType.Instant;
             if ((int)current >= (int)target)
             {
+                lock (Gate)
+                {
+                    _engaged = true;
+                }
                 return;
             }
 
@@ -90,6 +95,7 @@ internal static class TurboController
             {
                 _original ??= current;
                 _applied = target;
+                _engaged = true;
             }
 
             prefs.FastMode = target;
@@ -145,6 +151,7 @@ internal static class TurboController
             original = _original;
             _applied = null;
             _original = null;
+            _engaged = false;
         }
 
         if (applied == null || original == null)

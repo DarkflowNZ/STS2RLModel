@@ -33,11 +33,13 @@ internal sealed class VirtualBotHost
 
     private readonly object _gate = new();
     private readonly List<VirtualBotSeat> _seats = new();
+    private readonly Dictionary<(int Slot, string CharId), string> _displayNameCache = new();
     private RunState? _trackedRun;
     private ActionQueueSet? _hookedQueue;
     private CancellationTokenSource? _cts;
     private Task? _loopTask;
     private long _inferenceGeneration;
+    private long _lastModelGeneration = -1;
     private int _roundRobinIndex;
 
     public string GetDisplayName(ulong netId)
@@ -62,13 +64,19 @@ internal sealed class VirtualBotHost
             }
             if (string.IsNullOrWhiteSpace(charId))
             {
-                var configured = SpireNetRuntime.Instance.CoopBotCharacters;
-                if (slot >= 0 && slot < configured.Length)
-                {
-                    charId = configured[slot];
-                }
+                charId = SpireNetRuntime.Instance.GetCoopBotCharacter(slot);
             }
-            return VirtualBotIds.FormatDisplayName(netId, charId);
+            string keyChar = charId ?? "";
+            lock (_gate)
+            {
+                var key = (slot, keyChar);
+                if (!_displayNameCache.TryGetValue(key, out string? cached))
+                {
+                    cached = VirtualBotIds.FormatDisplayName(netId, charId);
+                    _displayNameCache[key] = cached;
+                }
+                return cached;
+            }
         }
         return VirtualBotIds.FormatDisplayName(netId);
     }
@@ -212,12 +220,248 @@ internal sealed class VirtualBotHost
     public void OnRemoteChoiceRequested(Player player, uint choiceId)
     {
         ulong botId = player.NetId;
-        var netResult = BuildRemoteChoiceResult(player).ToNetData();
+        SelectionPrompt? prompt = SelectionCapture.Current;
+        if (prompt == null || prompt.Asked || !ReferenceEquals(prompt.Player, player))
+        {
+            SendRemoteChoiceNextFrame(botId, choiceId, PlayerChoiceResult.FromIndex(0).ToNetData(), expectedRun: null);
+            return;
+        }
+
+        prompt.Asked = true;
+        List<CardModel> raw;
+        try
+        {
+            raw = RemoteCandidates.Rebuild(prompt) ?? new List<CardModel>();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"{LogPrefix} Failed to rebuild remote candidates for {prompt.InnerEntry}: {ex.Message}");
+            SendRemoteChoiceNextFrame(botId, choiceId, FallbackChoiceForPrompt(prompt).ToNetData(), expectedRun: null);
+            return;
+        }
+
+        var run = RunManager.Instance?.DebugOnlyGetState();
+        int seatIdx = run != null ? run.GetPlayerSlotIndex(player) : -1;
+        if (raw.Count == 0 || run == null || seatIdx < 0)
+        {
+            var fallback = BuildFallbackChoiceResult(prompt, raw);
+            SendRemoteChoiceNextFrame(botId, choiceId, fallback.ToNetData(), expectedRun: run);
+            return;
+        }
+
+        _ = Task.Run(() => ResolveAndSendRemoteChoiceAsync(run, player, seatIdx, choiceId, prompt, raw));
+    }
+
+    private async Task ResolveAndSendRemoteChoiceAsync(
+        RunState run,
+        Player player,
+        int seatIdx,
+        uint choiceId,
+        SelectionPrompt prompt,
+        List<CardModel> raw)
+    {
+        ulong botId = player.NetId;
+        int effMin = Math.Clamp(prompt.ExpectMin, 0, raw.Count);
+        int effMax = Math.Clamp(Math.Max(effMin, prompt.ExpectMax), 0, raw.Count);
+        bool isDeckKind = prompt.Kind is CardSelectKind.DeckUpgrade
+            or CardSelectKind.DeckTransform
+            or CardSelectKind.DeckEnchant
+            or CardSelectKind.DeckRemoval
+            or CardSelectKind.DeckGeneric;
+        bool cancelable = isDeckKind && prompt.HasPrefs && prompt.Prefs.Cancelable;
+
+        List<CardModel> picked = new List<CardModel>(Math.Max(1, effMax));
+        bool modelResolved = false;
+
+        if (SpireNetRuntime.Instance.TryGetInferenceServices(
+                out var tokenizer,
+                out var worker,
+                out var vocab,
+                out var removalTable,
+                out bool commitSelect,
+                out string rulesMode,
+                out bool maskRewardRelicBeforeCard,
+                out bool maskDominatedPotionDiscard,
+                out _)
+            && tokenizer != null
+            && worker != null
+            && vocab != null)
+        {
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            var choiceBan = new CycleBanState(
+                vocab,
+                commitSelect: commitSelect,
+                removal: removalTable,
+                mode: rulesMode,
+                maskRewardRelicBeforeCard: maskRewardRelicBeforeCard,
+                maskDominatedPotionDiscard: maskDominatedPotionDiscard);
+
+            int maxSteps = Math.Clamp(effMax + 2, 1, 12);
+            try
+            {
+                for (int step = 0; step < maxSteps; step++)
+                {
+                    if (timeoutCts.IsCancellationRequested)
+                    {
+                        break;
+                    }
+
+                    LiveFrameSnapshot? snap = await GameThread.InvokeAsync(() =>
+                    {
+                        if (!ReferenceEquals(RunManager.Instance?.DebugOnlyGetState(), run))
+                        {
+                            return null;
+                        }
+                        return LiveFrameCapture.CaptureRemoteCardSelectFrame(run, player, seatIdx, prompt, raw, picked);
+                    });
+
+                    if (snap == null || snap.Bindings.Count == 0)
+                    {
+                        break;
+                    }
+
+                    ObsFrame frame = ObsFrame.Parse(snap.FrameBytes);
+                    SpireSample sample = tokenizer.Encode(frame);
+                    choiceBan.Observe(frame, sample);
+                    int[] banned = choiceBan.ActiveBans;
+                    CollatedBatch batch = tokenizer.Collate(sample);
+
+                    long gen = Interlocked.Increment(ref _inferenceGeneration);
+                    InferenceResult? result = await InferAsync(
+                        worker,
+                        gen,
+                        batch,
+                        sample.NActions,
+                        banned,
+                        $"bot_choice:{seatIdx}",
+                        timeoutCts.Token);
+
+                    if (result == null || result.ChosenAction < 0 || result.ChosenAction >= snap.Bindings.Count)
+                    {
+                        break;
+                    }
+
+                    var binding = snap.Bindings[result.ChosenAction];
+                    SpireNetRuntime.Instance.RecordDecision(
+                        "coop_bot_choice",
+                        seatIdx,
+                        snap.Kind.ToString(),
+                        snap.FrameBytes,
+                        result.ChosenAction,
+                        binding.Label,
+                        result);
+                    try
+                    {
+                        choiceBan.Record(frame, result.ChosenAction);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn($"VirtualBot remote choice CycleBan.Record failed: {ex.GetType().Name}: {ex.Message}");
+                    }
+
+                    if (binding.Kind == SpireActionKind.SelectDeckCard && binding.Card != null)
+                    {
+                        bool alreadyPicked = false;
+                        for (int k = 0; k < picked.Count; k++)
+                        {
+                            if (ReferenceEquals(picked[k], binding.Card))
+                            {
+                                alreadyPicked = true;
+                                break;
+                            }
+                        }
+                        if (!alreadyPicked)
+                        {
+                            picked.Add(binding.Card);
+                        }
+                        modelResolved = true;
+                        if (picked.Count >= effMax)
+                        {
+                            break;
+                        }
+                    }
+                    else if (binding.Kind == SpireActionKind.ConfirmSelection)
+                    {
+                        modelResolved = true;
+                        break;
+                    }
+                    else if (binding.Kind == SpireActionKind.SkipCardSelection)
+                    {
+                        if (effMin == 0 || cancelable)
+                        {
+                            picked.Clear();
+                            modelResolved = true;
+                        }
+                        break;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"{LogPrefix} Model remote choice failed for {prompt.InnerEntry}: {ex.Message}");
+            }
+        }
+
+        bool emptyAllowed = effMin == 0 || cancelable;
+        if (!modelResolved || (picked.Count < effMin && !(picked.Count == 0 && emptyAllowed)))
+        {
+            int targetCount = modelResolved ? effMin : Math.Max(effMin, effMax > 0 ? 1 : 0);
+            targetCount = Math.Min(raw.Count, targetCount);
+            for (int i = 0; i < raw.Count && picked.Count < targetCount; i++)
+            {
+                bool exists = false;
+                for (int k = 0; k < picked.Count; k++)
+                {
+                    if (ReferenceEquals(picked[k], raw[i]))
+                    {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists)
+                {
+                    picked.Add(raw[i]);
+                }
+            }
+        }
+
+        PlayerChoiceResult choiceResult;
+        try
+        {
+            choiceResult = EncodeRemoteChoice(prompt, raw, picked);
+            Log.Info($"{LogPrefix} {(modelResolved ? "Model" : "Fallback")} selected {picked.Count}/{raw.Count} card(s) for bot {botId} ({prompt.InnerEntry}, pile={prompt.PileType}).");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"{LogPrefix} Failed to encode remote choice for {prompt.InnerEntry}: {ex.Message}");
+            choiceResult = FallbackChoiceForPrompt(prompt);
+        }
+
+        SendRemoteChoiceNextFrame(botId, choiceId, choiceResult.ToNetData(), expectedRun: run);
+    }
+
+    private static void SendRemoteChoiceNextFrame(
+        ulong botId,
+        uint choiceId,
+        NetPlayerChoiceResult netResult,
+        RunState? expectedRun)
+    {
         _ = GameThread.InvokeAsync(async () =>
         {
             await GameThread.WaitForNextFrameAsync();
             var rm = RunManager.Instance;
             if (rm?.NetService is not NetHostGameService host)
+            {
+                return;
+            }
+            if (expectedRun != null && !ReferenceEquals(rm.DebugOnlyGetState(), expectedRun))
             {
                 return;
             }
@@ -234,18 +478,10 @@ internal sealed class VirtualBotHost
         });
     }
 
-    private static PlayerChoiceResult BuildRemoteChoiceResult(Player player)
+    private static PlayerChoiceResult BuildFallbackChoiceResult(SelectionPrompt prompt, List<CardModel> raw)
     {
-        SelectionPrompt? prompt = SelectionCapture.Current;
-        if (prompt == null || prompt.Asked || !ReferenceEquals(prompt.Player, player))
-        {
-            return PlayerChoiceResult.FromIndex(0);
-        }
-
-        prompt.Asked = true;
         try
         {
-            List<CardModel> raw = RemoteCandidates.Rebuild(prompt) ?? new List<CardModel>();
             int min = Math.Max(0, prompt.ExpectMin);
             int max = Math.Max(min, prompt.ExpectMax);
             int desired = Math.Max(min, max > 0 ? 1 : 0);
@@ -255,12 +491,11 @@ internal sealed class VirtualBotHost
             {
                 picked.Add(raw[i]);
             }
-            Log.Info($"{LogPrefix} Auto-selecting {picked.Count}/{raw.Count} card(s) for bot {player.NetId} ({prompt.InnerEntry}, pile={prompt.PileType}).");
             return EncodeRemoteChoice(prompt, raw, picked);
         }
         catch (Exception ex)
         {
-            Log.Warn($"{LogPrefix} Failed to encode remote choice for {prompt.InnerEntry}: {ex.Message}");
+            Log.Warn($"{LogPrefix} Failed to encode fallback remote choice for {prompt.InnerEntry}: {ex.Message}");
             return FallbackChoiceForPrompt(prompt);
         }
     }
@@ -484,89 +719,215 @@ internal sealed class VirtualBotHost
         }
     }
 
-    private bool SyncRosterOnGameThread(
-        VocabCatalog vocab,
-        RemovalRuleTable? removalTable,
-        bool maskRewardRelicBeforeCard)
+    private (bool HasBots, VirtualBotSeat? Seat, LiveFrameSnapshot? Snapshot, int HostVoteActionIndex, bool HostHasVoted, bool MoreReadySeats)
+        SyncAndCaptureNextSeatOnGameThread(
+            VocabCatalog vocab,
+            RemovalRuleTable? removalTable,
+            bool commitSelect,
+            string rulesMode,
+            bool maskRewardRelicBeforeCard,
+            bool maskDominatedPotionDiscard,
+            long modelGeneration)
     {
-        var rm = RunManager.Instance;
-        var run = rm?.DebugOnlyGetState();
-        if (rm?.NetService is not NetHostGameService host || !host.IsConnected || run == null || run.Players.Count <= 1)
+        long tInner = PerfMonitor.Start();
+        try
         {
+            var rm = RunManager.Instance;
+            var run = rm?.DebugOnlyGetState();
+            if (rm?.NetService is not NetHostGameService host || !host.IsConnected || run == null || run.Players.Count <= 1)
+            {
+                lock (_gate)
+                {
+                    if (_seats.Count > 0 || _trackedRun != null)
+                    {
+                        DetachQueueLocked();
+                        _seats.Clear();
+                        _trackedRun = null;
+                    }
+                }
+                return (false, null, null, -1, false, false);
+            }
+
+            VirtualBotSeat? chosenSeat = null;
+            bool moreReady = false;
+            DateTime nowUtc = DateTime.UtcNow;
+
             lock (_gate)
             {
-                if (_seats.Count > 0 || _trackedRun != null)
+                if (!ReferenceEquals(_trackedRun, run))
                 {
                     DetachQueueLocked();
                     _seats.Clear();
-                    _trackedRun = null;
+                    _trackedRun = run;
+                    _lastModelGeneration = modelGeneration;
+                    if (rm.ActionQueueSet != null)
+                    {
+                        _hookedQueue = rm.ActionQueueSet;
+                        _hookedQueue.ActionEnqueued += OnActionEnqueued;
+                    }
+                }
+
+                bool modelChanged = _lastModelGeneration != modelGeneration;
+                if (modelChanged)
+                {
+                    _lastModelGeneration = modelGeneration;
+                }
+
+                Span<ulong> activeIds = stackalloc ulong[4];
+                int activeCount = 0;
+                int playerCount = Math.Min(run.Players.Count, 4);
+                for (int i = 0; i < playerCount; i++)
+                {
+                    var p = run.Players[i];
+                    if (!VirtualBotIds.TryGetSlotIndex(p.NetId, out int slot))
+                    {
+                        continue;
+                    }
+                    activeIds[activeCount++] = p.NetId;
+                    string charId = p.Character?.Id?.Entry ?? VirtualBotIds.NormalizeCharacterId(null, slot);
+
+                    VirtualBotSeat? existing = null;
+                    for (int k = 0; k < _seats.Count; k++)
+                    {
+                        if (_seats[k].NetId == p.NetId)
+                        {
+                            existing = _seats[k];
+                            break;
+                        }
+                    }
+
+                    if (existing == null)
+                    {
+                        var ban = new CycleBanState(
+                            vocab,
+                            commitSelect: commitSelect,
+                            removal: removalTable,
+                            mode: rulesMode,
+                            maskRewardRelicBeforeCard: maskRewardRelicBeforeCard,
+                            maskDominatedPotionDiscard: maskDominatedPotionDiscard);
+                        _seats.Add(new VirtualBotSeat(slot, p.NetId, i, charId, ban, SpireNetRuntime.Instance.StallThreshold));
+                        Log.Info($"{LogPrefix} Attached virtual bot seat {i} ({charId}, netId={p.NetId}).");
+                    }
+                    else
+                    {
+                        existing.SeatIndex = i;
+                        existing.CharacterId = charId;
+                        if (modelChanged)
+                        {
+                            existing.CycleBan = new CycleBanState(
+                                vocab,
+                                commitSelect: commitSelect,
+                                removal: removalTable,
+                                mode: rulesMode,
+                                maskRewardRelicBeforeCard: maskRewardRelicBeforeCard,
+                                maskDominatedPotionDiscard: maskDominatedPotionDiscard);
+                            existing.StallGuard.Reset();
+                        }
+                    }
+                }
+
+                for (int k = _seats.Count - 1; k >= 0; k--)
+                {
+                    bool found = false;
+                    ulong id = _seats[k].NetId;
+                    for (int a = 0; a < activeCount; a++)
+                    {
+                        if (activeIds[a] == id)
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found)
+                    {
+                        _seats.RemoveAt(k);
+                    }
+                }
+
+                if (_seats.Count == 0)
+                {
+                    return (false, null, null, -1, false, false);
+                }
+
+                _seats.Sort(static (a, b) => a.SeatIndex.CompareTo(b.SeatIndex));
+
+                int seatCount = _seats.Count;
+                int startIdx = _roundRobinIndex % seatCount;
+                for (int offset = 0; offset < seatCount; offset++)
+                {
+                    int idx = (startIdx + offset) % seatCount;
+                    var candidate = _seats[idx];
+                    if (nowUtc < candidate.CooldownUntilUtc)
+                    {
+                        continue;
+                    }
+                    if (chosenSeat == null)
+                    {
+                        chosenSeat = candidate;
+                        _roundRobinIndex = (idx + 1) % seatCount;
+                    }
+                    else
+                    {
+                        moreReady = true;
+                        break;
+                    }
                 }
             }
-            return false;
+
+            if (chosenSeat == null)
+            {
+                return (true, null, null, -1, false, false);
+            }
+
+            bool openedChest = chosenSeat.HasOpenedChestThisFloor(run);
+            var snap = LiveFrameCapture.CaptureRemoteSeatFrame(chosenSeat.SeatIndex, openedChest);
+            if (snap == null || snap.Bindings.Count == 0)
+            {
+                return (true, chosenSeat, null, -1, false, moreReady);
+            }
+
+            int hostVoteIdx = -1;
+            bool hostHasVoted = false;
+            if (snap.Kind == DecisionKind.Map && run.Players.Count > 0)
+            {
+                var hostVote = rm.MapSelectionSynchronizer?.GetVote(run.Players[0]);
+                if (hostVote.HasValue)
+                {
+                    hostHasVoted = true;
+                    for (int i = 0; i < snap.Bindings.Count; i++)
+                    {
+                        if (snap.Bindings[i].MapPoint?.coord == hostVote.Value.coord)
+                        {
+                            hostVoteIdx = i;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            return (true, chosenSeat, snap, hostVoteIdx, hostHasVoted, moreReady);
         }
-
-        lock (_gate)
+        finally
         {
-            if (!ReferenceEquals(_trackedRun, run))
-            {
-                DetachQueueLocked();
-                _seats.Clear();
-                _trackedRun = run;
-                if (rm.ActionQueueSet != null)
-                {
-                    _hookedQueue = rm.ActionQueueSet;
-                    _hookedQueue.ActionEnqueued += OnActionEnqueued;
-                }
-            }
-
-            var activeIds = new HashSet<ulong>();
-            for (int i = 0; i < run.Players.Count; i++)
-            {
-                var p = run.Players[i];
-                if (!VirtualBotIds.TryGetSlotIndex(p.NetId, out int slot))
-                {
-                    continue;
-                }
-                activeIds.Add(p.NetId);
-                string charId = p.Character?.Id?.Entry ?? VirtualBotIds.NormalizeCharacterId(null, slot);
-
-                var existing = _seats.Find(s => s.NetId == p.NetId);
-                if (existing == null)
-                {
-                    var ban = new CycleBanState(
-                        vocab,
-                        commitSelect: true,
-                        removal: removalTable,
-                        mode: "free",
-                        maskRewardRelicBeforeCard: maskRewardRelicBeforeCard);
-                    _seats.Add(new VirtualBotSeat(slot, p.NetId, i, charId, ban, SpireNetRuntime.Instance.StallThreshold));
-                    Log.Info($"{LogPrefix} Attached virtual bot seat {i} ({charId}, netId={p.NetId}).");
-                }
-                else
-                {
-                    existing.SeatIndex = i;
-                    existing.CharacterId = charId;
-                }
-            }
-
-            _seats.RemoveAll(s => !activeIds.Contains(s.NetId));
-            _seats.Sort(static (a, b) => a.SeatIndex.CompareTo(b.SeatIndex));
-            return _seats.Count > 0;
+            PerfMonitor.Record("bot.cap.gt", PerfMonitor.ElapsedMs(tInner), 20.0);
         }
     }
 
     private async Task BotLoopAsync(CancellationToken ct)
     {
+        int nextDelayMs = 150;
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                await Task.Delay(150, ct);
+                await Task.Delay(nextDelayMs, ct);
             }
             catch (OperationCanceledException)
             {
                 return;
             }
+
+            nextDelayMs = 150;
 
             if (SpireNetRuntime.Instance.IsPaused)
             {
@@ -578,133 +939,100 @@ internal sealed class VirtualBotHost
                     out var worker,
                     out var vocab,
                     out var removalTable,
-                    out bool maskRewardRelicBeforeCard)
+                    out bool commitSelect,
+                    out string rulesMode,
+                    out bool maskRewardRelicBeforeCard,
+                    out bool maskDominatedPotionDiscard,
+                    out long modelGeneration)
                 || tokenizer == null
                 || worker == null
                 || vocab == null)
             {
+                nextDelayMs = 500;
                 continue;
             }
 
-            bool hasBots;
+            (bool HasBots, VirtualBotSeat? Seat, LiveFrameSnapshot? Snapshot, int HostVoteActionIndex, bool HostHasVoted, bool MoreReadySeats) polled;
+            long tCap = PerfMonitor.Start();
             try
             {
-                hasBots = await GameThread.InvokeAsync(() =>
-                    SyncRosterOnGameThread(vocab, removalTable, maskRewardRelicBeforeCard));
+                polled = await GameThread.InvokeAsync(() =>
+                    SyncAndCaptureNextSeatOnGameThread(
+                        vocab,
+                        removalTable,
+                        commitSelect,
+                        rulesMode,
+                        maskRewardRelicBeforeCard,
+                        maskDominatedPotionDiscard,
+                        modelGeneration));
+                if (polled.HasBots)
+                {
+                    PerfMonitor.Record("bot.cap.wait", PerfMonitor.ElapsedMs(tCap), 80.0);
+                }
             }
             catch (Exception ex)
             {
-                Log.Warn($"SyncRosterOnGameThread failed: {ex.GetType().Name}: {ex.Message}");
+                Log.Warn($"SyncAndCaptureNextSeatOnGameThread failed: {ex.GetType().Name}: {ex.Message}");
                 continue;
             }
 
-            if (!hasBots)
+            if (!polled.HasBots)
+            {
+                nextDelayMs = 1000;
+                continue;
+            }
+
+            if (polled.Seat == null)
             {
                 continue;
             }
 
-            VirtualBotSeat? seat;
-            lock (_gate)
+            if (polled.Snapshot == null || polled.Snapshot.Bindings.Count == 0)
             {
-                if (_seats.Count == 0)
+                polled.Seat.Status = "Waiting";
+                if (polled.MoreReadySeats)
                 {
-                    continue;
+                    nextDelayMs = 35;
                 }
-                int idx = _roundRobinIndex % _seats.Count;
-                _roundRobinIndex = (idx + 1) % _seats.Count;
-                seat = _seats[idx];
-            }
-
-            if (DateTime.UtcNow < seat.CooldownUntilUtc)
-            {
                 continue;
             }
 
-            await StepSeatAsync(seat, tokenizer, worker, ct);
+            bool acted = await StepCapturedSeatAsync(
+                polled.Seat,
+                polled.Snapshot,
+                polled.HostVoteActionIndex,
+                polled.HostHasVoted,
+                tokenizer,
+                worker,
+                ct);
+
+            if (polled.MoreReadySeats)
+            {
+                nextDelayMs = acted ? 25 : 40;
+            }
         }
     }
 
-    private async Task StepSeatAsync(
+    private async Task<bool> StepCapturedSeatAsync(
         VirtualBotSeat seat,
+        LiveFrameSnapshot snapshot,
+        int hostVoteActionIndex,
+        bool hostHasVoted,
         SpireFrameTokenizer tokenizer,
         InferenceWorker worker,
         CancellationToken ct)
     {
-        (LiveFrameSnapshot? Snapshot, int HostVoteActionIndex, bool HostHasVoted) captured;
-        long tCap = PerfMonitor.Start();
-        try
-        {
-            captured = await GameThread.InvokeAsync<(LiveFrameSnapshot?, int, bool)>(() =>
-            {
-                long tInner = PerfMonitor.Start();
-                try
-                {
-                    var rm = RunManager.Instance;
-                    var run = rm?.DebugOnlyGetState();
-                    if (rm == null || run == null)
-                    {
-                        return (null, -1, false);
-                    }
-
-                    bool openedChest = seat.HasOpenedChestThisFloor(run);
-                    var snap = LiveFrameCapture.CaptureRemoteSeatFrame(seat.SeatIndex, openedChest);
-                    if (snap == null || snap.Bindings.Count == 0)
-                    {
-                        return (null, -1, false);
-                    }
-
-                    int hostVoteIdx = -1;
-                    bool hostHasVoted = false;
-                    if (snap.Kind == DecisionKind.Map && run.Players.Count > 0)
-                    {
-                        var hostVote = rm.MapSelectionSynchronizer?.GetVote(run.Players[0]);
-                        if (hostVote.HasValue)
-                        {
-                            hostHasVoted = true;
-                            for (int i = 0; i < snap.Bindings.Count; i++)
-                            {
-                                if (snap.Bindings[i].MapPoint?.coord == hostVote.Value.coord)
-                                {
-                                    hostVoteIdx = i;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    return (snap, hostVoteIdx, hostHasVoted);
-                }
-                finally
-                {
-                    PerfMonitor.Record("bot.cap.gt", PerfMonitor.ElapsedMs(tInner), 20.0);
-                }
-            });
-            PerfMonitor.Record("bot.cap.wait", PerfMonitor.ElapsedMs(tCap), 80.0);
-        }
-        catch (Exception ex)
-        {
-            seat.Status = $"Capture error: {ex.Message}";
-            return;
-        }
-
-        if (captured.Snapshot == null || captured.Snapshot.Bindings.Count == 0)
-        {
-            seat.Status = "Waiting";
-            return;
-        }
-
-        var snapshot = captured.Snapshot;
         int chosenIdx = -1;
 
         if (snapshot.Kind == DecisionKind.Map)
         {
             var voteMode = SpireNetRuntime.Instance.MapVoteMode;
-            if (MapVoteResolver.ShouldWaitForHost(voteMode, captured.HostHasVoted))
+            if (MapVoteResolver.ShouldWaitForHost(voteMode, hostHasVoted))
             {
                 seat.Status = "Waiting for host map vote";
-                return;
+                return false;
             }
-            if (MapVoteResolver.TryResolveForcedAction(voteMode, captured.HostVoteActionIndex, out int forcedIdx)
+            if (MapVoteResolver.TryResolveForcedAction(voteMode, hostVoteActionIndex, out int forcedIdx)
                 && forcedIdx < snapshot.Bindings.Count)
             {
                 chosenIdx = forcedIdx;
@@ -717,24 +1045,34 @@ internal sealed class VirtualBotHost
         {
             SpireSample sample;
             int[] banned;
+            string stateKeyHex;
             try
             {
                 frame = ObsFrame.Parse(snapshot.FrameBytes);
                 sample = tokenizer.Encode(frame);
                 seat.CycleBan.Observe(frame, sample);
                 banned = seat.CycleBan.ActiveBans;
+                stateKeyHex = seat.CycleBan.LastStateKeyHex ?? CycleBanState.ComputeStateKeyHex(sample);
             }
             catch (Exception ex)
             {
                 seat.Status = $"Tokenize error: {ex.Message}";
-                return;
+                return false;
+            }
+
+            if (seat.StallGuard.RecordState(stateKeyHex))
+            {
+                seat.StallGuard.Reset();
+                seat.CooldownUntilUtc = DateTime.UtcNow.AddSeconds(1.5);
+                seat.Status = "Stall backoff";
+                return false;
             }
 
             try
             {
                 var batch = tokenizer.Collate(sample);
                 long gen = Interlocked.Increment(ref _inferenceGeneration);
-                result = await InferAsync(worker, gen, batch, sample.NActions, banned, ct);
+                result = await InferAsync(worker, gen, batch, sample.NActions, banned, $"bot:{seat.SeatIndex}", ct);
                 if (result != null)
                 {
                     PerfMonitor.Record("bot.infer", result.LatencyMs, 150.0);
@@ -742,17 +1080,17 @@ internal sealed class VirtualBotHost
             }
             catch (OperationCanceledException)
             {
-                return;
+                return false;
             }
             catch (Exception ex)
             {
                 seat.Status = $"Inference error: {ex.Message}";
-                return;
+                return false;
             }
 
             if (result == null || result.ChosenAction < 0 || result.ChosenAction >= snapshot.Bindings.Count)
             {
-                return;
+                return false;
             }
             chosenIdx = result.ChosenAction;
         }
@@ -804,12 +1142,25 @@ internal sealed class VirtualBotHost
                     PerfMonitor.Record("bot.exec.gt", PerfMonitor.ElapsedMs(tExec), 20.0);
                 }
             });
-            seat.Status = ok ? $"Done: {binding.Label}" : $"Skipped: {binding.Label}";
+            if (ok)
+            {
+                seat.StallGuard.RecordSuccess();
+                seat.Status = $"Done: {binding.Label}";
+                return true;
+            }
+            if (seat.StallGuard.RecordFailure())
+            {
+                seat.StallGuard.Reset();
+                seat.CooldownUntilUtc = DateTime.UtcNow.AddMilliseconds(600);
+            }
+            seat.Status = $"Skipped: {binding.Label}";
+            return false;
         }
         catch (Exception ex)
         {
             seat.Status = $"Exec error: {ex.Message}";
             Log.Warn($"{LogPrefix} Bot seat {seat.SeatIndex} action {binding.Label} failed: {ex.Message}");
+            return false;
         }
     }
 
@@ -819,6 +1170,7 @@ internal sealed class VirtualBotHost
         CollatedBatch batch,
         int nActions,
         IReadOnlyCollection<int> bannedActions,
+        string sourceKey,
         CancellationToken ct)
     {
         var tcs = new TaskCompletionSource<InferenceResult?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -842,7 +1194,8 @@ internal sealed class VirtualBotHost
                 }
             },
             temperature: 0f,
-            topK: 3);
+            topK: 3,
+            sourceKey: sourceKey);
         return await tcs.Task.ConfigureAwait(false);
     }
 }
