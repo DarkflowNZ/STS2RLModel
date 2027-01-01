@@ -1,0 +1,13 @@
+{
+  "id": "MoreCardRewardAlternatives",
+  "pck_name": "MoreCardRewardAlternatives",
+  "name": "More Card Reward Alternatives",
+  "author": "SpireNet",
+  "description": "Removes the 2-alternative limit on card reward screens and assigns distinct hotkeys to extra alternatives.",
+  "version": "1.0.0",
+  "min_game_version": "0.111.1",
+  "has_pck": true,
+  "has_dll": true,
+  "dependencies": [],
+  "affects_gameplay": false
+}

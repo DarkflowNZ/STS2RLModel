@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <AssemblyName>MoreCardRewardAlternatives</AssemblyName>
+    <RootNamespace>MoreCardRewardAlternatives</RootNamespace>
+    <SpireSts2Ref>Plain</SpireSts2Ref>
+  </PropertyGroup>
+
+</Project>
