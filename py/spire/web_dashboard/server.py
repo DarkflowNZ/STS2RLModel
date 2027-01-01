@@ -303,7 +303,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
             if path == "/api/control/kill":
                 settings = P.load_settings(repo)
-                pid = int(body.get("pid", 0))
+                raw_pid = body.get("pid")
+                if isinstance(raw_pid, bool) or not isinstance(raw_pid, (int, str)):
+                    raise ValueError("pid must be an integer")
+                try:
+                    pid = int(raw_pid)
+                except ValueError as exc:
+                    raise ValueError("pid must be an integer") from exc
                 force = bool(body.get("force", False))
                 self._send_json(P.kill_process(settings, pid, force=force))
                 return

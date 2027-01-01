@@ -1206,6 +1206,8 @@ def _frame_bytes(f: Frame) -> bytes | bytearray | memoryview:
         parts.append(np.array([HDRAW_TABLE, hd.shape[0], HDRAW_N_COLS, off + DIR_STRIDE * WORD, f.hd_hash], np.int32))
         parts.append(hd.ravel())
         off += DIR_STRIDE * WORD + hd.size * WORD
+    head[int(H.FRAME_BYTES)] = off
+    head[int(H.FLAGS)] &= ~_F_ELIDED
     return np.concatenate(parts).astype("<i4").tobytes()
 
 
@@ -2076,16 +2078,27 @@ class Tokenizer:
         ``act_mask`` (B, A) bool, ``kid_mask`` (Nk,) bool, ``var_mask`` (Nv,) bool, ``cond`` (B, 6)
         int64.
         """
-        nat = self.shape_of(samples) if samples else None
-        if nat is None:
+        if not samples:
             raise ValueError("empty batch")
+        cfg = self.config
+        counts = np.array([s.counts for s in samples], np.int64)
+        n_edge = np.array([s.edges.shape[0] for s in samples], np.int64)
+        se = int(n_edge.sum())
+        nat = BatchShape(
+            len(samples),
+            cfg.bucket(int(counts[:, 0].max())),
+            _align(int(counts[:, 3].max()), cfg.action_align),
+            _align(int(counts[:, 1].sum()), cfg.child_align),
+            _align(int(counts[:, 2].sum()), cfg.child_align),
+            _align(se, cfg.child_align),
+            int(counts.sum()),
+        )
         if shape is None:
             shape = nat
         elif not shape.fits(nat):
             raise ValueError(f"batch {nat} does not fit {shape}")
         B, T, A, Nk, Nv = shape.batch, shape.tokens, shape.actions, shape.kids, shape.vars
         b = len(samples)
-        counts = np.array([s.counts for s in samples], np.int64)
         nt, nk, nv, na = counts.T
         BT = B * T
         N = BT + Nk + Nv + B * A
@@ -2100,16 +2113,21 @@ class Tokenizer:
         n_rows = counts.sum(1)
         row0 = np.cumsum(n_rows) - n_rows
 
-        raw = np.zeros((M, self.width), np.int16)
-        raw[:total] = np.concatenate([s.raw for s in samples])
-        types = np.zeros(M, np.int64)
+        raw = np.empty((M, self.width), np.int16)
+        if M > total:
+            raw[total:] = 0
+        if _native is not None and hasattr(_native, "concat_into"):
+            _native.concat_into([s.raw for s in samples], raw[:total])
+        else:
+            raw[:total] = np.concatenate([s.raw for s in samples])
+        types = np.empty(M, np.int64)
+        if M > total:
+            types[total:] = 0
         types[:total] = np.concatenate([s.types for s in samples])
         rel = np.full((M, 3), N, np.int64)
         r = np.concatenate([s.rel for s in samples]).astype(np.int64)
         rel[:total] = dest_ext[np.where(r >= 0, r + np.repeat(row0, n_rows)[:, None], total)]
 
-        n_edge = np.array([s.edges.shape[0] for s in samples], np.int64)
-        se = int(n_edge.sum())
         edges = np.zeros((shape.edges, 3), np.int64)
         edges[:, :2] = N
         if se:
@@ -2278,6 +2296,28 @@ class Tokenizer:
         return BatchShape(len(idx), cfg.bucket(t_max), _align(a_max, cfg.action_align), _align(k_sum, ca),
                           _align(v_sum, ca), _align(n_edge, ca), int(c.sum()))
 
+    def collate_block(self, blk: SampleBlock, idx: NDArray[np.integer]) -> Batch:
+        idx = np.ascontiguousarray(idx, np.int64)
+        nat = self.shape_block(blk, idx)
+        B, T, A, M = nat.batch, nat.tokens, nat.actions, nat.rows
+        o: dict[str, NDArray[Any]] = {
+            "types": np.empty(M, np.int64),
+            "raw": np.empty((M, self.width), np.int16),
+            "rel": np.empty((M, 3), np.int64),
+            "dest": np.empty(M, np.int64),
+            "edges": np.empty((nat.edges, 3), np.int64),
+            "tok_mask": np.empty((B, T), np.bool_),
+            "act_mask": np.empty((B, A), np.bool_),
+            "kid_mask": np.empty(nat.kids, np.bool_),
+            "var_mask": np.empty(nat.vars, np.bool_),
+            "cond": np.empty((B, 6), np.int64),
+            "history": np.empty((B, history_width(self.width)), np.int16),
+        }
+        if blk.ban_cards is not None:
+            o["ban_card_ids"] = np.empty((B, MAX_RANDOM_BAN_CARDS), np.int16)
+        self.collate_block_into(blk, idx, nat, o)
+        return {k: torch.from_numpy(v) for k, v in o.items()}
+
     def collate_block_into(self, blk: SampleBlock, idx: NDArray[np.integer], shape: "BatchShape",
                            o: Mapping[str, NDArray[Any]]) -> None:
         """:meth:`collate` of ``[blk[i] for i in idx]`` with ``shape`` into the arrays ``o`` (every key of a
@@ -2411,14 +2451,17 @@ class FeatureDecoder(nn.Module):
         x, y = xi.float(), yi.float()
         mode, scale = self.num_mode[t], self.num_scale[t]
         sx = x * scale
-        out = torch.where(mode == int(Mode.LIN), sx, symlog(sx))
+        sym_in = torch.where(
+            mode == int(Mode.SYMDIFF),
+            (x - y) * scale,
+            torch.where(mode == int(Mode.SYMPROD), sx * y, sx),
+        )
+        out = torch.where(mode == int(Mode.LIN), sx, symlog(sym_in))
         out = torch.where(mode == int(Mode.BIT), ((xi >> self.num_arg[t]) & 1).float(), out)
         out = torch.where(mode == int(Mode.EQ), (xi == self.num_arg[t]).float(), out)
         missing = xi == -1
         out = torch.where(mode == int(Mode.MISS), missing.float(), out)
         out = torch.where(mode == int(Mode.RATIO), (x / y.clamp(min=1.0)).clamp(-2.0, 2.0), out)
-        out = torch.where(mode == int(Mode.SYMDIFF), symlog((x - y) * scale), out)
-        out = torch.where(mode == int(Mode.SYMPROD), symlog(sx * y), out)
         out = out.masked_fill(self.num_null[t] & missing, 0.0)
         wide = out.new_zeros(out.shape[0], self.n_wide + 1).scatter_(1, self.num_wcol[t], out)
         return ids, wide[:, : self.n_wide]

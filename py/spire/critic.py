@@ -239,12 +239,14 @@ def optimizer_groups(
     the tower's decay / no-decay groups by the same rule, tagged ``critic: True`` with ``lr = critic_lr``,
     followed by dedicated ``public_inputs_v2``, ``fool_mech``, ``crystal_mech``, and ``class_deck_mech``
     decay / no-decay groups when present."""
-    tower = getattr(net, "critic")
+    tower = net.critic
     assert isinstance(tower, CriticTower), "optimizer_groups needs a network with the critic tower"
     no_decay: set[int] = set()
     for mod in net.modules():
         if isinstance(mod, (nn.Embedding, nn.LayerNorm, nn.BatchNorm1d, nn.GroupNorm)):
             no_decay.update(id(p) for p in mod.parameters(recurse=False))
+        elif getattr(mod, "char_experts", 0) > 0:
+            no_decay.update((id(mod.exp_b1), id(mod.exp_b2)))
     mine = {id(p) for p in tower.parameters()}
     trunk: list[nn.Parameter] = []
     pv2: list[nn.Parameter] = []
@@ -298,4 +300,4 @@ def optimizer_groups(
 
 def tower_parameters(net: nn.Module) -> set[int]:
     """ids of the tower's parameters."""
-    return {id(p) for p in getattr(net, "critic").parameters()}
+    return {id(p) for p in net.critic.parameters()}

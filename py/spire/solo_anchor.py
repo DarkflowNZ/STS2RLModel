@@ -233,20 +233,31 @@ class SoloAnchorBank:
         row_to_slot_np = np.full(total, -1, dtype=np.int64)
         groups: dict[int, list[tuple[int, int]]] = {}
         is_block = hasattr(samples, "cond")
-        for r in rows:
-            ri = int(r)
-            if is_block:
-                cond = samples.cond[ri]
-                ntok = int(samples.counts[ri, 0])
-            else:
+        if is_block:
+            rows_arr = np.asarray(rows, dtype=np.int64)
+            cond_arr = samples.cond[rows_arr]
+            toks_arr = samples.counts[rows_arr, 0]
+            if cfg.solo_only:
+                keep = cond_arr[:, 1] == 1
+                rows_arr = rows_arr[keep]
+                cond_arr = cond_arr[keep]
+                toks_arr = toks_arr[keep]
+            cids_arr = cond_arr[:, 2].astype(np.int64)
+            for cid in np.unique(cids_arr).tolist():
+                if cid in self.teachers:
+                    m = cids_arr == cid
+                    groups[cid] = list(zip(toks_arr[m].astype(int).tolist(), rows_arr[m].astype(int).tolist()))
+        else:
+            for r in rows:
+                ri = int(r)
                 s = samples[ri]
                 cond = s.cond
                 ntok = int(s.n_tokens)
-            if cfg.solo_only and int(cond[1]) != 1:
-                continue
-            cid = int(cond[2])
-            if cid in self.teachers:
-                groups.setdefault(cid, []).append((ntok, ri))
+                if cfg.solo_only and int(cond[1]) != 1:
+                    continue
+                cid = int(cond[2])
+                if cid in self.teachers:
+                    groups.setdefault(cid, []).append((ntok, ri))
         if not groups:
             return AnchorCache(
                 row_to_slot=torch.as_tensor(row_to_slot_np, dtype=torch.long, device=self.device),
@@ -282,7 +293,11 @@ class SoloAnchorBank:
                 t_net = self.teachers[cid]
                 for b_rows in batches:
                     yield_if_contended()
-                    collated = tok.collate([samples[r] for r in b_rows])
+                    collated = (
+                        tok.collate_block(samples, np.asarray(b_rows, dtype=np.int64))
+                        if is_block and hasattr(tok, "collate_block")
+                        else tok.collate([samples[r] for r in b_rows])
+                    )
                     sub_batch = prepare_batch_for_device(collated, t_net, self.device, non_blocking=True)
                     if clear_pos:
                         raw = sub_batch["raw"].clone()
@@ -328,16 +343,31 @@ class SoloAnchorBank:
         acc: Tensor,
         *,
         has_anchor: bool | None = None,
+        anch_pos: Tensor | None = None,
+        sub_slots: Tensor | None = None,
     ) -> Tensor:
         if has_anchor is False:
             return s_logits.new_zeros(())
-        slots = cache.row_to_slot[row_indices]
-        anch = slots >= 0
-        if has_anchor is None and not bool(anch.any()):
-            return s_logits.new_zeros(())
-        sub_slots = slots[anch]
-        t_logits = cache.t_logits[sub_slots]
-        t_value = cache.t_value[sub_slots]
+        if anch_pos is not None and sub_slots is not None:
+            t_logits = cache.t_logits[sub_slots]
+            t_value = cache.t_value[sub_slots]
+            eps_sub = None if (self.smooth is None or kinds is None) else self.smooth[kinds[anch_pos]]
+            s_log_sub = s_logits[anch_pos]
+            s_val_sub = s_value[anch_pos]
+            pmf_sub = pmf[anch_pos]
+        else:
+            slots = cache.row_to_slot[row_indices]
+            anch = slots >= 0
+            if has_anchor is None and not bool(anch.any()):
+                return s_logits.new_zeros(())
+            pos = torch.nonzero(anch, as_tuple=False).squeeze(1)
+            sub_slots = slots[pos]
+            t_logits = cache.t_logits[sub_slots]
+            t_value = cache.t_value[sub_slots]
+            eps_sub = None if (self.smooth is None or kinds is None) else self.smooth[kinds[pos]]
+            s_log_sub = s_logits[pos]
+            s_val_sub = s_value[pos]
+            pmf_sub = pmf[pos]
         a_full = int(s_logits.shape[1])
         if t_logits.shape[1] < a_full:
             pad = torch.full(
@@ -349,10 +379,6 @@ class SoloAnchorBank:
             t_logits = torch.cat([t_logits, pad], dim=1)
         elif t_logits.shape[1] > a_full:
             t_logits = t_logits[:, :a_full]
-        eps_sub = None if (self.smooth is None or kinds is None) else self.smooth[kinds[anch]]
-        s_log_sub = s_logits[anch]
-        s_val_sub = s_value[anch]
-        pmf_sub = pmf[anch]
         kl, dv2, agree = kick_terms(s_log_sub, s_val_sub, t_logits, t_value, eps_sub)
         valid_sub = torch.ones_like(pmf_sub)
         loss = s_logits.new_zeros(())

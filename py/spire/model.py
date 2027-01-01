@@ -343,91 +343,86 @@ def _static_matrix(catalog: Catalog, cat: str, rows: int, levels: int) -> tuple[
     return out.reshape(rows * levels, -1), valid.reshape(-1)
 
 
-_COMPILED_MECH_CACHE: dict[tuple[Any, ...], Callable[..., tuple[Tensor, Tensor]]] = {}
-_COMPILED_MECH_LOCK = threading.Lock()
-
-
 def _get_compiled_mech_fn(
     net: "SpireNet",
     dev: torch.device,
     out_dtype: torch.dtype,
+    has_map: bool,
 ) -> Callable[..., tuple[Tensor, Tensor]]:
     mslots = net._mech_slots
     assert mslots is not None
     r_mod = net.relic_mech
     c_mod = net.class_mech
     t_mod = net.tactical_mech
-    key = (
-        str(dev),
-        net.layout_hash,
-        net._catalog_hash if net._catalog_hash != 0 else id(net),
-        r_mod is not None,
-        c_mod is not None,
-        t_mod is not None,
-        bool(mslots.has_turn),
-        bool(getattr(t_mod, "_dark_orb_fix", False)),
-        out_dtype,
+    cache: dict[tuple[str, torch.dtype, bool], Callable[..., tuple[Tensor, Tensor]]] = getattr(
+        net, "_compiled_mech_fns", None
     )
-    fn = _COMPILED_MECH_CACHE.get(key)
+    if cache is None:
+        cache = {}
+        net._compiled_mech_fns = cache
+    key = (str(dev), out_dtype, bool(has_map))
+    fn = cache.get(key)
     if fn is not None:
         return fn
-    with _COMPILED_MECH_LOCK:
-        fn = _COMPILED_MECH_CACHE.get(key)
-        if fn is not None:
-            return fn
-        seat_cols = net._mech_seat_cols
-        turn_cols = net._mech_turn_cols if mslots.has_turn else None
-        orb_tbl = net._mech_orb_type_tbl if (c_mod is not None or t_mod is not None) else None
-        has_r = r_mod is not None
-        has_c = c_mod is not None
-        has_t = t_mod is not None
+    seat_cols = net._mech_seat_cols
+    turn_cols = net._mech_turn_cols if mslots.has_turn else None
+    orb_tbl = net._mech_orb_type_tbl if (c_mod is not None or t_mod is not None) else None
+    has_r = r_mod is not None
+    has_c = c_mod is not None
+    has_t = t_mod is not None
 
-        def _mech_feats(
-            types: Tensor,
-            raw: Tensor,
-            rel: Tensor,
-            edges: Tensor,
-            dest: Tensor,
-            B: int,
-            T: int,
-        ) -> tuple[Tensor, Tensor]:
-            with torch.no_grad():
-                shared = build_mech_shared(
-                    mslots,
-                    seat_cols,
-                    turn_cols,
-                    orb_tbl,
-                    types,
-                    raw,
-                    rel,
-                    dest,
-                    B,
-                    T,
-                    need_relic=has_r,
-                    need_class=has_c,
-                    need_tactical=has_t,
+    def _mech_feats(
+        types: Tensor,
+        raw: Tensor,
+        rel: Tensor,
+        edges: Tensor,
+        dest: Tensor,
+        B: int,
+        T: int,
+    ) -> tuple[Tensor, Tensor]:
+        with torch.no_grad():
+            shared = build_mech_shared(
+                mslots,
+                seat_cols,
+                turn_cols,
+                orb_tbl,
+                types,
+                raw,
+                rel,
+                dest,
+                B,
+                T,
+                need_relic=has_r,
+                need_class=has_c,
+                need_tactical=has_t,
+            )
+            ent_feats: list[Tensor] = []
+            g_feats: list[Tensor] = []
+            if r_mod is not None:
+                ef, _, gf, _, _ = r_mod.extract_mech(
+                    types, raw, rel, dest, B, T, out_dtype, shared=shared, return_weights=False
                 )
-                ent_feats: list[Tensor] = []
-                g_feats: list[Tensor] = []
-                if r_mod is not None:
-                    ef, _, gf, _, _ = r_mod.extract_mech(types, raw, rel, dest, B, T, out_dtype, shared=shared)
-                    ent_feats.extend(ef)
-                    g_feats.append(gf)
-                if c_mod is not None:
-                    ef, _, gf, _, _ = c_mod.extract_mech(types, raw, rel, dest, B, T, out_dtype, shared=shared)
-                    ent_feats.extend(ef)
-                    g_feats.append(gf)
-                if t_mod is not None:
-                    ef, _, gf, _, _ = t_mod.extract_mech(types, raw, rel, edges, dest, B, T, out_dtype, shared=shared)
-                    ent_feats.extend(ef)
-                    g_feats.append(gf)
-                feat_all = torch.cat(ent_feats, dim=1)
-                g_all = g_feats[0] if len(g_feats) == 1 else torch.cat(g_feats, dim=1)
-                return feat_all, g_all
+                ent_feats.extend(ef)
+                g_feats.append(gf)
+            if c_mod is not None:
+                ef, _, gf, _, _ = c_mod.extract_mech(
+                    types, raw, rel, dest, B, T, out_dtype, shared=shared, return_weights=False
+                )
+                ent_feats.extend(ef)
+                g_feats.append(gf)
+            if t_mod is not None:
+                ef, _, gf, _, _ = t_mod.extract_mech(
+                    types, raw, rel, edges, dest, B, T, out_dtype, shared=shared, has_map=has_map, return_weights=False
+                )
+                ent_feats.extend(ef)
+                g_feats.append(gf)
+            feat_all = torch.cat(ent_feats, dim=1)
+            g_all = g_feats[0] if len(g_feats) == 1 else torch.cat(g_feats, dim=1)
+            return feat_all, g_all
 
-        compiled = torch.compile(_mech_feats, dynamic=True)
-        _COMPILED_MECH_CACHE[key] = compiled
-        return compiled
+    compiled = torch.compile(_mech_feats, dynamic=True)
+    cache[key] = compiled
+    return compiled
 
 
 def prepare_batch_for_device(
@@ -937,25 +932,30 @@ class SpireNet(nn.Module):
         if self.coop_screen is None:
             legacy = self.in_proj(features)
             weight = self.in_proj.weight
+            base = features
+            extra = None
         else:
-            # Widening GEMM's reduction can change old floating-point bits even
-            # when the added columns are zero. Preserve its original shape.
             base = features[:, :self._legacy_input_width].contiguous()
             weight = self.in_proj.weight[:, :self._legacy_input_width].contiguous()
             legacy = F.linear(base, weight, self.in_proj.bias)
             extra = F.linear(features[:, self._legacy_input_width:],
                              self.in_proj.weight[:, self._legacy_input_width:])
-            features = base
         if self.multiseat_intent_missing is None:
             result = legacy
         else:
-            weight = weight.index_copy(1, self._intent_missing_columns, self.multiseat_intent_missing)
-            projected = F.linear(features, weight, self.in_proj.bias)
             intent_like = types == int(Ent.INTENT)
-            if self.forecast_in is not None:  # forecast rows mirror the intent columns, so their override too
+            if self.forecast_in is not None:
                 intent_like = intent_like | (types == int(Ent.FORECAST))
-            result = torch.where((intent_like & multi).unsqueeze(-1), projected, legacy)
-        return result if self.coop_screen is None else result + extra
+            mask = intent_like & multi
+            if not base.is_cuda:
+                w_alt = weight.index_copy(1, self._intent_missing_columns, self.multiseat_intent_missing)
+                projected = F.linear(base, w_alt, self.in_proj.bias)
+                result = torch.where(mask.unsqueeze(-1), projected, legacy)
+            else:
+                dw = self.multiseat_intent_missing - weight[:, self._intent_missing_columns]
+                delta = F.linear(base[:, self._intent_missing_columns], dw)
+                result = torch.where(mask.unsqueeze(-1), legacy + delta, legacy)
+        return result if extra is None else result + extra
 
     def _coop_screen_features(self, types: Tensor, raw: Tensor) -> Tensor:
         assert self.coop_screen is not None
@@ -1019,13 +1019,26 @@ class SpireNet(nn.Module):
         if self.training and p > 0 and self.static.cats:
             drop = self.id_droppable[ids] & (torch.rand(ids.shape[0], 1, device=ids.device) < p)
             ids = ids.masked_fill(drop, 0)
-        table = torch.cat([self.ids.weight, self.static(self.ids.weight)])
+        if not self.training and not torch.is_grad_enabled() and is_eager_cuda:
+            ids_w = self.ids.weight
+            t_key = (
+                ids_w.device,
+                ids_w.dtype,
+                ids_w._version,
+                *(p._version for p in self.static.parameters()),
+            )
+            cached = getattr(self, "_eval_table_cache", None)
+            if cached is not None and cached[0] == t_key:
+                table = cached[1]
+            else:
+                table = torch.cat([ids_w, self.static(ids_w)])
+                self._eval_table_cache = (t_key, table)
+        else:
+            table = torch.cat([self.ids.weight, self.static(self.ids.weight)])
         e_id = embedding_bag_sum(ids, table, self.bag_atomic)
         if self.multiseat_intent_missing is None and self.coop_screen is None:
             x = self.in_proj(torch.cat([e_id, wide], 1)) + self.type_emb(dec_types)
         else:
-            # INTENT owner links point at creature tokens (also with pool_children=False).
-            # Other rows' links can be null/actions; entity type masks their selector.
             owner_sample = (batch["rel"][:, 0] // T).clamp(0, B - 1)
             multi = batch["cond"][owner_sample, 1] > 1
             x = self._project_entities(torch.cat([e_id, wide], 1), dec_types, multi) + self.type_emb(dec_types)
@@ -1054,7 +1067,8 @@ class SpireNet(nn.Module):
                 and not (has_f or has_cd)
             )
             if use_compiled_mechs:
-                mech_fn = _get_compiled_mech_fn(self, x.device, x.dtype)
+                has_map = ent_mask is None or ((ent_mask & (1 << int(Ent.MAP_NODE))) != 0)
+                mech_fn = _get_compiled_mech_fn(self, x.device, x.dtype, has_map=has_map)
                 feat_all, g_all = mech_fn(types, batch["raw"], batch["rel"], batch["edges"], dest, B, T)
                 ent_weights_c: list[Tensor] = []
                 g_pre_ws_c: list[Tensor] = []
@@ -1190,10 +1204,11 @@ class SpireNet(nn.Module):
         kid_type_only: Tensor | None = None
         kid_raw: Tensor | None = None
         if so is not None or pv2 is not None:
-            full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
-            full_raw = batch["raw"].new_zeros(N + 2, batch["raw"].shape[1]).index_copy(0, dest, batch["raw"])
-            tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
-            tok_raw, kid_raw = full_raw[:BT], full_raw[k0:v0]
+            dest_tk = torch.where(dest < v0, dest, v0)
+            tk_types = types.new_zeros(v0 + 1).index_copy(0, dest_tk, types)
+            tk_raw = batch["raw"].new_zeros(v0 + 1, batch["raw"].shape[1]).index_copy(0, dest_tk, batch["raw"])
+            tok_types, kid_type_only = tk_types[:BT], tk_types[k0:v0]
+            tok_raw, kid_raw = tk_raw[:BT], tk_raw[k0:v0]
             if so is not None and (ent_mask is None or ((ent_mask & (1 << int(Ent.STRUCT_REF))) != 0)):
                 P_v0 = so.apply_struct_refs_v0(P_v0, kid_type_only, kid_raw, R[k0:v0, 0], R[:, 0], table, T, BT, v0, N)
             if pv2 is not None and (ent_mask is None or ((ent_mask & (1 << int(Ent.PUB_CARD_META))) != 0)):

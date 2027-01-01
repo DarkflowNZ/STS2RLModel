@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import os
 import re
 import shlex
@@ -26,6 +27,7 @@ _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _CHARS_RE = re.compile(r"^[A-Z,]+$")
 
 _STATUS_LOCK = threading.Lock()
+_STATUS_PROBE_LOCK = threading.Lock()
 _STATUS_CACHE: tuple[float, dict[str, Any]] | None = None
 _STATUS_TTL_S = 3.0
 
@@ -209,73 +211,77 @@ def get_system_status(repo: Path, settings: dict[str, Any], force: bool = False)
     with _STATUS_LOCK:
         if not force and _STATUS_CACHE is not None and (now - _STATUS_CACHE[0]) < _STATUS_TTL_S:
             return _STATUS_CACHE[1]
-
-    disk = None
-    try:
-        usage = shutil.disk_usage(repo)
-        disk = {
-            "total_gb": round(usage.total / (1024 ** 3), 1),
-            "used_gb": round(usage.used / (1024 ** 3), 1),
-            "free_gb": round(usage.free / (1024 ** 3), 1),
-            "used_pct": round(100.0 * usage.used / max(1, usage.total), 1),
-        }
-    except OSError:
-        pass
-
-    procs: dict[str, Any] = {"distill": [], "ppo": [], "watchdog": [], "hosts": 0}
-    mem_info = None
-    probe_error = None
-    use_wsl = _is_windows() and settings.get("execution_mode") == "wsl"
-
-    if use_wsl:
+    with _STATUS_PROBE_LOCK:
+        now = time.time()
+        with _STATUS_LOCK:
+            if not force and _STATUS_CACHE is not None and (now - _STATUS_CACHE[0]) < _STATUS_TTL_S:
+                return _STATUS_CACHE[1]
+        disk = None
         try:
-            cmd = _wsl_cmd(settings, "ps -eo pid,pcpu,pmem,etime,args; echo '---MEM---'; free -m")
-            out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=4.0)
-            procs, mem_info = _parse_ps_and_mem(out)
-        except Exception as exc:
-            probe_error = f"WSL probe unavailable: {exc.__class__.__name__}"
-    elif not _is_windows():
-        try:
-            out = subprocess.check_output(
-                ["sh", "-c", "ps -eo pid,pcpu,pmem,etime,args; echo '---MEM---'; free -m"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-                timeout=4.0,
-            )
-            procs, mem_info = _parse_ps_and_mem(out)
-        except Exception as exc:
-            probe_error = f"Process probe failed: {exc.__class__.__name__}"
-    else:
-        # Native Windows fallback: inspect python/SpireHost via tasklist lightly
-        try:
-            out = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"], text=True, timeout=3.0)
-            hosts = sum(1 for ln in out.splitlines() if "SpireHost.exe" in ln)
-            procs["hosts"] = hosts
-        except Exception:
+            usage = shutil.disk_usage(repo)
+            disk = {
+                "total_gb": round(usage.total / (1024 ** 3), 1),
+                "used_gb": round(usage.used / (1024 ** 3), 1),
+                "free_gb": round(usage.free / (1024 ** 3), 1),
+                "used_pct": round(100.0 * usage.used / max(1, usage.total), 1),
+            }
+        except OSError:
             pass
 
-    if procs["distill"]:
-        state = "distilling"
-    elif procs["ppo"]:
-        state = "training_ppo"
-    elif procs["watchdog"]:
-        state = "watchdog_waiting"
-    else:
-        state = "idle"
+        procs: dict[str, Any] = {"distill": [], "ppo": [], "watchdog": [], "hosts": 0}
+        mem_info = None
+        probe_error = None
+        use_wsl = _is_windows() and settings.get("execution_mode") == "wsl"
 
-    status = {
-        "state": state,
-        "execution_mode": settings.get("execution_mode"),
-        "platform": "windows" if _is_windows() else "posix",
-        "processes": procs,
-        "memory": mem_info,
-        "disk": disk,
-        "probe_error": probe_error,
-        "checked_at": now,
-    }
-    with _STATUS_LOCK:
-        _STATUS_CACHE = (now, status)
-    return status
+        if use_wsl:
+            try:
+                cmd = _wsl_cmd(settings, "ps -eo pid,pcpu,pmem,etime,args; echo '---MEM---'; free -m")
+                out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=4.0)
+                procs, mem_info = _parse_ps_and_mem(out)
+            except Exception as exc:
+                probe_error = f"WSL probe unavailable: {exc.__class__.__name__}"
+        elif not _is_windows():
+            try:
+                out = subprocess.check_output(
+                    ["sh", "-c", "ps -eo pid,pcpu,pmem,etime,args; echo '---MEM---'; free -m"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=4.0,
+                )
+                procs, mem_info = _parse_ps_and_mem(out)
+            except Exception as exc:
+                probe_error = f"Process probe failed: {exc.__class__.__name__}"
+        else:
+            try:
+                out = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"], text=True, timeout=3.0)
+                hosts = sum(1 for ln in out.splitlines() if "SpireHost.exe" in ln)
+                procs["hosts"] = hosts
+            except Exception:
+                pass
+
+        if procs["distill"]:
+            state = "distilling"
+        elif procs["ppo"]:
+            state = "training_ppo"
+        elif procs["watchdog"]:
+            state = "watchdog_waiting"
+        else:
+            state = "idle"
+
+        finished_at = time.time()
+        status = {
+            "state": state,
+            "execution_mode": settings.get("execution_mode"),
+            "platform": "windows" if _is_windows() else "posix",
+            "processes": procs,
+            "memory": mem_info,
+            "disk": disk,
+            "probe_error": probe_error,
+            "checked_at": finished_at,
+        }
+        with _STATUS_LOCK:
+            _STATUS_CACHE = (finished_at, status)
+        return status
 
 
 # =========================================================================== launch & kill
@@ -299,12 +305,21 @@ def _spawn_detached(settings: dict[str, Any], cwd: Path, cmd_args: list[str],
             full_cmd = f"{env_prefix} {full_cmd}"
         inner = (
             f"cd {shlex.quote(wsl_cwd)} && "
-            f"nohup {full_cmd} </dev/null >>{shlex.quote(wsl_log)} 2>&1 & echo $!"
+            f"exec setsid {full_cmd} </dev/null >>{shlex.quote(wsl_log)} 2>&1"
         )
-        out = subprocess.check_output(_wsl_cmd(settings, inner), text=True, timeout=10.0)
-        pid_line = out.strip().splitlines()[-1].strip()
-        pid = int(pid_line)
-        return pid, full_cmd
+        cflags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+        )
+        proc = subprocess.Popen(
+            _wsl_cmd(settings, inner),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=cflags,
+            close_fds=True,
+        )
+        return proc.pid, full_cmd
 
     env = os.environ.copy()
     if env_extra:
@@ -329,6 +344,8 @@ def _spawn_detached(settings: dict[str, Any], cwd: Path, cmd_args: list[str],
         proc = subprocess.Popen(cmd_args, **kwargs)
     finally:
         log_fh.close()
+    if not _is_windows():
+        threading.Thread(target=proc.wait, daemon=True, name=f"reap-{proc.pid}").start()
     return proc.pid, " ".join(cmd_args)
 
 
@@ -368,8 +385,8 @@ def launch_ppo(repo: Path, settings: dict[str, Any], params: dict[str, Any]) -> 
 
     if params.get("duration") not in (None, ""):
         dur = float(params["duration"])
-        if dur <= 0:
-            raise ValueError("duration must be > 0")
+        if not math.isfinite(dur) or dur <= 0:
+            raise ValueError("duration must be finite and > 0")
         cmd += ["--duration", str(dur)]
     if params.get("max_updates") not in (None, ""):
         mu = int(params["max_updates"])
@@ -440,8 +457,8 @@ def build_distill_args(repo: Path, settings: dict[str, Any], params: dict[str, A
     for key, flag, lo, hi in float_fields:
         if params.get(key) not in (None, ""):
             val = float(params[key])
-            if val < lo or val > hi:
-                raise ValueError(f"{key} must be between {lo} and {hi}")
+            if not math.isfinite(val) or val < lo or val > hi:
+                raise ValueError(f"{key} must be finite and between {lo} and {hi}")
             cmd += [flag, str(val)]
 
     if params.get("resume"):
@@ -483,7 +500,10 @@ def kill_process(settings: dict[str, Any], pid: int, force: bool = False) -> dic
             raise FileNotFoundError(f"PID {pid_i} not found") from exc
         if not _is_killable_cmdline(check_out):
             raise PermissionError(f"PID {pid_i} is not a recognized training process")
-        subprocess.check_call(_wsl_cmd(settings, f"kill -{sig_name} {pid_i}"), timeout=4.0)
+        try:
+            subprocess.check_call(_wsl_cmd(settings, f"kill -{sig_name} {pid_i}"), timeout=4.0)
+        except subprocess.CalledProcessError as exc:
+            raise FileNotFoundError(f"PID {pid_i} exited before signal") from exc
         invalidate_status_cache()
         return {"pid": pid_i, "signal": sig_name, "ok": True}
 
@@ -499,7 +519,10 @@ def kill_process(settings: dict[str, Any], pid: int, force: bool = False) -> dic
         if not _is_killable_cmdline(check_out):
             raise PermissionError(f"PID {pid_i} is not a recognized training process")
         sig = signal.SIGKILL if force else signal.SIGTERM
-        os.kill(pid_i, sig)
+        try:
+            os.kill(pid_i, sig)
+        except ProcessLookupError as exc:
+            raise FileNotFoundError(f"PID {pid_i} exited before signal") from exc
         invalidate_status_cache()
         return {"pid": pid_i, "signal": sig_name, "ok": True}
 

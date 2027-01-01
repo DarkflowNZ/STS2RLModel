@@ -280,7 +280,7 @@ class ExitBuffer:
         self.legacy_weight = float(legacy_weight)
         self.retire_legacy_at = int(retire_legacy_at)
         self._legacy_mode = (self.legacy_weight < 1.0) or (self.retire_legacy_at > 0)
-        self._seen: set[str] = set()
+        self._seen: set[tuple[str, int, int]] = set()
         self._buf: collections.deque[ExitRecord] = collections.deque()
         self._meta: collections.deque[tuple[bool, int]] = collections.deque()  # (is_legacy, ingested_update)
 
@@ -309,17 +309,19 @@ class ExitBuffer:
 
         if self.exit_dir.is_dir():
             # Sort by (mtime, name) so oldest shards are ingested first; ignore .tmp files.
-            candidates: list[tuple[float, str, Path]] = []
+            candidates: list[tuple[float, str, tuple[str, int, int], Path]] = []
             for p in self.exit_dir.glob("shard-*.pt"):
-                if p.name in self._seen:
-                    continue
                 try:
-                    candidates.append((p.stat().st_mtime, p.name, p))
+                    st = p.stat()
                 except OSError:
                     continue
+                sig = (p.name, st.st_mtime_ns, st.st_size)
+                if sig in self._seen:
+                    continue
+                candidates.append((st.st_mtime, p.name, sig, p))
             candidates.sort()
-            for _, name, p in candidates:
-                self._seen.add(name)
+            for _, _name, sig, p in candidates:
+                self._seen.add(sig)
                 try:
                     recs = load_exit_shard(p, expected_vocab_hash=self.expected_vocab_hash)
                 except FileNotFoundError:

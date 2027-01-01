@@ -33,8 +33,11 @@ def yield_if_contended(sync_cuda: bool = True) -> None:
         _OWNER = None
         _DEPTH = 0
         _COND.notify_all()
-        while _DEPTH > 0 or _HIGH_WAITERS > 0:
-            _COND.wait()
+        try:
+            while _DEPTH > 0 or _HIGH_WAITERS > 0:
+                _COND.wait()
+        except BaseException:
+            raise
         _OWNER = tid
         _DEPTH = saved_depth
 
@@ -54,6 +57,8 @@ def _locked_sync(sync_cuda: bool, high_priority: bool) -> Iterator[None]:
                         _COND.wait()
                 finally:
                     _HIGH_WAITERS -= 1
+                    if _HIGH_WAITERS == 0:
+                        _COND.notify_all()
             else:
                 while _DEPTH > 0 or _HIGH_WAITERS > 0:
                     _COND.wait()
@@ -64,16 +69,20 @@ def _locked_sync(sync_cuda: bool, high_priority: bool) -> Iterator[None]:
     finally:
         outer = False
         with _COND:
-            outer = _DEPTH == 1
-        if outer and sync_cuda:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-        with _COND:
-            _DEPTH -= 1
-            if _DEPTH == 0:
-                _OWNER = None
-                _COND.notify_all()
+            if _OWNER == tid:
+                outer = _DEPTH == 1
+        try:
+            if outer and sync_cuda:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+        finally:
+            with _COND:
+                if _OWNER == tid:
+                    _DEPTH -= 1
+                    if _DEPTH == 0:
+                        _OWNER = None
+                        _COND.notify_all()
 
 
 def gpu_guard(sync_cuda: bool = True, *, high_priority: bool = False):

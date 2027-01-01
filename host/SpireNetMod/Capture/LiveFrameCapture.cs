@@ -97,6 +97,13 @@ internal static partial class LiveFrameCapture
         ref ulong lastQuickStamp,
         ref ulong lastPayloadHash,
         bool forceFull)
+        => CaptureFrameIfChanged(ref lastQuickStamp, ref lastPayloadHash, bypassQuickStamp: forceFull, forceEmit: forceFull);
+
+    public static (CaptureDeltaStatus Status, LiveFrameSnapshot? Snapshot) CaptureFrameIfChanged(
+        ref ulong lastQuickStamp,
+        ref ulong lastPayloadHash,
+        bool bypassQuickStamp,
+        bool forceEmit)
     {
         if (!TryComputeQuickStateStamp(out ulong quickStamp))
         {
@@ -105,12 +112,12 @@ internal static partial class LiveFrameCapture
             return (CaptureDeltaStatus.None, null);
         }
 
-        if (!forceFull && quickStamp != 0 && quickStamp == lastQuickStamp)
+        if (!bypassQuickStamp && quickStamp != 0 && quickStamp == lastQuickStamp)
         {
             return (CaptureDeltaStatus.Unchanged, null);
         }
 
-        _skipPayloadHash = (!forceFull && lastPayloadHash != 0) ? lastPayloadHash : null;
+        _skipPayloadHash = (!forceEmit && lastPayloadHash != 0) ? lastPayloadHash : null;
         _lastEncodeSkipped = false;
         _lastPayloadHash = 0;
         try
@@ -308,25 +315,58 @@ internal static partial class LiveFrameCapture
             {
                 Mix(ref h, rws[i].SuccessfullySelected ? 1UL : 0UL);
             }
-            Mix(ref h, rewScreen._proceedButton?.IsEnabled == true ? 1UL : 0UL);
+            var proceedBtn = rewScreen._proceedButton;
+            Mix(ref h, proceedBtn != null && GodotObject.IsInstanceValid(proceedBtn) && proceedBtn.IsEnabled ? 1UL : 0UL);
         }
         else if (overlayTop is NCardRewardSelectionScreen crScreen)
         {
-            Mix(ref h, (ulong)(crScreen._options?.Count ?? 0));
+            var opts = crScreen._options;
+            int oc = opts?.Count ?? 0;
+            Mix(ref h, (ulong)oc);
+            for (int i = 0; i < oc; i++)
+            {
+                var card = opts![i]?.Card;
+                if (card != null)
+                {
+                    Mix(ref h, (ulong)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(card));
+                }
+            }
+            var extraOpts = crScreen._extraOptions;
+            int ec = extraOpts?.Count ?? 0;
+            Mix(ref h, (ulong)ec);
+            for (int i = 0; i < ec; i++)
+            {
+                Mix(ref h, (ulong)(extraOpts![i]?.OptionId?.GetHashCode(StringComparison.Ordinal) ?? 0));
+            }
         }
         else if (overlayTop is NChooseACardSelectionScreen chScreen)
         {
             Mix(ref h, (ulong)(chScreen._cards?.Count ?? 0));
         }
-        else if (overlayTop is NCardGridSelectionScreen gridScreen)
+        else if (overlayTop is NCardGridSelectionScreen gridScreen && GodotObject.IsInstanceValid(gridScreen))
         {
             Mix(ref h, (ulong)(gridScreen._cards?.Count ?? 0));
-            var selCol = GetPrivateField<System.Collections.ICollection>(gridScreen, "_selectedCards");
+            var selCol = GetPrivateField<IReadOnlyCollection<CardModel>>(gridScreen, "_selectedCards");
             Mix(ref h, (ulong)(selCol?.Count ?? 0));
+            if (selCol != null)
+            {
+                ulong selXor = 0;
+                ulong selSum = 0;
+                foreach (var sc in selCol)
+                {
+                    ulong hc = sc != null ? (ulong)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(sc) : 0UL;
+                    selXor ^= hc;
+                    selSum += hc;
+                }
+                Mix(ref h, selXor);
+                Mix(ref h, selSum);
+            }
             var cBtn = FindGridConfirmButton(gridScreen, out bool isPrev);
-            Mix(ref h, cBtn != null ? (isPrev ? 2UL : 1UL) : 0UL);
+            Mix(ref h, cBtn != null && GodotObject.IsInstanceValid(cBtn) ? (isPrev ? 2UL : 1UL) : 0UL);
         }
-        else if (overlayTop is NMerchantInventory merchInv && merchInv.Inventory != null)
+        else if (((overlayTop as NMerchantInventory) ?? (screen as NMerchantInventory)) is { } merchInv
+            && GodotObject.IsInstanceValid(merchInv)
+            && merchInv.Inventory != null)
         {
             Mix(ref h, merchInv.IsOpen ? 1UL : 0UL);
             int stocked = 0;
@@ -336,7 +376,10 @@ internal static partial class LiveFrameCapture
             }
             Mix(ref h, (ulong)stocked);
         }
-        else if (screen is NMerchantRoom merchRoom && merchRoom.Inventory != null)
+        else if (screen is NMerchantRoom merchRoom
+            && GodotObject.IsInstanceValid(merchRoom)
+            && merchRoom.Inventory != null
+            && GodotObject.IsInstanceValid(merchRoom.Inventory))
         {
             Mix(ref h, merchRoom.Inventory.IsOpen ? 1UL : 0UL);
         }
@@ -406,6 +449,10 @@ internal static partial class LiveFrameCapture
                 {
                     return overlaySnap;
                 }
+                if (_lastEncodeSkipped)
+                {
+                    return null;
+                }
                 if (mapBehindOverlay == null
                     || !GodotObject.IsInstanceValid(mapBehindOverlay)
                     || !mapBehindOverlay.IsOpen
@@ -444,6 +491,10 @@ internal static partial class LiveFrameCapture
                     if (restSnap != null)
                     {
                         return restSnap;
+                    }
+                    if (_lastEncodeSkipped)
+                    {
+                        return null;
                     }
                 }
                 var remainingOpts = restSync.GetLocalOptions();

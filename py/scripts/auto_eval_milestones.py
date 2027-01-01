@@ -27,8 +27,7 @@ PY_DIR = ROOT / "py"
 RUNS_DIR = Path(os.environ.get("SPIRE_RUN_ROOT", str(ROOT / "runs")))
 
 
-def latest_run_version(run_dir: Path) -> int | None:
-    """Read the newest integer ``version`` from the tail of ``run_dir/metrics.jsonl``."""
+def latest_run_version(run_dir: Path, *, checkpoint_only: bool = False) -> int | None:
     metrics = run_dir / "metrics.jsonl"
     if not metrics.exists():
         return None
@@ -40,14 +39,22 @@ def latest_run_version(run_dir: Path) -> int | None:
     for line in reversed(lines):
         if '"version"' not in line:
             continue
+        if checkpoint_only and '"checkpoint"' not in line:
+            continue
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
+            continue
+        if checkpoint_only and row.get("kind") != "checkpoint":
             continue
         ver = row.get("version")
         if isinstance(ver, int):
             return ver
     return None
+
+
+def latest_checkpoint_version(run_dir: Path) -> int | None:
+    return latest_run_version(run_dir, checkpoint_only=True)
 
 
 def completed_milestones(out_dir: Path, run_name: str) -> set[int]:
@@ -178,6 +185,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check-only", action="store_true")
     ap.add_argument("--stream", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--require-checkpoint", action="store_true")
     args = ap.parse_args(argv)
 
     run_dir = args.run_dir or (RUNS_DIR / args.run)
@@ -185,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
     ms_spec = None if args.every else args.milestones
 
     while True:
-        ver = latest_run_version(run_dir)
+        ver = latest_checkpoint_version(run_dir) if args.require_checkpoint else latest_run_version(run_dir)
         if ver is None:
             if args.check_only:
                 print(f"[{args.run}] no version found in {run_dir / 'metrics.jsonl'}", file=sys.stderr, flush=True)

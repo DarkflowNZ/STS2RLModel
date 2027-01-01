@@ -511,7 +511,8 @@ class ClassMech(nn.Module):
         out_dtype: torch.dtype,
         *,
         shared: MechShared | None = None,
-    ) -> tuple[list[Tensor], Tensor, Tensor, Tensor, Tensor]:
+        return_weights: bool = True,
+    ) -> tuple[list[Tensor], Tensor | None, Tensor, Tensor | None, Tensor | None]:
         """Return flat list of folded no-grad feature parts and differentiable effective weights for fused GEMM:
         ``(ent_parts [sum=91], ent_weight (d, 91), g_feat (B, 70), g_pre_weight (d, 70), g_post_weight (d, 70))``."""
         with torch.no_grad():
@@ -923,6 +924,8 @@ class ClassMech(nn.Module):
             oh_am.scatter_(1, torch.stack([arr_idx, melody_bits + 10], dim=1), 1.0)
             g_feat = torch.cat([global_num.to(out_dtype), oh_am], dim=1)  # (B, 70)
 
+        if not return_weights:
+            return ent_parts, None, g_feat, None, None
         ent_w, g_pre_w, g_post_w = self.extract_mech_weights(out_dtype)
         return ent_parts, ent_w, g_feat, g_pre_w, g_post_w
 

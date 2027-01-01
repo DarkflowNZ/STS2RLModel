@@ -621,11 +621,26 @@ class PosixPipeMux:
         if conn.state == "closed":
             return
         conn.state = "closed"
-        self._conns.pop(conn.key)
-        self._ep.unregister(conn.key)
+        self._conns.pop(conn.key, None)
+        try:
+            self._ep.unregister(conn.key)
+        except (OSError, ValueError):
+            pass
         conn.spawned()
-        os.close(conn.key)
-        os.close(conn.handle)
+        try:
+            os.close(conn.key)
+        except OSError:
+            pass
+        try:
+            os.close(conn.handle)
+        except OSError:
+            pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def close(self, timeout: float = 2.0) -> None:
         """Close every connection and the epoll instance. Idempotent."""

@@ -169,42 +169,54 @@ public sealed class FidelityInvariants : IRunLifecycle, IEpisodeCheck
     private static (string id, string message)? StaticHooks(RunContext ctx)
     {
         Scenario? scenario = ctx.Spec.Scenario;
-        (string id, string message)? Violation(bool ok, string id, string message)
+        bool Exempt(string id)
         {
-            if (ok)
-            {
-                return null;
-            }
             if (scenario != null && scenario.IsExempt(id))
             {
                 ExemptionsUsed++;
-                return null;
+                return true;
             }
-            return (id, message);
+            return false;
         }
 
-        // Verifier finding F7: the three run-level switches below used to be looked at when the run was set up only. They are part of
-        // what is evaluated at every quiescent point now (the site table's "invariant" rows rely on them for the whole episode).
         bool testCharacter = false;
-        foreach (Player p in ctx.Run.Players)
+        var players = ctx.Run.Players;
+        for (int i = 0; i < players.Count; i++)
         {
-            testCharacter |= p.Character is MegaCrit.Sts2.Core.Models.Characters.Deprived;
+            testCharacter |= players[i].Character is MegaCrit.Sts2.Core.Models.Characters.Deprived;
         }
         ulong? localId = MegaCrit.Sts2.Core.Context.LocalContext.NetId;
-        (string id, string message)? switches =
-            Violation(!localId.HasValue || localId.Value == ctx.Run.Players[0].NetId, "local_player_is_seat_0", "LocalContext.NetId is " + localId + ", not seat 0's net id " + ctx.Run.Players[0].NetId + ".")
-            ?? Violation(TestMode.IsOn, "test_mode_on", "TestMode must be on (the host's headless switch).")
-            ?? Violation(!NonInteractiveMode.AutoSlayerCheck(), "autoslayer_off", "NonInteractiveMode.AutoSlayerCheck() must be false (AutoSlayer is never touched).")
-            ?? Violation(!testCharacter, "no_test_character", "A seat plays the test character Deprived.");
-        if (switches.HasValue)
+        if (localId.HasValue && localId.Value != players[0].NetId && !Exempt("local_player_is_seat_0"))
         {
-            return switches;
+            return ("local_player_is_seat_0", "LocalContext.NetId is " + localId + ", not seat 0's net id " + players[0].NetId + ".");
         }
-        return Violation(TestRngInjector._relicOverride == null && TestRngInjector._relicRarityOverride == null
-                         && TestRngInjector._initialShuffleOverride == null && TestRngInjector._combatCardGenerationOverride == null,
-                   "test_rng_injector_inert", "TestRngInjector holds an override: relic / shuffle / card-generation results would not come from the game's RNG.")
-               ?? Violation(!TestFlags.ShouldSendResumeForRemotePlayers, "test_flags_inert", "TestFlags.ShouldSendResumeForRemotePlayers must stay false.")
-               ?? Violation(RestSiteOption.generateForTests == null, "rest_options_inert", "RestSiteOption.generateForTests must be null (RestSiteOption.cs:43).");
+        if (!TestMode.IsOn && !Exempt("test_mode_on"))
+        {
+            return ("test_mode_on", "TestMode must be on (the host's headless switch).");
+        }
+        if (NonInteractiveMode.AutoSlayerCheck() && !Exempt("autoslayer_off"))
+        {
+            return ("autoslayer_off", "NonInteractiveMode.AutoSlayerCheck() must be false (AutoSlayer is never touched).");
+        }
+        if (testCharacter && !Exempt("no_test_character"))
+        {
+            return ("no_test_character", "A seat plays the test character Deprived.");
+        }
+        if ((TestRngInjector._relicOverride != null || TestRngInjector._relicRarityOverride != null
+            || TestRngInjector._initialShuffleOverride != null || TestRngInjector._combatCardGenerationOverride != null)
+            && !Exempt("test_rng_injector_inert"))
+        {
+            return ("test_rng_injector_inert", "TestRngInjector holds an override: relic / shuffle / card-generation results would not come from the game's RNG.");
+        }
+        if (TestFlags.ShouldSendResumeForRemotePlayers && !Exempt("test_flags_inert"))
+        {
+            return ("test_flags_inert", "TestFlags.ShouldSendResumeForRemotePlayers must stay false.");
+        }
+        if (RestSiteOption.generateForTests != null && !Exempt("rest_options_inert"))
+        {
+            return ("rest_options_inert", "RestSiteOption.generateForTests must be null (RestSiteOption.cs:43).");
+        }
+        return null;
     }
 
     private static void Require(bool ok, string id, string message)

@@ -1311,9 +1311,9 @@ def fork_fight_kids(
                 if any(not _alive_pid(p) for p in missing_pids):
                     raise _ChildAbortedError(
                         f"combat fork child exited before connecting (missing={len(missing_pids)})"
-                    )
+                    ) from None
                 if time.monotonic() >= deadline:
-                    raise _ChildAbortedError("combat fork accept timeout")
+                    raise _ChildAbortedError("combat fork accept timeout") from None
                 continue
             try:
                 s.settimeout(CHILD_TIMEOUT)
@@ -1557,9 +1557,9 @@ def fork_macro_kids(
                 if any(not _alive_pid(p) for p in missing_pids):
                     raise _ChildAbortedError(
                         f"macro fork child exited before connecting (missing={len(missing_pids)})"
-                    )
+                    ) from None
                 if time.monotonic() >= deadline:
-                    raise _ChildAbortedError("macro fork accept timeout")
+                    raise _ChildAbortedError("macro fork accept timeout") from None
                 continue
             try:
                 s.settimeout(CHILD_TIMEOUT)
@@ -3560,6 +3560,12 @@ def main(argv: list[str] | None = None) -> int:
 
     pending: list[ExitRecord] = []
     shard_seq = 0
+    if not a.no_shards and a.exit_dir is not None and Path(a.exit_dir).is_dir():
+        prefix = f"shard-{int(a.worker_id)}-"
+        for existing in Path(a.exit_dir).glob(f"{prefix}*.pt"):
+            tail = existing.stem[len(prefix):]
+            if tail.isdigit():
+                shard_seq = max(shard_seq, int(tail))
     worker_t0 = time.monotonic()
     last_flush = worker_t0
     games_done = 0

@@ -31,12 +31,14 @@ import torch
 
 from spire.cycle import CycleBan
 from spire.evalpanel import load_policy_net
-from spire.host import HostConfig, HostProcess
+from spire.host import HostConfig, HostError, HostProcess
+from spire.model import prepare_batch_for_device
 from spire.proto import Frame, parse_frame
+from spire.removal import load_rule
 from spire.schema import CardCol, G, Kind, PotionCol, Result, SeatCol, Table, TerminalReason, Zone
 from spire.vocab import Vocab
 
-from distill_multichar import DEFAULT_TEACHERS_V01111, DOTNET, HOST_DLL, sanitize_frame_payload, to_device
+from distill_multichar import DEFAULT_TEACHERS_V01111, DOTNET, HOST_DLL, sanitize_frame_payload
 
 
 def _safe_enum_name(enum_cls: type[Any], value: int) -> str:
@@ -170,9 +172,12 @@ def _run_party_batch(
     slot_fw_sum: list[float] = [0.0] * n_hosts
     slot_fw_n: list[int] = [0] * n_hosts
     slot_fw_last: list[float | None] = [None] * n_hosts
+    removal_rule = load_rule(vocab, tok.config.removal_ratings) if tok.config.removal_rule else None
     slot_cycs: list[CycleBan] = [
         CycleBan(
             vocab,
+            removal=removal_rule,
+            mode=tok.config.rules_mode,
             commit_select=tok.config.commit_select,
             mask_dominated_potion_discard=tok.config.mask_dominated_potion_discard,
             mask_reward_relic_before_card=tok.config.mask_reward_relic_before_card,
@@ -205,18 +210,43 @@ def _run_party_batch(
                 slot_seed[i] = s
                 slot_steps[i] = 0
                 init_tasks.append((i, s))
-        for i, f in pool.map(lambda p: _reset(p[0], p[1]), init_tasks):
-            slot_frames[i] = f
+        for fut in pool.map(lambda p: _reset(p[0], p[1]), init_tasks):
+            slot_frames[fut[0]] = fut[1]
+
+        def _record_error_and_queue(i: int, s: int, err: str) -> tuple[int, int] | None:
+            results.append({
+                "seed": s,
+                "win": False,
+                "truncated": False,
+                "result": -2,
+                "act": 0,
+                "floor": 0,
+                "steps": slot_steps[i],
+                "error": err,
+                "reason": "host_error",
+            })
+            slot_frames[i] = None
+            if pending_seeds:
+                ns = pending_seeds.pop(0)
+                slot_seed[i] = ns
+                slot_steps[i] = 0
+                return (i, ns)
+            slot_seed[i] = None
+            return None
 
         use_amp = dev_type == "cuda"
         while any(slot_seed[i] is not None for i in range(n_hosts)):
-            # 1. Finalize any terminal or capped slots and queue resets
             resets = []
-            active: list[tuple[int, Frame, Any]] = []
+            active: list[tuple[int, Frame, Any, tuple[int, ...]]] = []
             for i in range(n_hosts):
                 s = slot_seed[i]
                 f = slot_frames[i]
                 if s is None or f is None:
+                    continue
+                if f.is_error:
+                    nxt = _record_error_and_queue(i, s, f"error_frame:{int(f.result)}")
+                    if nxt is not None:
+                        resets.append(nxt)
                     continue
                 if f.is_terminal or slot_steps[i] >= max_steps:
                     won = bool(f.is_terminal and f.result == Result.WIN)
@@ -260,7 +290,7 @@ def _run_party_batch(
             # 2. Batched policy forward for all active slots
             step_cmds: list[tuple[int, int]] = []
             if active:
-                batch = to_device(tok.collate([a[2] for a in active]), device)
+                batch = prepare_batch_for_device(tok.collate([a[2] for a in active]), net, device)
                 with torch.inference_mode():
                     if use_amp:
                         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
@@ -307,15 +337,34 @@ def _run_party_batch(
                     total_decisions += 1
 
             # 3. Execute steps + resets concurrently across hosts
-            futs = [pool.submit(_step, cmd) for cmd in step_cmds]
-            futs += [pool.submit(_reset, i, ns) for i, ns in resets]
+            futs: dict[concurrent.futures.Future[tuple[int, Frame]], int] = {}
+            for cmd in step_cmds:
+                futs[pool.submit(_step, cmd)] = cmd[0]
+            for i, ns in resets:
+                futs[pool.submit(_reset, i, ns)] = i
             for fut in concurrent.futures.as_completed(futs):
-                i, new_f = fut.result()
-                slot_frames[i] = new_f
+                slot_i = futs[fut]
+                try:
+                    i, new_f = fut.result()
+                    slot_frames[i] = new_f
+                except (HostError, Exception) as exc:
+                    s_cur = slot_seed[slot_i]
+                    if s_cur is not None:
+                        nxt = _record_error_and_queue(slot_i, s_cur, repr(exc))
+                        if nxt is not None:
+                            ri, rns = nxt
+                            try:
+                                _, rf = _reset(ri, rns)
+                                slot_frames[ri] = rf
+                            except Exception as rexc:
+                                _record_error_and_queue(ri, rns, repr(rexc))
     finally:
-        pool.shutdown(wait=False)
         for h in hosts:
-            h.close()
+            try:
+                h.close()
+            except Exception:
+                pass
+        pool.shutdown(wait=True)
 
     dt = time.perf_counter() - t0
     wins = sum(1 for r in results if r["win"])

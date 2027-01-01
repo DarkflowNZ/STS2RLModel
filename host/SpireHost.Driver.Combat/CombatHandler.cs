@@ -111,14 +111,29 @@ public sealed class CombatHandler : IRoomHandler
             CombatStats.UnrecognisedStates++;
             return HandlerStep.Unrecognised("combat in progress but the engine is not waiting for input: " + engine + "; " + CombatReadiness.Describe(cm, rm, seats));
         }
-        if (d.Actions.Count == 0)
+        bool onlyUndo = d.Actions.Count > 0;
+        if (onlyUndo)
+        {
+            for (int i = 0; i < d.Actions.Count; i++)
+            {
+                if (d.Actions[i].Verb != Verb.UndoEndTurn)
+                {
+                    onlyUndo = false;
+                    break;
+                }
+            }
+        }
+        if (d.Actions.Count == 0 || (ctx.SeatCount > 1 && onlyUndo))
         {
             if (ctx.SeatCount > 1 && TryEndTurnForStuckDeadSeats(ctx, cm, rm, seats, info))
             {
                 return HandlerStep.Progressed("dead_seat_end_turn");
             }
-            CombatStats.UnrecognisedStates++;
-            return HandlerStep.Unrecognised("combat in progress but no seat can act: " + SeatReasons(info, seats.Count) + "; " + CombatReadiness.Describe(cm, rm, seats));
+            if (d.Actions.Count == 0)
+            {
+                CombatStats.UnrecognisedStates++;
+                return HandlerStep.Unrecognised("combat in progress but no seat can act: " + SeatReasons(info, seats.Count) + "; " + CombatReadiness.Describe(cm, rm, seats));
+            }
         }
         d.ActingSeat = actingSeat;
         CombatStats.Decisions++;
@@ -217,6 +232,7 @@ public sealed class CombatHandler : IRoomHandler
     private static bool TryEndTurnForStuckDeadSeats(RunContext ctx, CombatManager cm, RunManager rm, IReadOnlyList<Player> seats, CombatContext info)
     {
         int aliveCount = 0;
+        bool hasExtraTurn = cm._turnState != null && cm._turnState.PlayersTakingExtraTurn.Count > 0;
         List<int>? stuck = null;
         for (int s = 0; s < seats.Count; s++)
         {
@@ -224,12 +240,14 @@ public sealed class CombatHandler : IRoomHandler
             if (p.Creature.IsAlive)
             {
                 aliveCount++;
-                if (info.Seats[s].State != NotReady.ReadyToEndTurn)
+                NotReady st = info.Seats[s].State;
+                if (st != NotReady.ReadyToEndTurn && st != NotReady.NotInExtraTurn)
                 {
                     return false;
                 }
             }
-            else if (p.PlayerCombatState != null && !cm.IsPlayerReadyToEndTurn(p))
+            else if (p.PlayerCombatState != null && !cm.IsPlayerReadyToEndTurn(p)
+                && (!hasExtraTurn || cm._turnState!.PlayersTakingExtraTurn.Contains(p)))
             {
                 stuck ??= new List<int>(seats.Count);
                 stuck.Add(s);

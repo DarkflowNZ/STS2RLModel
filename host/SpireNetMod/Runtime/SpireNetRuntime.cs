@@ -46,7 +46,8 @@ internal sealed class SpireNetRuntime
     private Task? _loopTask;
     private long _inferenceGeneration;
     private long _modelGeneration;
-    private int _savePending;
+    private bool _saveRunning;
+    private bool _saveDirty;
     private Task _saveTask = Task.CompletedTask;
     private bool _initialized;
     private bool _commitSelect = true;
@@ -462,7 +463,7 @@ internal sealed class SpireNetRuntime
             var top = snapshot.Recommendations[0];
             RecordDecision(
                 "advisor",
-                0,
+                snapshot.Frame.Seat,
                 snapshot.Frame.Kind.ToString(),
                 snapshot.Frame.FrameBytes,
                 snapshot.Result.ChosenAction,
@@ -854,7 +855,7 @@ internal sealed class SpireNetRuntime
                 _settings.AdvisorTopK);
             RecordDecision(
                 "autoplay",
-                0,
+                snapshot.Seat,
                 snapshot.Kind.ToString(),
                 snapshot.FrameBytes,
                 chosenIdx,
@@ -862,15 +863,6 @@ internal sealed class SpireNetRuntime
                 result);
             SetStatus($"Acting: {binding.Label}");
             RaiseChanged();
-
-            try
-            {
-                cycleBan.Record(frame, chosenIdx);
-            }
-            catch (Exception ex)
-            {
-                Log.Warn($"CycleBan.Record failed: {ex.GetType().Name}: {ex.Message}");
-            }
 
             ActionExecutionResult exec;
             long tExec = PerfMonitor.Start();
@@ -886,6 +878,14 @@ internal sealed class SpireNetRuntime
 
             if (exec.Success)
             {
+                try
+                {
+                    cycleBan.Record(frame, chosenIdx);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"CycleBan.Record failed: {ex.GetType().Name}: {ex.Message}");
+                }
                 ActionsExecuted++;
                 _stallGuard.RecordSuccess();
                 LastError = null;
@@ -973,25 +973,40 @@ internal sealed class SpireNetRuntime
         {
             return;
         }
-        if (Interlocked.Exchange(ref _savePending, 1) != 0)
+        lock (_gate)
         {
-            return;
-        }
-        _saveTask = Task.Run(() =>
-        {
-            while (Interlocked.Exchange(ref _savePending, 0) != 0)
+            _saveDirty = true;
+            if (_saveRunning)
             {
-                try
-                {
-                    var snapshot = SnapshotSettings();
-                    SettingsStore.Save(_settingsPath, snapshot);
-                }
-                catch (Exception ex)
-                {
-                    Log.Warn($"{LogPrefix} Save settings failed: {ex.Message}");
-                }
+                return;
             }
-        });
+            _saveRunning = true;
+            _saveTask = Task.Run(() =>
+            {
+                while (true)
+                {
+                    ModSettings snapshot;
+                    lock (_gate)
+                    {
+                        if (!_saveDirty)
+                        {
+                            _saveRunning = false;
+                            return;
+                        }
+                        _saveDirty = false;
+                        snapshot = SnapshotSettings();
+                    }
+                    try
+                    {
+                        SettingsStore.Save(_settingsPath, snapshot);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn($"{LogPrefix} Save settings failed: {ex.Message}");
+                    }
+                }
+            });
+        }
     }
 
     private void FlushSettingsSave()

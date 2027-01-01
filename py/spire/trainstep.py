@@ -203,7 +203,7 @@ class MicroStepper:
             self._val_edges = None
             self._val_vmin = self._val_vmax = self._val_sigma = 0.0
         self.critic_acc = critic_acc
-        self.draw_k = getattr(model, "critic").cfg.draw_k if self.critic else 0
+        self.draw_k = model.critic.cfg.draw_k if self.critic else 0  # type: ignore[union-attr]
         self.nf = NF_CRITIC if self.critic else NF
         # torch.compile of the forward (dynamic shapes; the loss stays eager). Compiling inside a graph capture is not
         # allowed, so with graphs every capture is preceded by an eager warm-up step (which may recompile).

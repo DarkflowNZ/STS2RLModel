@@ -728,14 +728,27 @@ class HostProcess(Host):
                 conn.close()
             self._dead = True
             raise HostUnrecoverable(f"cannot start {self.cfg.command!r}: {e}") from e
-        if isinstance(conn, PosixPipeConn):
-            conn.spawned()
-            conn.client_pid = proc.pid
-        _bind_to_job(proc)
-        # a host inherits its creator's affinity: an actor pinned to the P-cores must not pin its hosts too
-        cpus = self.cfg.cpus or ("all" if affinity_restricted() else "")
-        if self.cfg.priority or cpus:
-            apply_placement(self.cfg.priority, cpus, int(proc._handle) if sys.platform == "win32" else proc.pid)  # type: ignore[attr-defined]
+        try:
+            if isinstance(conn, PosixPipeConn):
+                conn.spawned()
+                conn.client_pid = proc.pid
+            _bind_to_job(proc)
+            cpus = self.cfg.cpus or ("all" if affinity_restricted() else "")
+            if self.cfg.priority or cpus:
+                apply_placement(self.cfg.priority, cpus, int(proc._handle) if sys.platform == "win32" else proc.pid)  # type: ignore[attr-defined]
+        except BaseException:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            raise
         self._proc = proc
         self._conn = conn
         self._q = queue.Queue()

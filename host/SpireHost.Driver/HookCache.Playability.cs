@@ -59,9 +59,25 @@ internal sealed partial class HookCache
         {
             reason |= reason2;
         }
-        if (card.TargetType == TargetType.AnyAlly && combatState.PlayerCreatures.Count((Creature c) => c.IsAlive) <= 1)
+        if (card.TargetType == TargetType.AnyAlly)
         {
-            reason |= UnplayableReason.NoLivingAllies;
+            int aliveAllies = 0;
+            var pcs = combatState.PlayerCreatures;
+            for (int i = 0; i < pcs.Count; i++)
+            {
+                if (pcs[i].IsAlive)
+                {
+                    aliveAllies++;
+                    if (aliveAllies > 1)
+                    {
+                        break;
+                    }
+                }
+            }
+            if (aliveAllies <= 1)
+            {
+                reason |= UnplayableReason.NoLivingAllies;
+            }
         }
         if (!ShouldPlay(card, out preventer))
         {

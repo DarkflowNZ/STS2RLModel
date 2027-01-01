@@ -410,7 +410,10 @@ class Frame:
         return int(self.directory[t, 4]) & _U32
 
     def table_bytes(self, t: int) -> memoryview:
-        """Raw bytes of table ``t`` inside the payload (zero-copy)."""
+        if int(self.directory[t, 1]) < 0:
+            tbl = self.tables[t]
+            assert tbl is not None
+            return memoryview(np.ascontiguousarray(tbl).ravel()).cast("B")
         off = int(self.directory[t, 3])
         n = int(self.directory[t, 1]) * N_COLS[t] * WORD
         return memoryview(self.payload)[off : off + n]

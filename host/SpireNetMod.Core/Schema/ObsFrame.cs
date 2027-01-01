@@ -8,19 +8,26 @@ namespace SpireNetMod.Core.Schema;
 public sealed class ObsTable
 {
     public readonly int[] Data;
+    public readonly int Offset;
     public readonly int Rows;
     public readonly int Cols;
 
     public ObsTable(int[] data, int rows, int cols)
+        : this(data, 0, rows, cols)
+    {
+    }
+
+    public ObsTable(int[] data, int offset, int rows, int cols)
     {
         Data = data;
+        Offset = offset;
         Rows = rows;
         Cols = cols;
     }
 
-    public int this[int row, int col] => Data[row * Cols + col];
+    public int this[int row, int col] => Data[Offset + row * Cols + col];
 
-    public static ObsTable Empty(int cols) => new ObsTable(Array.Empty<int>(), 0, cols);
+    public static ObsTable Empty(int cols) => new ObsTable(Array.Empty<int>(), 0, 0, cols);
 }
 
 public sealed class ObsFrame
@@ -196,12 +203,7 @@ public sealed class ObsFrame
                 throw new InvalidDataException($"Table {t} byte_offset {byteOff} != {expectByte}");
             }
             int dataLen = nRows * nCols;
-            int[] data = dataLen == 0 ? Array.Empty<int>() : new int[dataLen];
-            if (dataLen > 0)
-            {
-                Array.Copy(words, byteOff / 4, data, 0, dataLen);
-            }
-            tables[t] = new ObsTable(data, nRows, nCols);
+            tables[t] = dataLen == 0 ? ObsTable.Empty(nCols) : new ObsTable(words, byteOff / 4, nRows, nCols);
             expectByte += dataLen * 4;
         }
 
@@ -250,12 +252,7 @@ public sealed class ObsFrame
 
             ObsTable ReadTrailer()
             {
-                int[] data = dataLen == 0 ? Array.Empty<int>() : new int[dataLen];
-                if (dataLen > 0)
-                {
-                    Array.Copy(words, expectDataByte / 4, data, 0, dataLen);
-                }
-                return new ObsTable(data, nRows, nCols);
+                return dataLen == 0 ? ObsTable.Empty(nCols) : new ObsTable(words, expectDataByte / 4, nRows, nCols);
             }
 
             if (tid == ObsSchemaV1.ForecastTable && nCols == ObsSchemaV1.ForecastNCols)

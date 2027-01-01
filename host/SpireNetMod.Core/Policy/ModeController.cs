@@ -21,10 +21,7 @@ public sealed class ModeController
     public void SetMode(SpireNetMode mode)
     {
         _mode = (int)mode;
-        if (mode != SpireNetMode.AutoPlay)
-        {
-            _isPaused = false;
-        }
+        _isPaused = false;
     }
 
     public void TogglePause()
@@ -37,7 +34,10 @@ public sealed class ModeController
 
     public void Pause()
     {
-        _isPaused = true;
+        if (Mode == SpireNetMode.AutoPlay)
+        {
+            _isPaused = true;
+        }
     }
 
     public void Resume()

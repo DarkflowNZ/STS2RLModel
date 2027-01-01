@@ -711,14 +711,17 @@ public sealed class SearchExtension : IServeExtension
         IReadOnlyList<Player> players = ctx.Run.Players;
         int n = players.Count;
         int[] w = new int[SearchWire.FightEndSeatOffset - SchemaV1.HeaderLen + SearchWire.FightEndSeatWords * n];
-        CombatState cs = _forkRoom!.CombatState;
+        CombatState? cs = _forkRoom?.CombatState;
         int enemiesAlive = 0, enemyHp = 0;
-        foreach (Creature e in cs._enemies)
+        if (cs != null)
         {
-            if (e.IsAlive)
+            foreach (Creature e in cs._enemies)
             {
-                enemiesAlive++;
-                enemyHp += e.CurrentHp;
+                if (e.IsAlive)
+                {
+                    enemiesAlive++;
+                    enemyHp += e.CurrentHp;
+                }
             }
         }
         w[0] = _tag;
@@ -727,7 +730,7 @@ public sealed class SearchExtension : IServeExtension
         w[3] = n;
         w[4] = terminal ? 1 : 0;
         w[5] = _roundAtFork;
-        w[6] = cs.RoundNumber;
+        w[6] = cs != null ? cs.RoundNumber : 0;
         w[7] = (int)(policyNow - _policyAtFork);
         w[8] = (int)(dpNow - _dpAtFork);
         w[9] = enemiesAlive;
@@ -740,12 +743,12 @@ public sealed class SearchExtension : IServeExtension
             w[o] = p.Creature.CurrentHp;
             w[o + 1] = p.Creature.MaxHp;
             w[o + 2] = p.Creature.IsAlive ? 1 : 0;
-            w[o + 3] = _hpFork[s];
-            w[o + 4] = _maxHpFork[s];
-            w[o + 5] = _potionsFork[s];
+            w[o + 3] = s < _hpFork.Length ? _hpFork[s] : 0;
+            w[o + 4] = s < _maxHpFork.Length ? _maxHpFork[s] : 0;
+            w[o + 5] = s < _potionsFork.Length ? _potionsFork[s] : 0;
             w[o + 6] = p.Potions.Count();
-            w[o + 7] = _potionsUsed[s];
-            w[o + 8] = _goldFork[s];
+            w[o + 7] = s < _potionsUsed.Length ? _potionsUsed[s] : 0;
+            w[o + 8] = s < _goldFork.Length ? _goldFork[s] : 0;
             w[o + 9] = p.Gold;
         }
         return w;

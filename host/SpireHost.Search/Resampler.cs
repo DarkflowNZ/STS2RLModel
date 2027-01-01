@@ -304,9 +304,26 @@ public static class Resampler
         }
 
         // 3. Active EventRoom mutable event RNG (if inside an EventRoom)
-        if (run.CurrentRoom is EventRoom er && er.LocalMutableEvent?.Rng != null)
+        if (run.CurrentRoom is EventRoom er)
         {
-            ReseedInPlace(er.LocalMutableEvent.Rng, r.NextUnsignedLong());
+            bool reseededAny = false;
+            var eventSync = RunManager.Instance?.EventSynchronizer;
+            if (eventSync != null)
+            {
+                for (int s = 0; s < run.Players.Count; s++)
+                {
+                    var evRng = eventSync.GetEventForPlayer(run.Players[s])?.Rng;
+                    if (evRng != null)
+                    {
+                        ReseedInPlace(evRng, r.NextUnsignedLong());
+                        reseededAny = true;
+                    }
+                }
+            }
+            if (!reseededAny && er.LocalMutableEvent?.Rng != null)
+            {
+                ReseedInPlace(er.LocalMutableEvent.Rng, r.NextUnsignedLong());
+            }
         }
 
         // 4. Current Act: keep PUBLIC Boss, SecondBoss, Ancient, and visited prefixes; regenerate unvisited suffixes
@@ -791,9 +808,11 @@ public static class Resampler
 
     private static void AddDecimal(List<byte> b, decimal d)
     {
-        // the raw bits (value and scale) are state of the card: any total order on them is canonical
-        foreach (int part in decimal.GetBits(d))
+        Span<int> parts = stackalloc int[4];
+        decimal.GetBits(d, parts);
+        for (int i = 0; i < 4; i++)
         {
+            int part = parts[i];
             b.Add((byte)part);
             b.Add((byte)(part >> 8));
             b.Add((byte)(part >> 16));

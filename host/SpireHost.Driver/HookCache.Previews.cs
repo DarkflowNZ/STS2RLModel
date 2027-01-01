@@ -901,7 +901,7 @@ internal sealed partial class HookCache
         decimal num = dv.Calculate(target);
         if (runGlobalHooks)
         {
-            dv.PreviewValue = ModifyBlock(card.CombatState!, card.Owner.Creature, dv.Calculate(target), dv.Props, card, null);
+            dv.PreviewValue = ModifyBlock(card.CombatState!, card.Owner.Creature, num, dv.Props, card, null);
         }
         else if (!card.IsEnchantmentPreview)
         {

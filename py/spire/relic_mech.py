@@ -800,7 +800,8 @@ class RelicMech(nn.Module):
         out_dtype: torch.dtype,
         *,
         shared: MechShared | None = None,
-    ) -> tuple[list[Tensor], Tensor, Tensor, Tensor, Tensor]:
+        return_weights: bool = True,
+    ) -> tuple[list[Tensor], Tensor | None, Tensor, Tensor | None, Tensor | None]:
         """Return flat list of folded no-grad feature parts and differentiable effective weights for fused GEMM:
         ``(ent_parts [sum=70], ent_weight (d, 70), g_feat (B, 29), g_pre_weight (d, 29), g_post_weight (d, 29))``."""
         with torch.no_grad():
@@ -917,6 +918,8 @@ class RelicMech(nn.Module):
             ).to(out_dtype) * is_relic_f
             ent_parts = [mech_dt, oh_cr, r_flags_b[:, :4], (progress.to(out_dtype) * is_relic_f.squeeze(-1)).unsqueeze(-1), r_flags_b[:, 4:]]
 
+        if not return_weights:
+            return ent_parts, None, g_feat, None, None
         ent_w, g_pre_w, g_post_w = self.extract_mech_weights(out_dtype)
         return ent_parts, ent_w, g_feat, g_pre_w, g_post_w
 

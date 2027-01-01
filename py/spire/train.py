@@ -69,7 +69,7 @@ from .inputs2_migration import KEYS as INPUTS2_KEYS, config_before
 from .ipc import Conn, RingSpec, ShmRing, take_ring_stats
 from .kickstart import load_teacher
 from .solo_anchor import SoloAnchorBank
-from .learner import FileWeightPublisher, FileWeightSource, Learner, Prepared
+from .learner import FileWeightPublisher, FileWeightSource, Learner, MemoryWeightChannel, Prepared
 from .metrics import (
     COUNTED,
     FAILURES,
@@ -345,7 +345,7 @@ def _process_entry(fn: Any, *args: Any) -> None:
 
 
 def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, device: torch.device, slot: int,
-                  incarnation: int) -> TorchPolicy:
+                  incarnation: int, weight_source: Any = None) -> TorchPolicy:
     """The policy an actor acts with: the run's own network fed by the learner's published weights, or in kickstart
     phase 0 (notes/solo/kickstart-spec-v2.md 1) the TEACHER - the network of the teacher checkpoint's own model config
     with its EMA weights (asserted to be fed what the run feeds, :func:`spire.kickstart.load_teacher`), never replaced;
@@ -360,7 +360,7 @@ def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, dev
         else:
             net = build_net(cfg, tok, catalog).to(device)
     return TorchPolicy(net, tok, mode="sample", temperature=a.temperature, use_graphs=a.use_graphs,
-                       weights=FileWeightSource(cfg.run_dir / "weights"), poll_interval=a.weight_poll_interval,
+                       weights=weight_source if weight_source is not None else FileWeightSource(cfg.run_dir / "weights"), poll_interval=a.weight_poll_interval,
                        seed=(cfg.seed << 16) + (slot << 8) + incarnation,
                        high_priority=(cfg.topology == "threads" and os.environ.get("SPIRE_GPU_LOCK") != "1"), exploration_by_kind=cfg.ppo.exploration_by_kind,
                        exploration_choice_uniform=cfg.ppo.exploration_choice_uniform,
@@ -372,7 +372,7 @@ def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, dev
 
 
 def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tuple[RingSpec, Conn] | SegmentRing,
-               msg_q: Any, stop: Any, beat: Any, backlog: Any = None) -> None:
+               msg_q: Any, stop: Any, beat: Any, backlog: Any = None, weight_source: Any = None) -> None:
     """One actor: E hosts, GPU inference, rollout recording -> learner (shm ring or shared ring)."""
     cfg = build(TrainConfig, cfg_d)
     check_practice(cfg)
@@ -406,7 +406,7 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
     if a.compile:
         import torch._dynamo as dynamo  # not "import torch._dynamo": that makes torch a local name of the function
         dynamo.config.recompile_limit = max(dynamo.config.recompile_limit, 64)
-    policy = acting_policy(cfg, tok, catalog, device, slot, incarnation)
+    policy = acting_policy(cfg, tok, catalog, device, slot, incarnation, weight_source=weight_source)
     ring: ShmRing | None = None
     hosts: list[Host] = []
     try:
@@ -569,13 +569,14 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
 
 
 def learner_main(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] | SegmentRing, msg_q: Any,
-                 stop: Any, resume: bool, backlog: Any = None, beat: Any = None) -> None:
+                 stop: Any, resume: bool, backlog: Any = None, beat: Any = None,
+                 weight_publisher: Any = None) -> None:
     """The learner; any exception is reported to the supervisor (``learner_error`` with the traceback) and a
     best-effort ``ckpt/crash-u<updates>.pt`` is written before the process exits non-zero (the supervisor then
     stops the run; ``--resume`` continues from ``ckpt/latest.pt``)."""
     state: dict[str, Any] = {}
     try:
-        _learner_loop(cfg_d, channels, msg_q, stop, resume, backlog, beat, state)
+        _learner_loop(cfg_d, channels, msg_q, stop, resume, backlog, beat, state, weight_publisher=weight_publisher)
     except BaseException as e:
         import traceback
         crash = ""
@@ -597,7 +598,8 @@ def learner_main(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] | 
 
 
 def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] | SegmentRing, msg_q: Any,
-                  stop: Any, resume: bool, backlog: Any, beat: Any, state: dict[str, Any]) -> None:
+                  stop: Any, resume: bool, backlog: Any, beat: Any, state: dict[str, Any],
+                  weight_publisher: Any = None) -> None:
     cfg = build(TrainConfig, cfg_d)
     check_pipeline(cfg)
     check_dual(cfg)
@@ -631,22 +633,24 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
         dynamo.config.recompile_limit = max(dynamo.config.recompile_limit, 64)
     teacher, teacher_sha256 = (load_teacher(ppo.kickstart.teacher, tok, catalog, cfg.model.config())
                                if ppo.kickstart.on else (None, ""))
-    solo_anchor = (SoloAnchorBank.load(ppo.solo_anchor, tok, catalog, device, autocast=ppo.bf16)
-                   if ppo.solo_anchor.on else None)
-    learner = Learner(net, tok, ppo, device=device,
-                      size_fn=lambda s: tok.config.bucket(s.n_tokens),
-                      publisher=FileWeightPublisher(run_dir / "weights", keep=3), fast=ls.fast,
-                      graphs=ls.cuda_graphs, compile_model=ls.compile, teacher=teacher, teacher_sha256=teacher_sha256,
-                      release_file=run_dir / "KICK_RELEASE" if ppo.kickstart.on else None,
-                      replica_device=ls.replica_device or None, acting_weights=ls.acting_weights,
-                      confident_keep=ls.confident_keep, confident_tau=ls.confident_tau, confident_seed=cfg.seed,
-                      confident_exempt_kinds=ls.confident_exempt_kinds,
-                      confident_policy_only=ls.confident_policy_only,
-                      confident_unbiased_mode=ls.confident_unbiased_mode,
-                      rloo_alpha=max(cfg.practice.rloo_alpha if cfg.practice.enabled else 0.0,
-                                     cfg.constructed.rloo_alpha if cfg.constructed.enabled else 0.0),
-                      plan_k=plan_lib.k if plan_lib is not None else 0,
-                      solo_anchor=solo_anchor)
+    from ._gpu_lock import gpu_guard
+    with gpu_guard():
+        solo_anchor = (SoloAnchorBank.load(ppo.solo_anchor, tok, catalog, device, autocast=ppo.bf16)
+                       if ppo.solo_anchor.on else None)
+        learner = Learner(net, tok, ppo, device=device,
+                          size_fn=lambda s: tok.config.bucket(s.n_tokens),
+                          publisher=weight_publisher if weight_publisher is not None else FileWeightPublisher(run_dir / "weights", keep=3), fast=ls.fast,
+                          graphs=ls.cuda_graphs, compile_model=ls.compile, teacher=teacher, teacher_sha256=teacher_sha256,
+                          release_file=run_dir / "KICK_RELEASE" if ppo.kickstart.on else None,
+                          replica_device=ls.replica_device or None, acting_weights=ls.acting_weights,
+                          confident_keep=ls.confident_keep, confident_tau=ls.confident_tau, confident_seed=cfg.seed,
+                          confident_exempt_kinds=ls.confident_exempt_kinds,
+                          confident_policy_only=ls.confident_policy_only,
+                          confident_unbiased_mode=ls.confident_unbiased_mode,
+                          rloo_alpha=max(cfg.practice.rloo_alpha if cfg.practice.enabled else 0.0,
+                                         cfg.constructed.rloo_alpha if cfg.constructed.enabled else 0.0),
+                          plan_k=plan_lib.k if plan_lib is not None else 0,
+                          solo_anchor=solo_anchor)
     ckpt = run_dir / "ckpt" / "latest.pt"
     src = Path(cfg.resume_from) if cfg.resume_from else ckpt
     if resume and cfg.resume_from and not src.exists():
@@ -682,21 +686,22 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
     if cfg.migrate_class_deck_mech:
         assert resume and src.is_file(), "class_deck_mech migration requires an existing resume checkpoint"
     if resume and src.exists():
-        ck_extra = learner.load(src, allow_config_change=cfg.learner.allow_ppo_config_change,
-                                migrate_public_history=cfg.migrate_public_history,
-                                migrate_seat_symmetry=cfg.migrate_seat_symmetry,
-                                migrate_coop_features=cfg.migrate_coop_features,
-                                migrate_forecast=cfg.migrate_forecast, migrate_calc=cfg.migrate_calc,
-                                migrate_inputs2=cfg.migrate_inputs2, migrate_rules=cfg.migrate_rules,
-                                rules_free=cfg.rules_free,
-                                reset_seat_symmetry_optimizer=cfg.reset_seat_symmetry_optimizer,
-                                migrate_critic=cfg.migrate_critic, migrate_plan=cfg.migrate_plan,
-                                migrate_structured_obs=cfg.migrate_structured_obs,
-                                migrate_public_inputs_v2=cfg.migrate_public_inputs_v2,
-                                migrate_random_ban_input=cfg.migrate_random_ban_input,
-                                migrate_fool_mech=cfg.migrate_fool_mech,
-                                migrate_crystal_mech=cfg.migrate_crystal_mech,
-                                migrate_class_deck_mech=cfg.migrate_class_deck_mech)
+        with gpu_guard():
+            ck_extra = learner.load(src, allow_config_change=cfg.learner.allow_ppo_config_change,
+                                    migrate_public_history=cfg.migrate_public_history,
+                                    migrate_seat_symmetry=cfg.migrate_seat_symmetry,
+                                    migrate_coop_features=cfg.migrate_coop_features,
+                                    migrate_forecast=cfg.migrate_forecast, migrate_calc=cfg.migrate_calc,
+                                    migrate_inputs2=cfg.migrate_inputs2, migrate_rules=cfg.migrate_rules,
+                                    rules_free=cfg.rules_free,
+                                    reset_seat_symmetry_optimizer=cfg.reset_seat_symmetry_optimizer,
+                                    migrate_critic=cfg.migrate_critic, migrate_plan=cfg.migrate_plan,
+                                    migrate_structured_obs=cfg.migrate_structured_obs,
+                                    migrate_public_inputs_v2=cfg.migrate_public_inputs_v2,
+                                    migrate_random_ban_input=cfg.migrate_random_ban_input,
+                                    migrate_fool_mech=cfg.migrate_fool_mech,
+                                    migrate_crystal_mech=cfg.migrate_crystal_mech,
+                                    migrate_class_deck_mech=cfg.migrate_class_deck_mech)
         # the inputs2 keys are the checkpoint's (older checkpoints: their defaults), or its migration's source state
         # (notes/inputs2/contract.md 1)
         saved_tok = build(TokenizerConfig, ck_extra["tokenizer"])
@@ -713,7 +718,11 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
     if ls.pipeline_prepare:
         assert learner.stepper is not None, \
             "learner.pipeline_prepare refuses the slow path (no fast-path stepper: no CUDA or no entity tokenizer)"
-    learner.publish()
+    with gpu_guard():
+        init_sd = learner.acting_state_dict()
+        init_ver = learner.version
+    if learner.publisher is not None:
+        learner.publisher.publish(init_sd, init_ver)
     msg_q.put(("learner_ready", 0, {"version": learner.version, "n_params": learner.model.n_params, "pid": os.getpid(),
                          "placement": placed}))
     rings: list[ShmRing] = []
@@ -735,10 +744,11 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
     milestone = [milestone_index(learner.updates, ls.milestone_every_updates)]
 
     def save(reason: str, **more: Any) -> None:
-        learner.save(ckpt, extra=extra)
+        lock_save = cfg.topology == "threads"
+        learner.save(ckpt, extra=extra, use_gpu_lock=lock_save)
         if milestone_index(learner.updates, ls.milestone_every_updates) > milestone[0]:
             milestone[0] = milestone_index(learner.updates, ls.milestone_every_updates)
-            learner.save(ckpt.with_name(f"u{learner.updates:06d}.pt"), extra=extra)
+            learner.save(ckpt.with_name(f"u{learner.updates:06d}.pt"), extra=extra, use_gpu_lock=lock_save)
         msg_q.put(("checkpoint", 0, {"path": str(ckpt), "version": learner.version, "updates": learner.updates,
                                      "samples_seen": learner.samples_seen, "reason": reason, **more}))
 
@@ -766,9 +776,26 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                     continue
                 if learner.updates == fail_at:
                     raise RuntimeError(f"injected learner failure at update {fail_at} (SPIRE_TEST_LEARNER_FAIL_AT)")
-                from ._gpu_lock import gpu_guard
+                learner._refuse_future(segs)
+                learner.ensure_shaping_start()
+                t_prep0 = time.perf_counter()
+                if ppo.recompute_values or ppo.decoupled_clip_anchor:
+                    with gpu_guard():
+                        recomputed = learner._recompute(segs)
+                else:
+                    recomputed = None
+                prepared = learner.prepare(segs, learner.version, recomputed)
+                prepared.time_prep = time.perf_counter() - t_prep0
                 with gpu_guard():
-                    m = learner.update(segs)
+                    m = learner.update_prepared(prepared, publish=False, trim=False, return_batch_metrics=False)
+                    pub_sd = learner.acting_state_dict() if learner.publisher is not None else None
+                    pub_ver = learner.version
+                if learner.publisher is not None and pub_sd is not None:
+                    learner.publisher.publish(pub_sd, pub_ver)
+                m.update(learner._batch_metrics(prepared.rb))
+                if learner._trim_every > 0 and (learner.updates % learner._trim_every == 0):
+                    from .sysutil import trim_process_memory
+                    trim_process_memory()
             else:
                 got = pipe.get(timeout=0.5)
                 t_wait += time.perf_counter() - t0
@@ -1787,7 +1814,9 @@ class Supervisor:
         ring = SegmentRing(cfg.learner.ring_capacity_samples)
         backlog = RingBacklog(ring)
         lbeat = Beat()
+        abeats = [Beat() for _ in range(cfg.actor.actors)]
         errors: list[BaseException] = []
+        wchan = MemoryWeightChannel() if cfg.ppo.exit_coef <= 0.0 else None
 
         def guarded(fn: Any, *args: Any) -> None:
             try:
@@ -1797,25 +1826,35 @@ class Supervisor:
                 stop.set()
 
         learner = threading.Thread(target=guarded, args=(learner_main, cfg_d, ring, msg_q, stop, self.resume, backlog,
-                                                         lbeat), name="learner", daemon=True)
+                                                         lbeat, wchan), name="learner", daemon=True)
         learner.start()
-        actors = [threading.Thread(target=guarded, args=(actor_main, cfg_d, i, 0, ring, msg_q, stop, Beat(), backlog),
+        actors = [threading.Thread(target=guarded, args=(actor_main, cfg_d, i, 0, ring, msg_q, stop, abeats[i], backlog,
+                                                         wchan),
                                    name=f"actor{i}", daemon=True) for i in range(cfg.actor.actors)]
         for a in actors:
             a.start()
         t_start = time.monotonic()
+        join_timeout_s = float(getattr(self, "_THREADS_JOIN_TIMEOUT_S", 60.0))
         try:
             while not self._should_stop(t_start) and not errors:
                 self._drain(msg_q, 0.25)
-                if learner.is_alive() and cfg.learner.heartbeat_s > 0 and time.time() - lbeat.value > cfg.learner.heartbeat_s:
-                    self.stop_reason = self.stop_reason or f"learner heartbeat stalled ({time.time() - lbeat.value:.0f}s)"
+                now = time.time()
+                if learner.is_alive() and cfg.learner.heartbeat_s > 0 and now - lbeat.value > cfg.learner.heartbeat_s:
+                    self.stop_reason = self.stop_reason or f"learner heartbeat stalled ({now - lbeat.value:.0f}s)"
                     stop.set()
                     return 1
+                if cfg.heartbeat_timeout_s > 0:
+                    for i, a in enumerate(actors):
+                        if a.is_alive() and now - abeats[i].value > cfg.heartbeat_timeout_s:
+                            self.stop_reason = self.stop_reason or f"actor{i} heartbeat stalled ({now - abeats[i].value:.0f}s)"
+                            stop.set()
+                            return 1
                 self.agg.maybe_emit()
         finally:
             stop.set()
+            deadline = time.monotonic() + join_timeout_s
             for th in [*actors, learner]:
-                while th.is_alive():
+                while th.is_alive() and time.monotonic() < deadline:
                     self._drain(msg_q, 0.25)
             self._drain(msg_q, 0.1)
         if errors:

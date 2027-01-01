@@ -471,22 +471,28 @@ internal sealed class SpireNetHud
 
     private void OnProcessFrame()
     {
-        var focusOwner = _panel?.GetViewport()?.GuiGetFocusOwner();
-        bool typing = focusOwner is LineEdit or TextEdit;
-
         var f8 = Input.IsKeyPressed(Key.F8);
-        if (f8 && !_f8Down && !typing)
-        {
-            SpireNetRuntime.Instance.TogglePause();
-        }
-        _f8Down = f8;
-
         var f9 = Input.IsKeyPressed(Key.F9);
-        if (f9 && !_f9Down && !typing)
-        {
-            ToggleVisibility();
-        }
+        bool f8Edge = f8 && !_f8Down;
+        bool f9Edge = f9 && !_f9Down;
+        _f8Down = f8;
         _f9Down = f9;
+        if (f8Edge || f9Edge)
+        {
+            var focusOwner = _panel?.GetViewport()?.GuiGetFocusOwner();
+            bool typing = focusOwner is LineEdit or TextEdit;
+            if (!typing)
+            {
+                if (f8Edge)
+                {
+                    SpireNetRuntime.Instance.TogglePause();
+                }
+                if (f9Edge)
+                {
+                    ToggleVisibility();
+                }
+            }
+        }
 
         if (_coopExpanded)
         {

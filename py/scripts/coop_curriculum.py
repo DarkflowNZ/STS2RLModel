@@ -257,12 +257,15 @@ def compute_rebalanced_sampling(
                 if gn10 >= min_games:
                     a10_n = gn10
                     a10_wr = gw10 / gn10
-            cur_a10 = by_asc[10]
+            total_w = sum(max(0.0, float(v)) for v in by_asc.values())
+            if total_w <= 0.0:
+                continue
+            cur_a10 = by_asc[10] / total_w
             new_a10 = cur_a10
-            if a5_n >= min_games and a5_wr >= a10_ramp_wr:
-                if cur_a10 < 0.90:
+            if cur_a10 < 0.90:
+                if a5_n >= min_games and a5_wr >= a10_ramp_wr:
                     new_a10 = 0.90
-                elif cur_a10 < 1.0 and a10_n >= min_games and a10_wr >= 0.30:
+            elif cur_a10 < 1.0 and a10_n >= min_games and a10_wr >= 0.30:
                     new_a10 = 1.0
             if new_a10 > cur_a10:
                 if new_a10 >= 1.0:

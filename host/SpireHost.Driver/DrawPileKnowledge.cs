@@ -722,7 +722,8 @@ public sealed class DrawPileKnowledge
 
         static ulong MixDecimal(ulong acc, decimal d)
         {
-            int[] bits = decimal.GetBits(d);
+            Span<int> bits = stackalloc int[4];
+            decimal.GetBits(d, bits);
             acc = MixInt(acc, bits[0]);
             acc = MixInt(acc, bits[1]);
             acc = MixInt(acc, bits[2]);

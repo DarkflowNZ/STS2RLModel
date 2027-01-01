@@ -760,6 +760,10 @@ internal sealed class VirtualBotHost
                     _seats.Clear();
                     _trackedRun = run;
                     _lastModelGeneration = modelGeneration;
+                }
+                if (!ReferenceEquals(_hookedQueue, rm.ActionQueueSet))
+                {
+                    DetachQueueLocked();
                     if (rm.ActionQueueSet != null)
                     {
                         _hookedQueue = rm.ActionQueueSet;
@@ -916,6 +920,7 @@ internal sealed class VirtualBotHost
     private async Task BotLoopAsync(CancellationToken ct)
     {
         int nextDelayMs = 150;
+        int consecutiveIdlePolls = 0;
         while (!ct.IsCancellationRequested)
         {
             try
@@ -1006,9 +1011,22 @@ internal sealed class VirtualBotHost
                 worker,
                 ct);
 
-            if (polled.MoreReadySeats)
+            if (acted)
+            {
+                consecutiveIdlePolls = 0;
+            }
+            else
+            {
+                consecutiveIdlePolls++;
+            }
+
+            if (polled.MoreReadySeats && consecutiveIdlePolls < 4)
             {
                 nextDelayMs = acted ? 25 : 40;
+            }
+            else if (polled.MoreReadySeats)
+            {
+                nextDelayMs = 150;
             }
         }
     }
@@ -1104,18 +1122,6 @@ internal sealed class VirtualBotHost
             chosenIdx,
             binding.Label,
             result);
-        if (frame != null)
-        {
-            try
-            {
-                seat.CycleBan.Record(frame, chosenIdx);
-            }
-            catch (Exception ex)
-            {
-                Log.Warn($"VirtualBot CycleBan.Record failed: {ex.GetType().Name}: {ex.Message}");
-            }
-        }
-
         seat.Status = $"Acting: {binding.Label}";
         try
         {
@@ -1144,6 +1150,17 @@ internal sealed class VirtualBotHost
             });
             if (ok)
             {
+                if (frame != null)
+                {
+                    try
+                    {
+                        seat.CycleBan.Record(frame, chosenIdx);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn($"VirtualBot CycleBan.Record failed: {ex.GetType().Name}: {ex.Message}");
+                    }
+                }
                 seat.StallGuard.RecordSuccess();
                 seat.Status = $"Done: {binding.Label}";
                 return true;

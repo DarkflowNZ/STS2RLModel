@@ -166,6 +166,23 @@ while true; do
     TRAIN_PID=$!
     echo "$TRAIN_PID" > /tmp/phase2.pid
 
+    STOP_GRACE_S="${STOP_GRACE_S:-120}"
+    stop_train_gracefully() {
+        local pid="$1"
+        local waited=0
+        kill -TERM "$pid" 2>/dev/null || return 0
+        while [ "$waited" -lt "$STOP_GRACE_S" ]; do
+            kill -0 "$pid" 2>/dev/null || return 0
+            sleep 5
+            waited=$((waited + 5))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "=== [$(date -Is)] SIGTERM grace (${STOP_GRACE_S}s) expired for pid=${pid}; escalating to SIGKILL ===" | tee -a "$WD_LOG"
+            kill -KILL "$pid" 2>/dev/null || true
+            pkill -9 -f 'SpireHost\.dll' 2>/dev/null || true
+        fi
+    }
+
     (
         elapsed=0
         while [ "$elapsed" -lt "$RAM_GRACE_S" ]; do
@@ -180,13 +197,13 @@ while true; do
             if [[ "$avail_mb" =~ ^[0-9]+$ ]] && [ "$avail_mb" -lt "$RAM_MIN_AVAIL_MB" ]; then
                 echo "=== [$(date -Is)] RAM guard triggered: MemAvailable=${avail_mb} MiB < ${RAM_MIN_AVAIL_MB} MiB; sending SIGTERM to pid=${TRAIN_PID} ===" | tee -a "$WD_LOG"
                 touch "$RECYCLE_FLAG"
-                kill -TERM "$TRAIN_PID" 2>/dev/null || true
+                stop_train_gracefully "$TRAIN_PID"
                 exit 0
             fi
             if due_ver=$(check_due_eval); then
                 echo "=== [$(date -Is)] Milestone v${due_ver} due; pausing training (SIGTERM pid=${TRAIN_PID}) for GPU greedy eval ===" | tee -a "$WD_LOG"
                 echo "$due_ver" > "$EVAL_FLAG"
-                kill -TERM "$TRAIN_PID" 2>/dev/null || true
+                stop_train_gracefully "$TRAIN_PID"
                 exit 0
             fi
             slept=0

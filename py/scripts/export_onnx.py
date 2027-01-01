@@ -126,8 +126,22 @@ def _make_synthetic_batch(
     for i in range(2 + n_seats, n_tok):
         types[i] = int(rng.choice([3, 4, 5, 6, 7, 8, 9, 10]))
     k_start = n_tok
+    kid_pool = [int(spire_model.Ent.POWER), int(spire_model.Ent.INTENT), int(spire_model.Ent.OPTION), int(spire_model.Ent.REF)]
+    if getattr(tok.config, "forecast", False):
+        kid_pool.append(int(spire_model.Ent.FORECAST))
+    if getattr(tok.config, "structured_obs", False):
+        kid_pool.append(int(spire_model.Ent.STRUCT_REF))
+    if getattr(tok.config, "public_inputs_v2", False):
+        kid_pool.extend([
+            int(spire_model.Ent.PUB_RUN),
+            int(spire_model.Ent.PUB_CARD_META),
+            int(spire_model.Ent.PUB_FOE_PASSIVE),
+            int(spire_model.Ent.PUB_CARD_ROW_EXTRA),
+            int(spire_model.Ent.PUB_MAP_NODE_ODDS),
+            int(spire_model.Ent.PUB_PARENT_MENU),
+        ])
     for i in range(n_kid):
-        types[k_start + i] = int(rng.choice([11, 12, 13, 16, 17, 18, 19]))
+        types[k_start + i] = int(rng.choice(kid_pool))
     v_start = k_start + n_kid
     for i in range(n_var):
         types[v_start + i] = int(spire_model.Ent.VAR) if hasattr(spire_model.Ent, "VAR") else 14
@@ -340,11 +354,13 @@ def main() -> int:
             sample_batches.append(tok.collate([s]))
     if not sample_batches:
         sample_batches = [
+            _make_synthetic_batch(tok, 12, 0, 0, 0, 2, 1, [1, 0, 0, 0], include_ban, rng),
             _make_synthetic_batch(tok, 18, 12, 8, 7, 4, 1, [1, 0, 0, 0], include_ban, rng),
             _make_synthetic_batch(tok, 35, 30, 14, 12, 10, 2, [1, 2, 0, 0], include_ban, rng),
             _make_synthetic_batch(tok, 52, 48, 22, 19, 16, 4, [1, 2, 3, 4], include_ban, rng),
             _make_synthetic_batch(tok, 24, 16, 4, 3, 0, 2, [2, 5, 0, 0], include_ban, rng),
             _make_synthetic_batch(tok, 64, 60, 32, 24, 24, 4, [1, 3, 4, 5], include_ban, rng),
+            _make_synthetic_batch(tok, 14, 1, 0, 0, 2, 1, [1, 0, 0, 0], include_ban, rng),
         ]
 
     orig_bag_sum = spire_model.embedding_bag_sum

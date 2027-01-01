@@ -319,7 +319,7 @@ class PublicInputsV2Module(nn.Module):
         (``OwnerTable = POWERS``) enrich the power kid before ``phi_kid`` pools it onto its creature token.
         """
         Nk = kid_types.shape[0]
-        if Nk == 0:
+        if not torch.compiler.is_compiling() and Nk == 0:
             return P_v0
         dev = kid_types.device
         dtype = ids_table.dtype
@@ -487,7 +487,7 @@ class PublicInputsV2Module(nn.Module):
             ).to(P_tok.dtype)
 
         Nk = kid_types.shape[0]
-        if Nk == 0 or not (has_prun or has_pfoe or has_pcrex or has_pmno or has_ppm):
+        if (not torch.compiler.is_compiling() and Nk == 0) or not (has_prun or has_pfoe or has_pcrex or has_pmno or has_ppm):
             return P_tok if rel_delta_tok is None else P_tok + rel_delta_tok
 
         owner_valid = kid_owner < BT

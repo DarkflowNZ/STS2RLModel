@@ -78,14 +78,59 @@ def choice_uniform_probs(legal: Tensor, keys: Tensor) -> Tensor:
 def choice_uniform_probs_numpy(legal: np.ndarray, keys: np.ndarray) -> np.ndarray:
     """Host sampler counterpart of :func:`choice_uniform_probs`."""
     assert legal.shape == keys.shape
-    probability = np.zeros(legal.shape, np.float64)
-    for i in range(len(legal)):
-        assert legal[i].any(), "actor frame has no legal action"
-        keep = legal[i] & (keys[i] != -2)
-        eff = keep if keep.any() else legal[i]
-        _, inverse, counts = np.unique(keys[i, eff], return_inverse=True, return_counts=True)
-        probability[i, eff] = 1.0 / (len(counts) * counts[inverse])
+    if legal.size == 0:
+        return np.zeros(legal.shape, np.float64)
+    assert legal.any(axis=1).all(), "actor frame has no legal action"
+    keep = legal & (keys != -2)
+    eff = np.where(keep.any(axis=1, keepdims=True), keep, legal)
+    masked_keys = np.where(eff, keys, np.iinfo(np.int64).min)
+    order = np.argsort(masked_keys, axis=1, kind="mergesort")
+    ordered = np.take_along_axis(masked_keys, order, axis=1)
+    valid = np.take_along_axis(eff, order, axis=1)
+    b, a = legal.shape
+    first = np.empty((b, a), dtype=bool)
+    first[:, 0] = valid[:, 0]
+    if a > 1:
+        first[:, 1:] = (ordered[:, 1:] != ordered[:, :-1]) & valid[:, 1:]
+    group = np.cumsum(first, axis=1, dtype=np.int64)
+    counts = np.zeros((b, a + 1), dtype=np.int64)
+    np.add.at(counts, (np.arange(b)[:, None], group), valid)
+    n_groups = np.maximum(first.sum(axis=1, keepdims=True), 1)
+    g_counts = np.maximum(np.take_along_axis(counts, group, axis=1), 1)
+    prob_ord = np.where(valid, 1.0 / (n_groups * g_counts), 0.0)
+    probability = np.zeros((b, a), dtype=np.float64)
+    np.put_along_axis(probability, order, prob_ord, axis=1)
     return probability
+
+
+def encoded_choice_keys(enc: "EncodedBatch", lo: int, hi: int, verb_slot: int, actions: int, *,
+                        exclude_discard_potion: bool = False,
+                        row_mask: np.ndarray | None = None) -> np.ndarray:
+    n = hi - lo
+    keys = np.full((n, actions), -1, np.int64)
+    counts = enc.counts
+    row0 = enc.row0
+    raw = enc.raw
+    rel = enc.rel
+    discard_pot = int(Verb.DISCARD_POTION)
+    for k in range(n):
+        if row_mask is not None and not row_mask[k]:
+            continue
+        i = lo + k
+        na = int(counts[i, 3])
+        assert na <= actions
+        if na == 0:
+            continue
+        end = int(row0[i + 1])
+        start = end - na
+        n_raw = end - int(row0[i])
+        r = rel[start:end].astype(np.int64)
+        verb = raw[start:end, verb_slot].astype(np.int64)
+        kk = ((r[:, 0] + 1) * _N_VERBS + verb) * (n_raw + 1) + r[:, 2] + 1
+        if exclude_discard_potion:
+            kk = np.where(verb == discard_pot, -2, kk)
+        keys[k, :na] = kk
+    return keys
 
 
 def kind_coefficients(pairs: tuple[tuple[int, float], ...]) -> np.ndarray:

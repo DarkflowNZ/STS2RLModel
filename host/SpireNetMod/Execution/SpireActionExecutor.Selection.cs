@@ -23,9 +23,12 @@ internal static partial class SpireActionExecutor
         var overlay = NOverlayStack.Instance?.Peek();
         if (overlay is NChooseACardSelectionScreen chooseScreen)
         {
-            var holder = binding.UiNode as NCardHolder
-                ?? FindDescendants<NGridCardHolder>(chooseScreen)
+            var holder = binding.UiNode as NCardHolder;
+            if (holder == null || !GodotObject.IsInstanceValid(holder))
+            {
+                holder = FindDescendants<NGridCardHolder>(chooseScreen)
                     .FirstOrDefault(h => GodotObject.IsInstanceValid(h) && ReferenceEquals(h.CardModel, binding.Card));
+            }
             if (holder == null || !GodotObject.IsInstanceValid(holder))
             {
                 return ActionExecutionResult.Fail("Choose-a-card holder unavailable");
@@ -46,9 +49,12 @@ internal static partial class SpireActionExecutor
 
         if (overlay is NCardGridSelectionScreen gridScreen)
         {
-            var holder = binding.UiNode as NGridCardHolder
-                ?? FindDescendants<NGridCardHolder>(gridScreen)
+            var holder = binding.UiNode as NGridCardHolder;
+            if (holder == null || !GodotObject.IsInstanceValid(holder))
+            {
+                holder = FindDescendants<NGridCardHolder>(gridScreen)
                     .FirstOrDefault(h => GodotObject.IsInstanceValid(h) && h.Visible && ReferenceEquals(h.CardModel, binding.Card));
+            }
             if (holder == null || !GodotObject.IsInstanceValid(holder))
             {
                 return ActionExecutionResult.Fail("Grid card holder unavailable");
@@ -63,8 +69,11 @@ internal static partial class SpireActionExecutor
         var hand = NCombatRoom.Instance?.Ui?.Hand;
         if (hand != null && GodotObject.IsInstanceValid(hand) && hand.IsInCardSelection)
         {
-            var handHolder = binding.UiNode as NHandCardHolder
-                ?? hand.ActiveHolders.FirstOrDefault(h => GodotObject.IsInstanceValid(h) && ReferenceEquals(h.CardModel, binding.Card));
+            var handHolder = binding.UiNode as NHandCardHolder;
+            if (handHolder == null || !GodotObject.IsInstanceValid(handHolder))
+            {
+                handHolder = hand.ActiveHolders.FirstOrDefault(h => GodotObject.IsInstanceValid(h) && ReferenceEquals(h.CardModel, binding.Card));
+            }
             if (handHolder == null || !GodotObject.IsInstanceValid(handHolder))
             {
                 return ActionExecutionResult.Fail("Hand selection holder unavailable");
@@ -119,7 +128,7 @@ internal static partial class SpireActionExecutor
                 return ActionExecutionResult.Ok(true);
             }
             var hand = NCombatRoom.Instance?.Ui?.Hand;
-            if (prevOverlay == null && (hand == null || !hand.IsInCardSelection))
+            if (prevOverlay == null && (hand == null || !GodotObject.IsInstanceValid(hand) || !hand.IsInCardSelection))
             {
                 return ActionExecutionResult.Ok(true);
             }

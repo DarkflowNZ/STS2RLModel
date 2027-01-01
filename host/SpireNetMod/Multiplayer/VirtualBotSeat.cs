@@ -106,7 +106,10 @@ internal sealed class VirtualBotSeat
             }
 
             case SpireActionKind.DiscardPotion:
-                if (binding.OptionIndex < 0)
+                if (binding.OptionIndex < 0
+                    || binding.OptionIndex >= player.PotionSlots.Count
+                    || binding.Potion == null
+                    || !ReferenceEquals(player.PotionSlots[binding.OptionIndex], binding.Potion))
                 {
                     return false;
                 }

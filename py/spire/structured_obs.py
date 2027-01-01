@@ -193,7 +193,7 @@ class StructuredObsModule(nn.Module):
     ) -> Tensor:
         """Pool ``Ent.STRUCT_REF`` kids onto ``P_v0`` (``OPTION``/``RELIC`` token OR ``POWER`` kid in ``[0, v0)``) and GLOBAL."""
         Nk = kid_types.shape[0]
-        if Nk == 0:
+        if not torch.compiler.is_compiling() and Nk == 0:
             return P_v0
         dev = kid_types.device
         dtype = ids_table.dtype
@@ -295,7 +295,7 @@ class StructuredObsModule(nn.Module):
         """Hierarchical ``(Enemy, AheadStep, CandidateMove) -> Enemy`` aggregation over ``Ent.FORECAST`` kids onto ``P_tok``."""
         del N
         Nk = kid_types.shape[0]
-        if not self.has_forecast or Nk == 0:
+        if not self.has_forecast or (not torch.compiler.is_compiling() and Nk == 0):
             return P_tok
         assert (
             self.fc_intent_in is not None
@@ -359,10 +359,7 @@ class StructuredObsModule(nn.Module):
         key = torch.where(is_fc, kid_owner * FC_SLOTS_PER_ENEMY + ahead_idx * 7 + cand_idx, big_key)
         s_key, perm = torch.sort(key)
         s_valid = s_key < big_key
-        if Nk > 1:
-            is_new = torch.cat([torch.ones(1, dtype=torch.bool, device=dev), s_key[1:] != s_key[:-1]])
-        else:
-            is_new = torch.ones(1, dtype=torch.bool, device=dev)
+        is_new = F.pad(s_key[1:] != s_key[:-1], (1, 0), value=True)[:Nk]
         g_id = torch.cumsum(is_new.long(), dim=0) - 1
         sink = _SO_SINK if dev.type == "cuda" else 1
         ar_k = torch.arange(Nk, device=dev)
@@ -459,7 +456,7 @@ class StructuredObsModule(nn.Module):
         """Bidirectional zero-init residual between source card token and target creature token onto ``P_tok``."""
         del N
         Nv = var_h.shape[0]
-        if Nv == 0:
+        if not torch.compiler.is_compiling() and Nv == 0:
             return P_tok
         dev = P_tok.device
         aoe_valid = (var_src < BT) & (var_tgt < BT)

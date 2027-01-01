@@ -16,9 +16,19 @@ from pathlib import Path
 from typing import Any
 
 MAX_POINTS = 600
+_MAX_CACHE_ENTRIES = 16
 _CACHE_LOCK = threading.Lock()
 _DISTILL_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
 _PPO_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+_CFG_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+
+def _cache_put(cache: dict[str, Any], key: str, value: Any) -> None:
+    cache.pop(key, None)
+    cache[key] = value
+    while len(cache) > _MAX_CACHE_ENTRIES:
+        oldest = next(iter(cache))
+        cache.pop(oldest, None)
 
 # Matches lines printed by py/scripts/distill_multichar.py
 _DISTILL_ITER_RE = re.compile(
@@ -156,15 +166,19 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
 def _find_distill_logs(runs_dir: Path) -> list[Path]:
     if not runs_dir.exists():
         return []
-    files: list[Path] = []
+    keyed: list[tuple[float, int, Path]] = []
     try:
         for p in runs_dir.iterdir():
             if _is_log_file(p) and "distill" in p.name.lower():
-                files.append(p)
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                keyed.append((st.st_mtime, st.st_size, p))
     except OSError:
         return []
-    files.sort(key=lambda p: (p.stat().st_mtime, p.stat().st_size), reverse=True)
-    return files
+    keyed.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in keyed]
 
 
 def list_distill_logs(repo: Path) -> list[dict[str, Any]]:
@@ -429,6 +443,10 @@ def _compute_ppo_alarms(
     events: list[dict[str, Any]],
     evals: list[dict[str, Any]],
     run_dir: Path,
+    *,
+    cfg: dict[str, Any] | None = None,
+    failed_reason: str | None = None,
+    median_dps: float | None = None,
 ) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     last = train[-1] if train else {}
@@ -437,15 +455,9 @@ def _compute_ppo_alarms(
         (e for e in reversed(events[last_start_idx + 1:]) if e.get("what") == "fatal"),
         None,
     )
-    failed_path = run_dir / "FAILED.json"
-    if failed_path.exists() or recent_fatal is not None:
-        reason = ""
-        if failed_path.exists():
-            try:
-                reason = str(json.loads(failed_path.read_text(encoding="utf-8")).get("reason", ""))
-            except (OSError, json.JSONDecodeError):
-                reason = ""
-        elif recent_fatal is not None:
+    if failed_reason is not None or recent_fatal is not None:
+        reason = failed_reason or ""
+        if not reason and recent_fatal is not None:
             reason = str(recent_fatal.get("reason", ""))
         out.append({
             "level": "fatal",
@@ -515,21 +527,34 @@ def _compute_ppo_alarms(
             "detail": ", ".join(f"{k}: {v}" for k, v in hosty.items()),
         })
 
-    rates = [float(r.get("decisions_per_s") or 0.0) for r in train]
-    if len(rates) >= 6:
-        med = sorted(rates)[len(rates) // 2]
-        if med > 0 and rates[-1] < 0.6 * med:
+    if median_dps is not None:
+        latest_dps = float(last.get("decisions_per_s") or 0.0)
+        if median_dps > 0 and latest_dps < 0.6 * median_dps:
             out.append({
                 "level": "warn",
                 "title": "Throughput drop",
-                "detail": f"Latest {rates[-1]:.1f} dec/s is below 60% of run median ({med:.1f} dec/s).",
+                "detail": f"Latest {latest_dps:.1f} dec/s is below 60% of run median ({median_dps:.1f} dec/s).",
             })
+    else:
+        rates = [float(r.get("decisions_per_s") or 0.0) for r in train]
+        if len(rates) >= 6:
+            med = sorted(rates)[len(rates) // 2]
+            if med > 0 and rates[-1] < 0.6 * med:
+                out.append({
+                    "level": "warn",
+                    "title": "Throughput drop",
+                    "detail": f"Latest {rates[-1]:.1f} dec/s is below 60% of run median ({med:.1f} dec/s).",
+                })
 
     if evals and last.get("eval_fraction") is not None:
-        try:
-            mf = json.loads((run_dir / "config.json").read_text(encoding="utf-8")).get("eval", {}).get("max_fraction")
-        except (OSError, json.JSONDecodeError):
-            mf = None
+        mf = None
+        if cfg is not None:
+            mf = (cfg.get("eval") or {}).get("max_fraction")
+        else:
+            try:
+                mf = json.loads((run_dir / "config.json").read_text(encoding="utf-8")).get("eval", {}).get("max_fraction")
+            except (OSError, json.JSONDecodeError):
+                mf = None
         if mf and float(last["eval_fraction"]) > 1.5 * float(mf):
             out.append({
                 "level": "warn",
@@ -539,12 +564,18 @@ def _compute_ppo_alarms(
 
     if last.get("t"):
         interval = 30.0
-        cfg_path = run_dir / "config.json"
-        if cfg_path.exists():
+        if cfg is not None:
             try:
-                interval = float(json.loads(cfg_path.read_text(encoding="utf-8")).get("metrics_interval_s", 30.0))
-            except (OSError, json.JSONDecodeError, ValueError):
+                interval = float(cfg.get("metrics_interval_s", 30.0))
+            except (TypeError, ValueError):
                 interval = 30.0
+        else:
+            cfg_path = run_dir / "config.json"
+            if cfg_path.exists():
+                try:
+                    interval = float(json.loads(cfg_path.read_text(encoding="utf-8")).get("metrics_interval_s", 30.0))
+                except (OSError, json.JSONDecodeError, ValueError):
+                    interval = 30.0
         stopped = any(e.get("what") == "stop" for e in events[-3:])
         age = time.time() - float(last["t"])
         if not stopped and age > 5 * interval:
@@ -884,28 +915,45 @@ def load_ppo_run(repo: Path, run_name: str) -> dict[str, Any]:
                     for e in reversed(events[-40:])
                 ],
             },
-            "_raw_for_alarms": (train, learner, gpu, events, evals),
+            "_alarm_inputs": (
+                train[-6:],
+                learner[-5:],
+                gpu[-1:],
+                events[-3:],
+                bool(evals),
+                sorted(float(r.get("decisions_per_s") or 0.0) for r in train)[len(train) // 2] if len(train) >= 6 else None,
+            ),
         }
         with _CACHE_LOCK:
-            _PPO_CACHE[cache_key] = (sig, parsed)
+            _cache_put(_PPO_CACHE, cache_key, (sig, parsed))
 
-    # Dynamic filesystem metadata (always fresh)
     expected_hosts = 0
     cfg_summary: dict[str, Any] = {}
+    cfg_obj: dict[str, Any] | None = None
     cfg_path = run_dir / "config.json"
     if cfg_path.exists():
         try:
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            actors = int((cfg.get("actor") or {}).get("actors", 1))
-            envs = int((cfg.get("hosts") or {}).get("envs_per_actor", 1))
+            cst_cfg = cfg_path.stat()
+            cfg_sig = (cst_cfg.st_mtime_ns, cst_cfg.st_size)
+            cfg_key = str(cfg_path)
+            with _CACHE_LOCK:
+                hit = _CFG_CACHE.get(cfg_key)
+            if hit is not None and hit[0] == cfg_sig:
+                cfg_obj = hit[1]
+            else:
+                cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+                with _CACHE_LOCK:
+                    _cache_put(_CFG_CACHE, cfg_key, (cfg_sig, cfg_obj))
+            actors = int((cfg_obj.get("actor") or {}).get("actors", 1))
+            envs = int((cfg_obj.get("hosts") or {}).get("envs_per_actor", 1))
             expected_hosts = max(1, actors * envs)
             cfg_summary = {
-                "topology": cfg.get("topology"),
-                "model_preset": (cfg.get("model") or {}).get("preset"),
-                "lr": (cfg.get("ppo") or {}).get("lr"),
+                "topology": cfg_obj.get("topology"),
+                "model_preset": (cfg_obj.get("model") or {}).get("preset"),
+                "lr": (cfg_obj.get("ppo") or {}).get("lr"),
                 "actors": actors,
                 "envs_per_actor": envs,
-                "metrics_interval_s": cfg.get("metrics_interval_s", 30.0),
+                "metrics_interval_s": cfg_obj.get("metrics_interval_s", 30.0),
             }
         except (OSError, json.JSONDecodeError, ValueError):
             pass
@@ -945,8 +993,11 @@ def load_ppo_run(repo: Path, run_name: str) -> dict[str, Any]:
 
     last = parsed["last_train"]
     last_L = parsed["last_learner"]
-    train, learner, gpu, events, evals = parsed["_raw_for_alarms"]
-    alarms = _compute_ppo_alarms(train, learner, gpu, events, evals, run_dir)
+    a_train, a_learner, a_gpu, a_events, a_has_evals, a_med_dps = parsed["_alarm_inputs"]
+    alarms = _compute_ppo_alarms(
+        a_train, a_learner, a_gpu, a_events, [{}] if a_has_evals else [], run_dir,
+        cfg=cfg_obj, failed_reason=failed_reason, median_dps=a_med_dps,
+    )
 
     return {
         "name": run_name,

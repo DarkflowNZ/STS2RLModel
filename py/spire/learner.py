@@ -37,6 +37,7 @@ import copy
 import json
 import math
 import os
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field, replace
@@ -392,6 +393,34 @@ def _retry(fn: Callable[[], Any], attempts: int = 50, delay: float = 0.01) -> An
             if i == attempts - 1:
                 raise
             time.sleep(delay)
+
+
+class MemoryWeightChannel(WeightPublisher, WeightSource):
+    def __init__(self, *, dtype: torch.dtype | None = None) -> None:
+        self._lock = threading.Lock()
+        self._version = -1
+        self._state: dict[str, Tensor] | None = None
+        self.dtype = dtype
+
+    def publish(self, state_dict: Mapping[str, Tensor], version: int) -> None:
+        sd = {
+            k: (v.detach().to("cpu", self.dtype) if self.dtype is not None and v.is_floating_point()
+                else v.detach().cpu())
+            for k, v in state_dict.items()
+        }
+        with self._lock:
+            self._version = int(version)
+            self._state = sd
+
+    def latest_version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def poll(self, have_version: int) -> tuple[int, dict[str, Tensor]] | None:
+        with self._lock:
+            if self._state is None or self._version <= have_version:
+                return None
+            return self._version, self._state
 
 
 class FileWeightPublisher(WeightPublisher):
@@ -955,6 +984,9 @@ class Learner:
         # the trunk's parameters (clipped together, as in a network without the tower) and the tower's
         self._params = [p for g in self.opt.param_groups if not g.get("critic") for p in g["params"]]
         self._cparams = [p for g in self.opt.param_groups if g.get("critic") for p in g["params"]]
+        self._ema_params: list[Tensor] = list(self.ema.parameters())
+        self._on_params: list[Tensor] = [p.detach() for p in self.model.parameters()]
+        self._has_stateful_buffers = any(isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)) for m in self.model.modules())
         # critic state (notes/critic/contract.md 5): the update at which the tower began (its warm-up counts from
         # there), the update of the switch (None = not yet), the last switch_window updates' switch statistics, the
         # device sums of the critic losses
@@ -1040,8 +1072,10 @@ class Learner:
 
     # ------------------------------------------------------------------ forward helpers
     def _forward(self, model: nn.Module, samples: Sequence[Any], teacher: nn.Module | None = None,
-                 crit: np.ndarray | None = None) -> dict[str, Tensor]:
-        batch = prepare_batch_for_device(self.tokenizer.collate(samples), model, self.device, non_blocking=True)
+                 crit: np.ndarray | None = None, *,
+                 collated: Mapping[str, Tensor] | None = None) -> dict[str, Tensor]:
+        raw_batch = self.tokenizer.collate(samples) if collated is None else collated
+        batch = prepare_batch_for_device(raw_batch, model, self.device, non_blocking=True)
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.autocast):
             out = model(batch) if crit is None else \
                 model.forward_critic(batch, torch.as_tensor(crit, device=self.device))  # type: ignore[operator]
@@ -1152,7 +1186,8 @@ class Learner:
                 prog_r = np.concatenate([s.rewards_prog for s in segments]).astype(np.float64)  # type: ignore[misc]
                 rewards = (raw_r - (1.0 - shaping_scale) * prog_r).astype(np.float32)
         blk = self._block(segments)
-        rb = build_batch(segments, cfg.gae, consume_version, values, boot, with_samples=blk is None, rewards=rewards)
+        eager_blk = self._eager_block(segments) if blk is None else None
+        rb = build_batch(segments, cfg.gae, consume_version, values, boot, with_samples=(blk is None and eager_blk is None), rewards=rewards)
         rloo = apply_rloo(rb, cfg.gae, self.rloo_alpha) if self.rloo_alpha > 0.0 else None
         crit = self._critic_prepare(rb, segments) if cfg.critic is not None else None
         temps, _, tempered = self._temps(rb)
@@ -1162,12 +1197,17 @@ class Learner:
         if blk is not None:
             cols = self._columns(rb, reference, plan_bonus=plan_bonus, blk=blk)  # with beta > 0 (critic) update_prepared builds them again
             buckets = self.tokenizer.bucket_of(blk.counts[:, 0])  # type: ignore[attr-defined]
+        elif eager_blk is not None:
+            buckets = self.tokenizer.bucket_of(eager_blk.counts[:, 0])  # type: ignore[attr-defined]
+            sizes = buckets if self.size_fn is not None else None
+            rb.samples = eager_blk  # type: ignore[assignment]
         else:
             sizes = self._sizes(rb.samples)
         return Prepared(segments, consume_version, rb, blk, temps, tempered, reference, cols, buckets, sizes, crit,
                         time.perf_counter() - t0, rloo, shaping_scale, plan_bonus)
 
-    def update_prepared(self, prepared: Prepared) -> dict[str, Any]:
+    def update_prepared(self, prepared: Prepared, *, publish: bool = True,
+                        trim: bool = True, return_batch_metrics: bool = True) -> dict[str, Any]:
         """The PPO iteration of a :meth:`prepare` d batch: the staleness asserts against the learner's version, the
         device transfers, the learning rate, the minibatch loop, the counters, publication and the metrics."""
         segments, rb, blk, reference = prepared.segments, prepared.rb, prepared.blk, prepared.reference
@@ -1318,7 +1358,7 @@ class Learner:
         self.updates += 1
         self.samples_seen += n
         yield_if_contended()
-        if self.publisher is not None:
+        if self.publisher is not None and publish:
             self.publish()
         metrics = stats.result()
         if exit_metrics is not None:
@@ -1341,7 +1381,8 @@ class Learner:
             metrics["rules"] = rules_mod.row_metrics(self.rules_mode, self._rules_coef, self._rules_acc.tolist())
         if crit_stats is not None:
             metrics["critic"] = self._critic_end(crit_stats, stats)
-        metrics.update(self._batch_metrics(rb))
+        if return_batch_metrics:
+            metrics.update(self._batch_metrics(rb))
         if conf is not None:
             kinds, counts = np.unique(rb.kinds, return_counts=True)
             metrics.update(conf_keep=self.confident_keep, conf_tau=self.confident_tau, conf_taken=int(conf.sum()),
@@ -1422,7 +1463,7 @@ class Learner:
             metrics["crystal_mech_lr"] = float(lr * cfg.crystal_mech_lr_mult)
         if cfg.class_deck_mech_lr_mult != 1.0:
             metrics["class_deck_mech_lr"] = float(lr * cfg.class_deck_mech_lr_mult)
-        if self._trim_every > 0 and (self.updates % self._trim_every == 0):
+        if trim and self._trim_every > 0 and (self.updates % self._trim_every == 0):
             trim_process_memory()
         return metrics
 
@@ -1469,8 +1510,12 @@ class Learner:
 
     # ------------------------------------------------------------------ fast path (spire.trainstep)
     def _block(self, segments: Sequence[Segment]) -> SampleBlock | None:
-        """The iteration's samples as one block, if the fast path applies to these segments."""
         if self.stepper is None or not segments or not all(isinstance(s.samples, SampleBlock) for s in segments):
+            return None
+        return SampleBlock.concat([s.samples for s in segments])  # type: ignore[misc]
+
+    def _eager_block(self, segments: Sequence[Segment]) -> SampleBlock | None:
+        if not isinstance(self.tokenizer, Tokenizer) or not segments or not all(isinstance(s.samples, SampleBlock) for s in segments):
             return None
         return SampleBlock.concat([s.samples for s in segments])  # type: ignore[misc]
 
@@ -2238,11 +2283,21 @@ class Learner:
         kick_acc_tmp = torch.zeros_like(self._kick_acc) if self._kick_acc is not None else None
         rules_acc_tmp = torch.zeros_like(self._rules_acc) if self._rules_acc is not None else None
         critic_acc_tmp = torch.zeros_like(self._critic_acc) if self._critic_acc is not None else None
+        acc_snap = acc.snapshot()
+        acc_micro0 = acc.micro
+        acc_samples0 = acc.samples
+        is_block_samples = isinstance(samples, SampleBlock)
         for micro in self._micro_batches(mb, sizes):
             i = torch.as_tensor(micro, device=self.device)
-            micro_samples = [samples[k] for k in micro]
-            out = self._forward(self._eager_model, micro_samples, self.teacher,
-                                None if crit is None else crit[micro])
+            if is_block_samples and isinstance(self.tokenizer, Tokenizer):
+                collated_mb = self.tokenizer.collate_block(samples, micro)
+                micro_samples: list[Any] = []
+                out = self._forward(self._eager_model, micro_samples, self.teacher,
+                                    None if crit is None else crit[micro], collated=collated_mb)
+            else:
+                micro_samples = [samples[k] for k in micro]
+                out = self._forward(self._eager_model, micro_samples, self.teacher,
+                                    None if crit is None else crit[micro])
             logits = out["logits"]
             legal = torch.isfinite(logits)
             eps = None if self._exploration is None else self._exploration[T.kinds[i]]
@@ -2333,12 +2388,19 @@ class Learner:
             if self.solo_anchor is not None:
                 assert self._anchor_acc is not None and anchor_acc_tmp is not None
                 if anchor_cache is not None:
-                    has_anchor = bool((anchor_cache.row_to_slot_np[micro] >= 0).any())
-                    loss = loss + self.solo_anchor.compute_loss_cached(
-                        anchor_cache, i, logits, v, pmf, den["pol"], den["all"],
-                        T.kinds[i], cfg.solo_anchor, anchor_acc_tmp, has_anchor=has_anchor,
-                    )
+                    slots_np = anchor_cache.row_to_slot_np[micro]
+                    anch_pos_np = np.flatnonzero(slots_np >= 0)
+                    if anch_pos_np.size > 0:
+                        anch_pos = torch.as_tensor(anch_pos_np, dtype=torch.long, device=self.device)
+                        sub_slots = torch.as_tensor(slots_np[anch_pos_np], dtype=torch.long, device=self.device)
+                        loss = loss + self.solo_anchor.compute_loss_cached(
+                            anchor_cache, i, logits, v, pmf, den["pol"], den["all"],
+                            T.kinds[i], cfg.solo_anchor, anchor_acc_tmp,
+                            has_anchor=True, anch_pos=anch_pos, sub_slots=sub_slots,
+                        )
                 else:
+                    if not micro_samples and is_block_samples:
+                        micro_samples = [samples[k] for k in micro]
                     loss = loss + self.solo_anchor.compute_loss(
                         micro_samples, logits, v, pmf, den["pol"], den["all"],
                         T.kinds[i], self.tokenizer, cfg.solo_anchor, anchor_acc_tmp,
@@ -2379,11 +2441,18 @@ class Learner:
                 acc.micro += 1
                 acc.samples += len(micro)
             yield_if_contended()
-        params = [p for g in self.opt.param_groups if not g.get("critic") for p in g["params"]]
+        params = self._params
+        kl_f = 0.0
+        gn_f = float("nan")
         if ok:
             gn = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
-            ok = bool(torch.isfinite(gn))
-            acc.grad_norm(float(gn) if ok else float("nan"))
+            if self.device.type == "cuda":
+                gn_f, kl_f = torch.stack((gn.float().reshape(()), kl_sum.float().reshape(()))).tolist()
+            else:
+                gn_f = float(gn)
+                kl_f = float(kl_sum)
+            ok = math.isfinite(gn_f)
+            acc.grad_norm(gn_f if ok else float("nan"))
         if ok and self._cparams:  # the tower: its own clip (notes/critic/contract.md 4.3)
             gn_c = torch.nn.utils.clip_grad_norm_(self._cparams, cfg.grad_clip)
             ok = bool(torch.isfinite(gn_c))
@@ -2404,10 +2473,13 @@ class Learner:
             self.opt.step()
             self._ema_step()
         else:
+            acc.restore(acc_snap)
+            acc.micro = acc_micro0
+            acc.samples = acc_samples0
             self.opt.zero_grad(set_to_none=True)
             acc.skipped += 1
         acc.minibatches += 1
-        kl_val = float(kl_sum) / den["pol"]
+        kl_val = (kl_f / den["pol"]) if ok else 0.0
         yield_if_contended()
         return kl_val
 
@@ -2682,17 +2754,18 @@ class Learner:
         scalar, 1 = this minibatch's step was skipped as non-finite) zeroes the update without a sync."""
         w = ema_weight(self.cfg.ema_decay, self.ema_steps)
         self.ema_steps += 1
-        ema_p: list[Tensor] = list(self.ema.parameters())
-        on_p: list[Tensor] = [p.detach() for p in self.model.parameters()]
+        ema_p = self._ema_params
+        on_p = self._on_params
         if found is None:
-            for e, p in zip(ema_p, on_p):
-                e.lerp_(p, w)
+            if ema_p:
+                torch._foreach_lerp_(ema_p, on_p, w)
         else:
             d: Any = torch._foreach_sub(on_p, ema_p)  # type: ignore[arg-type]
             torch._foreach_mul_(d, (1.0 - found) * w)
             torch._foreach_add_(ema_p, d)  # type: ignore[arg-type]
-        for eb, b in zip(self.ema.buffers(), self.model.buffers()):
-            eb.copy_(b)
+        if self._has_stateful_buffers:
+            for eb, b in zip(self.ema.buffers(), self.model.buffers()):
+                eb.copy_(b)
 
     def _batch_metrics(self, rb: RolloutBatch) -> dict[str, Any]:
         ev_kind = {}
@@ -2760,13 +2833,32 @@ class Learner:
             "ret_moments": self.ret_moments.state(), "rng": rng,
         }
 
-    def save(self, path: str | Path, *, extra: Mapping[str, Any] | None = None) -> None:
-        """Atomic checkpoint: model, EMA, optimiser, counters, config, RNG states, plus an optional
-        ``extra`` dict of plain data (e.g. the model config needed to rebuild the network)."""
+    @staticmethod
+    def _cpu_clone_obj(obj: Any) -> Any:
+        if isinstance(obj, Tensor):
+            return obj.detach().cpu().clone() if obj.is_cuda else obj.detach().clone()
+        if isinstance(obj, dict):
+            return {k: Learner._cpu_clone_obj(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [Learner._cpu_clone_obj(v) for v in obj]
+        if isinstance(obj, tuple):
+            return tuple(Learner._cpu_clone_obj(v) for v in obj)
+        return obj
+
+    def state_cpu(self) -> dict[str, Any]:
+        return self._cpu_clone_obj(self.state())
+
+    def save(self, path: str | Path, *, extra: Mapping[str, Any] | None = None,
+             use_gpu_lock: bool = False) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
-        st = self.state()
+        if use_gpu_lock:
+            from ._gpu_lock import gpu_guard
+            with gpu_guard():
+                st = self.state_cpu()
+        else:
+            st = self.state()
         if extra is not None:
             st["extra"] = dict(extra)
         torch.save(st, tmp)

@@ -109,7 +109,8 @@ internal sealed class AdvisorController
             }
 
             long nowTicks = DateTime.UtcNow.Ticks;
-            bool forceFull = _forceCapture || (nowTicks - _lastFullCaptureUtcTicks >= 1500 * TimeSpan.TicksPerMillisecond);
+            bool forceEmit = _forceCapture;
+            bool forceFull = forceEmit || (nowTicks - _lastFullCaptureUtcTicks >= 1500 * TimeSpan.TicksPerMillisecond);
             (CaptureDeltaStatus Status, LiveFrameSnapshot? Snapshot) capture;
             long tCap = PerfMonitor.Start();
             try
@@ -121,7 +122,7 @@ internal sealed class AdvisorController
                     long tInner = PerfMonitor.Start();
                     try
                     {
-                        var r = LiveFrameCapture.CaptureFrameIfChanged(ref quickStamp, ref payloadHash, forceFull);
+                        var r = LiveFrameCapture.CaptureFrameIfChanged(ref quickStamp, ref payloadHash, bypassQuickStamp: forceFull, forceEmit: forceEmit);
                         return (r.Status, r.Snapshot, quickStamp, payloadHash);
                     }
                     finally

@@ -176,7 +176,7 @@ public sealed class CycleBanState
         _rewGoldKey = vocab.TryId("enum:RewardType", "Gold", out int goldKey) ? goldKey : -1;
         _ectoplasmId = vocab.TryId("relic", "ECTOPLASM", out int ectoId) ? ectoId : -1;
         _architectEventId = vocab.TryId("event", "THE_ARCHITECT", out int archId) ? archId : -1;
-        _architectDialoguePageId = vocab.TryId("event_page", "THE_ARCHITECT.dialogue", out int archPage) ? archPage : -1;
+        _architectDialoguePageId = vocab.TryId("event_option_key", "THE_ARCHITECT.dialogue", out int archOpt) ? archOpt : -1;
     }
 
     public static byte[] ComputeStateKey(SpireSample sample)
@@ -453,12 +453,25 @@ public sealed class CycleBanState
         {
             return false;
         }
-        if (g[G.Kind] != (int)Kind.Event || g[G.EventId] != _architectEventId || g[G.EventPageKey] != _architectDialoguePageId)
+        if (g[G.Kind] != (int)Kind.Event || g[G.EventId] != _architectEventId)
         {
             return false;
         }
         ObsTable acts = frame.Table((int)TableId.Actions);
-        return action >= 0 && action < acts.Rows && acts[action, ActionCol.Verb] == (int)Verb.ChooseOption;
+        if (action < 0 || action >= acts.Rows)
+        {
+            return false;
+        }
+        if (acts[action, ActionCol.Verb] != (int)Verb.ChooseOption
+            || acts[action, ActionCol.SrcTable] != (int)TableId.Options)
+        {
+            return false;
+        }
+        ObsTable opts = frame.Table((int)TableId.Options);
+        int srcRow = acts[action, ActionCol.SrcRow];
+        return srcRow >= 0 && srcRow < opts.Rows
+            && opts[srcRow, OptionCol.Kind] == (int)OptionKind.EventOption
+            && opts[srcRow, OptionCol.KeyId] == _architectDialoguePageId;
     }
 
     private List<int> DominatedPotionDiscardRows(ObsFrame frame, List<int> excluded)

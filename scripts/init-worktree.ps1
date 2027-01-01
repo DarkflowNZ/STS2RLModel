@@ -18,7 +18,12 @@ if ([string]::IsNullOrWhiteSpace($SourceRepo)) {
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($commonDir)) {
         throw "Could not determine main repository path. Pass -SourceRepo explicitly."
     }
-    $resolvedCommon = (Resolve-Path (Join-Path $targetRepo $commonDir)).Path
+    $resolvedCommon = if ([System.IO.Path]::IsPathRooted($commonDir)) {
+        (Resolve-Path $commonDir).Path
+    }
+    else {
+        (Resolve-Path (Join-Path $targetRepo $commonDir)).Path
+    }
     $SourceRepo = Split-Path -Parent $resolvedCommon
 }
 

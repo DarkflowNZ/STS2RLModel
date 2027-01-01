@@ -721,8 +721,10 @@ public sealed class CardSelectFrame : IPendingDecision, ICardSelectHostView
         SelectionPrompt p = Prompt;
         bool handExists = ctx.CombatManager.IsInProgress && p.Player.PlayerCombatState != null;
         List<CardModel>? live = handExists ? RemoteCandidates.Rebuild(p) : null;
-        if ((live == null || live.Count == 0) && _context.Picked.Count == 0)
+        if (live == null || live.Count == 0)
         {
+            _context.Picked.Clear();
+            _context.PickedOrdinals.Clear();
             CardSelectStats.RevalidatedEmpty++;
             CardSelectStats.Completed++;
             ctx.Pop(this);
@@ -738,47 +740,47 @@ public sealed class CardSelectFrame : IPendingDecision, ICardSelectHostView
             }
             return true;
         }
-        if (live == null || RemoteCandidates.FirstDifference(live, _raw) >= 0)
+        if (RemoteCandidates.FirstDifference(live, _raw) >= 0)
         {
-            if (live != null && live.Count > 0)
+            List<CardModel> kept = new List<CardModel>(_context.Picked.Count);
+            for (int i = 0; i < _context.Picked.Count; i++)
             {
-                List<CardModel> kept = new List<CardModel>(_context.Picked.Count);
-                for (int i = 0; i < _context.Picked.Count; i++)
+                CardModel pickedCard = _context.Picked[i];
+                for (int j = 0; j < live.Count; j++)
                 {
-                    CardModel pickedCard = _context.Picked[i];
-                    for (int j = 0; j < live.Count; j++)
+                    if (ReferenceEquals(live[j], pickedCard))
                     {
-                        if (ReferenceEquals(live[j], pickedCard))
-                        {
-                            kept.Add(pickedCard);
-                            break;
-                        }
+                        kept.Add(pickedCard);
+                        break;
                     }
                 }
-                _raw.Clear();
-                _raw.AddRange(live);
-                _context.Picked.Clear();
-                _context.PickedOrdinals.Clear();
-                Initialise(ctx);
-                for (int i = 0; i < kept.Count; i++)
-                {
-                    int ord = OrdinalOf(kept[i]);
-                    if (ord < 0)
-                    {
-                        continue;
-                    }
-                    int cap = _counts != null ? _counts[ord] : 1;
-                    if (_context.OptionPicked[ord] < cap)
-                    {
-                        _context.OptionPicked[ord]++;
-                        _context.PickedOrdinals.Add(ord);
-                        _context.Picked.Add(kept[i]);
-                    }
-                }
-                return false;
             }
-            ctx.Fail(AbortReason.HandlerFault, "card_select_hand_changed",
-                "The hand of seat " + _seat + " changed while its hand prompt was open (" + (live?.Count ?? 0) + " selectable cards now, " + _raw.Count + " when the prompt opened, " + _context.Picked.Count + " picked): " + p);
+            _raw.Clear();
+            _raw.AddRange(live);
+            _context.Picked.Clear();
+            _context.PickedOrdinals.Clear();
+            Initialise(ctx);
+            for (int i = 0; i < kept.Count && _context.Picked.Count < _effMax; i++)
+            {
+                int ord = OrdinalOf(kept[i]);
+                if (ord < 0)
+                {
+                    continue;
+                }
+                int cap = _counts != null ? _counts[ord] : 1;
+                if (_context.OptionPicked[ord] < cap)
+                {
+                    _context.OptionPicked[ord]++;
+                    _context.PickedOrdinals.Add(ord);
+                    _context.Picked.Add(kept[i]);
+                }
+            }
+            if (_context.Picked.Count >= _effMax && !_needConfirm)
+            {
+                Complete(ctx, _context.Picked, empty: false);
+                return true;
+            }
+            return false;
         }
         return false;
     }

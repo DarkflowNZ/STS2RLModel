@@ -65,8 +65,30 @@ public sealed class FrameWriter
     // VARS staging: rows + sort keys
     private int[] _vars = new int[256 * 8];
     private long[] _varKeys = new long[256];
+    private int[] _varNext = new int[256];
     private int[] _varOrder = new int[256];
+    private int[][] _varHead = BuildVarLists();
+    private int[][] _varTail = BuildVarLists();
     private int _varCount;
+
+    private static int[][] BuildVarLists()
+    {
+        int[][] a = new int[SchemaV1.NTables][];
+        for (int t = 0; t < SchemaV1.NTables; t++)
+        {
+            if (VarOffCol[t] >= 0)
+            {
+                int[] list = new int[32];
+                Array.Fill(list, -1);
+                a[t] = list;
+            }
+            else
+            {
+                a[t] = Array.Empty<int>();
+            }
+        }
+        return a;
+    }
 
     private byte[] _out = new byte[64 * 1024];
     private int _outLength;
@@ -93,6 +115,15 @@ public sealed class FrameWriter
 
     public void Clear()
     {
+        for (int t = 0; t < SchemaV1.NTables; t++)
+        {
+            int cnt = _rows[t];
+            if (cnt > 0 && _varHead[t].Length > 0)
+            {
+                Array.Fill(_varHead[t], -1, 0, Math.Min(cnt, _varHead[t].Length));
+                Array.Fill(_varTail[t], -1, 0, Math.Min(cnt, _varTail[t].Length));
+            }
+        }
         Array.Clear(_rows);
         _forecastRows = 0;
         Array.Clear(_calcRows);
@@ -130,6 +161,18 @@ public sealed class FrameWriter
         {
             row[vo] = -1;
             row[vo + 1] = 0;
+            int[] heads = _varHead[table];
+            if (r >= heads.Length)
+            {
+                int oldLen = heads.Length;
+                int newLen = Math.Max(oldLen * 2, r + 1);
+                Array.Resize(ref _varHead[table], newLen);
+                Array.Resize(ref _varTail[table], newLen);
+                Array.Fill(_varHead[table], -1, oldLen, newLen - oldLen);
+                Array.Fill(_varTail[table], -1, oldLen, newLen - oldLen);
+            }
+            _varHead[table][r] = -1;
+            _varTail[table][r] = -1;
         }
         _rows[table] = r + 1;
         return r;
@@ -457,6 +500,7 @@ public sealed class FrameWriter
         {
             Array.Resize(ref _vars, _vars.Length * 2);
             Array.Resize(ref _varKeys, _varKeys.Length * 2);
+            Array.Resize(ref _varNext, _varNext.Length * 2);
             Array.Resize(ref _varOrder, _varOrder.Length * 2);
         }
         int o = n * 8;
@@ -469,6 +513,21 @@ public sealed class FrameWriter
         _vars[o + 6] = enchanted;
         _vars[o + 7] = flags;
         _varKeys[n] = VarKey(ownerTable, ownerRow, targetRow, varId);
+        _varNext[n] = -1;
+        int[] heads = _varHead[ownerTable];
+        if ((uint)ownerRow < (uint)heads.Length)
+        {
+            int tail = _varTail[ownerTable][ownerRow];
+            if (tail < 0)
+            {
+                heads[ownerRow] = n;
+            }
+            else
+            {
+                _varNext[tail] = n;
+            }
+            _varTail[ownerTable][ownerRow] = n;
+        }
         _varCount = n + 1;
     }
 
@@ -490,7 +549,7 @@ public sealed class FrameWriter
                 int nr = newRel[r - firstRow];
                 if (nr < 0)
                 {
-                    continue; // merged into another instance of the same class
+                    continue;
                 }
                 _vars[o + 1] = firstRow + nr;
                 _varKeys[i] = VarKey(ownerTable, firstRow + nr, _vars[o + 2], _vars[o + 3]);
@@ -503,13 +562,56 @@ public sealed class FrameWriter
             w++;
         }
         _varCount = w;
+        RebuildVarLists();
     }
 
-    /// <summary>True if a pending VARS row (owner, target, var_id) exists.</summary>
+    private void RebuildVarLists()
+    {
+        for (int t = 0; t < SchemaV1.NTables; t++)
+        {
+            int cnt = _rows[t];
+            if (cnt > 0 && _varHead[t].Length > 0)
+            {
+                Array.Fill(_varHead[t], -1, 0, Math.Min(cnt, _varHead[t].Length));
+                Array.Fill(_varTail[t], -1, 0, Math.Min(cnt, _varTail[t].Length));
+            }
+        }
+        for (int i = 0; i < _varCount; i++)
+        {
+            int o = i * 8;
+            int ot = _vars[o];
+            int or = _vars[o + 1];
+            _varNext[i] = -1;
+            int[] heads = _varHead[ot];
+            if ((uint)or < (uint)heads.Length)
+            {
+                int tail = _varTail[ot][or];
+                if (tail < 0)
+                {
+                    heads[or] = i;
+                }
+                else
+                {
+                    _varNext[tail] = i;
+                }
+                _varTail[ot][or] = i;
+            }
+        }
+    }
+
     public bool HasVar(int ownerTable, int ownerRow, int targetRow, int varId)
     {
+        if ((uint)ownerTable >= (uint)SchemaV1.NTables)
+        {
+            return false;
+        }
+        int[] heads = _varHead[ownerTable];
+        if ((uint)ownerRow >= (uint)heads.Length)
+        {
+            return false;
+        }
         long k = VarKey(ownerTable, ownerRow, targetRow, varId);
-        for (int i = _varCount - 1; i >= 0; i--)
+        for (int i = heads[ownerRow]; i >= 0; i = _varNext[i])
         {
             if (_varKeys[i] == k)
             {
@@ -519,19 +621,23 @@ public sealed class FrameWriter
         return false;
     }
 
-    /// <summary>Pending VARS rows of one owner (unsorted), for content keys: (row index in staging) list.</summary>
     public int CollectVarsOf(int ownerTable, int ownerRow, Span<int> outIdx)
     {
-        int k = 0;
-        for (int i = 0; i < _varCount; i++)
+        if ((uint)ownerTable >= (uint)SchemaV1.NTables)
         {
-            int o = i * 8;
-            if (_vars[o] == ownerTable && _vars[o + 1] == ownerRow)
+            return 0;
+        }
+        int[] heads = _varHead[ownerTable];
+        if ((uint)ownerRow >= (uint)heads.Length)
+        {
+            return 0;
+        }
+        int k = 0;
+        for (int i = heads[ownerRow]; i >= 0; i = _varNext[i])
+        {
+            if (k < outIdx.Length)
             {
-                if (k < outIdx.Length)
-                {
-                    outIdx[k++] = i;
-                }
+                outIdx[k++] = i;
             }
         }
         return k;
@@ -598,24 +704,29 @@ public sealed class FrameWriter
                 }
             }
         }
-        _rows[T.Vars] = 0;
+        _rows[T.Vars] = nv;
+        int need = nv * 8;
+        if (need > _data[T.Vars].Length)
+        {
+            Array.Resize(ref _data[T.Vars], Math.Max(_data[T.Vars].Length * 2, need));
+        }
+        int[] dstVars = _data[T.Vars];
         int lastOwnerTable = -1, lastOwnerRow = -1, sliceStart = 0;
         for (int i = 0; i < nv; i++)
         {
             int src = _varOrder[i] * 8;
-            int r = AddRow(T.Vars);
-            Span<int> row = Row(T.Vars, r);
-            new ReadOnlySpan<int>(_vars, src, 8).CopyTo(row);
-            int ot = row[VarC.OwnerTable], or = row[VarC.OwnerRow];
+            int dOff = i * 8;
+            Array.Copy(_vars, src, dstVars, dOff, 8);
+            int ot = dstVars[dOff + VarC.OwnerTable], or = dstVars[dOff + VarC.OwnerRow];
             if (ot != lastOwnerTable || or != lastOwnerRow)
             {
-                CloseSlice(lastOwnerTable, lastOwnerRow, sliceStart, r);
+                CloseSlice(lastOwnerTable, lastOwnerRow, sliceStart, i);
                 lastOwnerTable = ot;
                 lastOwnerRow = or;
-                sliceStart = r;
+                sliceStart = i;
             }
         }
-        CloseSlice(lastOwnerTable, lastOwnerRow, sliceStart, _rows[T.Vars]);
+        CloseSlice(lastOwnerTable, lastOwnerRow, sliceStart, nv);
 
         // ---- STRUCT_REF / PUB_CARD_META owner validation before v1 caps ----
         if (structuredRefs)

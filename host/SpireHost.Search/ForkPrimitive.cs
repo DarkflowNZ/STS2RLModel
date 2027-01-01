@@ -185,6 +185,10 @@ public static class ForkPrimitive
             }
             // "tid (comm) S ...": comm may contain ") ", the state follows the LAST ')'
             int paren = StatBuf.AsSpan(0, n).LastIndexOf((byte)')');
+            if (paren < 0 || paren + 2 >= n)
+            {
+                continue;
+            }
             if (StatBuf[paren + 2] != (byte)'S')
             {
                 return false;

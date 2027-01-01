@@ -463,7 +463,10 @@ internal static partial class SpireActionExecutor
 
     private static async Task<ActionExecutionResult> ExecuteCloseShopInventoryAsync()
     {
-        if (ActiveScreenContext.Instance?.GetCurrentScreen() is not NMerchantInventory inv)
+        var inv = ActiveScreenContext.Instance?.GetCurrentScreen() as NMerchantInventory
+            ?? NOverlayStack.Instance?.Peek() as NMerchantInventory
+            ?? (ActiveScreenContext.Instance?.GetCurrentScreen() as NMerchantRoom)?.Inventory;
+        if (inv == null || !GodotObject.IsInstanceValid(inv) || !inv.IsOpen)
         {
             return ActionExecutionResult.Fail("Shop inventory is not open");
         }
@@ -480,7 +483,7 @@ internal static partial class SpireActionExecutor
         while (DateTime.UtcNow < deadline)
         {
             await GameThread.WaitForNextFrameAsync();
-            if (ActiveScreenContext.Instance?.GetCurrentScreen() is not NMerchantInventory)
+            if (!GodotObject.IsInstanceValid(inv) || !inv.IsOpen)
             {
                 return ActionExecutionResult.Ok(true);
             }

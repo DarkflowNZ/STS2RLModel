@@ -61,6 +61,7 @@ from .random_ban import MAX_RANDOM_BAN_CARDS, RandomBanConfig, RandomBanSampler,
 from .distributions import (
     DEFAULT_POTION_EXPLORATION_ROOMS,
     choice_uniform_probs_numpy,
+    encoded_choice_keys,
     encoded_potion_mask,
     exploration_table,
     potion_eligible_mask,
@@ -853,11 +854,22 @@ class TorchPolicy:
                          greedy_rows, pot_eps, pot_mask, partner_mask)
 
     def _eager(self, batch: Mapping[str, torch.Tensor], crit: np.ndarray | None) -> np.ndarray:
-        """The eager forward of a collated batch (no graphs): (n, A + 1) logits | value, or with the critic
-        (n, A + 4) logits | value | vc (plus optional trailing pwin_logit column when ``include_pwin=True``)."""
         from ._gpu_lock import gpu_guard
+        cpu_batch = prepare_batch_for_device(batch, self._fwd, "cpu", non_blocking=False)
+        meta_keys = ("_ent_mask", "_char_group")
+        meta = {k: cpu_batch[k] for k in meta_keys if k in cpu_batch}
+        tensors = {k: v for k, v in cpu_batch.items() if k not in meta_keys}
         with gpu_guard(sync_cuda=False, high_priority=True), torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.cuda):
-            b = prepare_batch_for_device(batch, self._fwd, self.device)
+            b: dict[str, Any] = {k: v.to(self.device, non_blocking=True) for k, v in tensors.items()}
+            if "_ent_mask" in meta:
+                b["_ent_mask"] = meta["_ent_mask"]
+            if "_char_group" in meta:
+                order_t, inv_t, slices = meta["_char_group"]
+                b["_char_group"] = (
+                    order_t.to(self.device, non_blocking=True) if order_t is not None else None,
+                    inv_t.to(self.device, non_blocking=True) if inv_t is not None else None,
+                    slices,
+                )
             o = (self._fwd(b) if crit is None else
                  (self._critic_fwd if self._critic_fwd is not None else self.net.forward_critic)(b, torch.from_numpy(crit).to(self.device)))
             cols = [o["logits"].float(), o["value"].float()[:, None]]
@@ -910,9 +922,13 @@ class TorchPolicy:
             t1 = time.perf_counter_ns()
             lv = self._eager(batch, self._crit_rows(crit, n, n))
             na_out = lv.shape[1] - self._n_out
-            choices = (sample_choice_keys([enc.sample(i) for i in range(lo, hi)], self._verb_slot, na_out,
-                                          exclude_discard_potion=self._exclude_discard_potion)
-                       if self._choice_uniform else None)
+            choices = None
+            if self._choice_uniform and exploration is not None and (exploration > 0).any():
+                choices = encoded_choice_keys(
+                    enc, lo, hi, self._verb_slot, na_out,
+                    exclude_discard_potion=self._exclude_discard_potion,
+                    row_mask=exploration > 0,
+                )
             pot_mask = (encoded_potion_mask(enc, lo, hi, self._verb_slot, na_out)
                         if pot_eps is not None else None)
             return _Launched(lv, None, None, None, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
@@ -1024,9 +1040,13 @@ class TorchPolicy:
             np.log(eps, out=log_eps, where=eps > 0)
             log_uniform = log_eps - np.log(legal.sum(1, keepdims=True))
             if choice_keys is not None:
-                reference = choice_uniform_probs_numpy(legal, choice_keys)
-                pos = legal & (reference > 0)
-                log_uniform = np.where(pos, log_eps + np.log(np.where(pos, reference, 1.0)), -np.inf)
+                active = exploration > 0
+                if active.any():
+                    reference_act = choice_uniform_probs_numpy(legal[active], choice_keys[active])
+                    pos_act = legal[active] & (reference_act > 0)
+                    lu_act = np.where(pos_act, log_eps[active] + np.log(np.where(pos_act, reference_act, 1.0)), -np.inf)
+                    log_uniform = np.broadcast_to(log_uniform, legal.shape).copy()
+                    log_uniform[active] = lu_act
             logp_all = np.where(legal, np.logaddexp(logp_all + np.log1p(-eps), log_uniform), 0.0)
             probs = np.where(legal, np.exp(logp_all), 0.0)
             zm = np.where(legal, logp_all, -np.inf)

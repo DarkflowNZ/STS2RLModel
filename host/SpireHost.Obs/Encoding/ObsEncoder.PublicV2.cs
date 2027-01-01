@@ -111,11 +111,16 @@ public sealed partial class ObsEncoder
         for (int i = entries.Count - 1; i >= 0; i--)
         {
             if (entries[i] is CardPlayFinishedEntry e
-                && ReferenceEquals(e.CardPlay.Card, card)
-                && e._playerTurnNumbers.TryGetValue(netId, out int tn)
-                && tn == curTurn)
+                && e._playerTurnNumbers.TryGetValue(netId, out int tn))
             {
-                return true;
+                if (tn < curTurn)
+                {
+                    break;
+                }
+                if (tn == curTurn && ReferenceEquals(e.CardPlay.Card, card))
+                {
+                    return true;
+                }
             }
         }
         return false;
@@ -249,14 +254,20 @@ public sealed partial class ObsEncoder
             for (int i = entries.Count - 1; i >= 0; i--)
             {
                 if (entries[i] is CardPlayFinishedEntry e
-                    && ReferenceEquals(e.CardPlay.Player, owner)
-                    && e.CardPlay.Card.Type == CardType.Attack
-                    && !e.CardPlay.Card.IsDupe
-                    && e._playerTurnNumbers.TryGetValue(netId, out int tn)
-                    && tn == curTurn)
+                    && e._playerTurnNumbers.TryGetValue(netId, out int tn))
                 {
-                    AddLiveCardPubMeta(T.Relics, relicRow, PubCardMetaRole.HistoryCourseAttack, e.CardPlay.Card, e.CardPlay.IsAutoPlay);
-                    break;
+                    if (tn < curTurn)
+                    {
+                        break;
+                    }
+                    if (tn == curTurn
+                        && ReferenceEquals(e.CardPlay.Player, owner)
+                        && e.CardPlay.Card.Type == CardType.Attack
+                        && !e.CardPlay.Card.IsDupe)
+                    {
+                        AddLiveCardPubMeta(T.Relics, relicRow, PubCardMetaRole.HistoryCourseAttack, e.CardPlay.Card, e.CardPlay.IsAutoPlay);
+                        break;
+                    }
                 }
             }
         }

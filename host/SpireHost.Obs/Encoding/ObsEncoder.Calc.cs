@@ -3336,16 +3336,24 @@ public sealed partial class ObsEncoder
     {
         _distinctBlkPlays.Clear();
         List<CombatHistoryEntry> entries = CombatManager.Instance.History._entries;
-        for (int i = 0; i < entries.Count; i++)
+        int curTurn = player.PlayerCombatState!.TurnNumber;
+        ulong netId = player.NetId;
+        for (int i = entries.Count - 1; i >= 0; i--)
         {
-            if (entries[i] is BlockGainedEntry be
-                && be.HappenedThisTurn(_cs!)
-                && be.CardPlay != null
-                && be.CardPlay.Player == player
-                && be.Props.IsCardOrMonsterMove()
-                && !_distinctBlkPlays.Contains(be.CardPlay))
+            if (entries[i] is BlockGainedEntry be)
             {
-                _distinctBlkPlays.Add(be.CardPlay);
+                if (be._playerTurnNumbers.TryGetValue(netId, out int tn) && tn < curTurn)
+                {
+                    break;
+                }
+                if (be.HappenedThisTurn(_cs!)
+                    && be.CardPlay != null
+                    && be.CardPlay.Player == player
+                    && be.Props.IsCardOrMonsterMove()
+                    && !_distinctBlkPlays.Contains(be.CardPlay))
+                {
+                    _distinctBlkPlays.Add(be.CardPlay);
+                }
             }
         }
         return _distinctBlkPlays.Count;
@@ -4920,6 +4928,18 @@ public sealed partial class ObsEncoder
             if (ostySacMode != 0)
             {
                 _mOstySac[m] = _mOstySac[prev] + (_kOstySac[low] ? 1 : 0);
+            }
+            if (hasSecondWind)
+            {
+                _mSecondWind[m] = _mSecondWind[prev] + (_kSecondWind[low] ? 1 : 0);
+                _mNonAtk[m] = _mNonAtk[prev] + (_kLeavesHandNonAtk[low] ? 1 : 0);
+            }
+            if (hasSelfLossAtk)
+            {
+                _mSelfLoss[m] = _mSelfLoss[prev] + (_kSelfHpLoss[low] > 0 ? 1 : 0);
+            }
+            if (ostySacMode != 0)
+            {
                 if (ostySacMode == 1 && _mOstySac[m] > 0)
                 {
                     continue;
@@ -4933,18 +4953,9 @@ public sealed partial class ObsEncoder
                     continue;
                 }
             }
-            if (hasSecondWind)
+            if (hasSecondWind && _mSecondWind[m] > 1)
             {
-                _mSecondWind[m] = _mSecondWind[prev] + (_kSecondWind[low] ? 1 : 0);
-                _mNonAtk[m] = _mNonAtk[prev] + (_kLeavesHandNonAtk[low] ? 1 : 0);
-                if (_mSecondWind[m] > 1)
-                {
-                    continue;
-                }
-            }
-            if (hasSelfLossAtk)
-            {
-                _mSelfLoss[m] = _mSelfLoss[prev] + (_kSelfHpLoss[low] > 0 ? 1 : 0);
+                continue;
             }
             if (_mArrow[m] > arrows || _mX[m] > 1 || _mStarX[m] > 1 || _mCards[m] > lim.MaxCards || _mSkills[m] > lim.MaxSkills)
             {
@@ -5667,20 +5678,23 @@ public sealed partial class ObsEncoder
             if (ostySacMode != 0)
             {
                 _mOstySac[m] = _mOstySac[prev] + (_kOstySac[low] ? 1 : 0);
-                if (ostySacMode == 1 && _mOstySac[m] > 0) continue;
-                if (ostySacMode == 2 && _mOstySac[m] != 1) continue;
-                if (ostySacMode == 3 && _mOstySac[m] > 1) continue;
             }
             if (hasSecondWind)
             {
                 _mSecondWind[m] = _mSecondWind[prev] + (_kSecondWind[low] ? 1 : 0);
                 _mNonAtk[m] = _mNonAtk[prev] + (_kLeavesHandNonAtk[low] ? 1 : 0);
-                if (_mSecondWind[m] > 1) continue;
             }
             if (bloodWallActive)
             {
                 _mSelfLoss[m] = _mSelfLoss[prev] + (_kSelfHpLoss[low] > 0 ? _kPlays[low] : 0);
             }
+            if (ostySacMode != 0)
+            {
+                if (ostySacMode == 1 && _mOstySac[m] > 0) continue;
+                if (ostySacMode == 2 && _mOstySac[m] != 1) continue;
+                if (ostySacMode == 3 && _mOstySac[m] > 1) continue;
+            }
+            if (hasSecondWind && _mSecondWind[m] > 1) continue;
             if (_mArrow[m] > arrows || _mCards[m] > lim.MaxCards || _mSkills[m] > lim.MaxSkills)
             {
                 continue;
