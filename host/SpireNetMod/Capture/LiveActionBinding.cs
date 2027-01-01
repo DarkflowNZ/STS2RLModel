@@ -47,6 +47,7 @@ public sealed class LiveActionBinding
     public PotionModel? Potion { get; init; }
     public MapPoint? MapPoint { get; init; }
     public MerchantEntry? ShopEntry { get; init; }
+    public object? OwnerReward { get; init; }
     public Node? UiNode { get; init; }
     public Node? TargetUiNode { get; init; }
 }

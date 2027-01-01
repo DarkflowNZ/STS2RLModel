@@ -101,4 +101,68 @@ public sealed class BugHuntModTests
         Assert.DoesNotContain("catch\n            {\n            }", rt.Replace("\r\n", "\n"));
         Assert.DoesNotContain("catch\n            {\n            }", vb.Replace("\r\n", "\n"));
     }
+
+    [Fact]
+    public void CardGridConfirm_ChecksPreviewConfirmButtons()
+    {
+        string screens = File.ReadAllText(ModFile("SpireNetMod", "Capture", "LiveFrameCapture.Screens.cs"));
+        string exec = File.ReadAllText(ModFile("SpireNetMod", "Execution", "SpireActionExecutor.Selection.cs"));
+        Assert.Contains("_singlePreviewConfirmButton", screens);
+        Assert.Contains("_multiPreviewConfirmButton", screens);
+        Assert.Contains("_previewConfirmButton", screens);
+        Assert.Contains("FindGridConfirmButton", screens);
+        Assert.Contains("FindGridConfirmButton", exec);
+    }
+
+    [Fact]
+    public void CaptureFrame_FallsBackToOpenMapScreenInstance()
+    {
+        string capture = File.ReadAllText(ModFile("SpireNetMod", "Capture", "LiveFrameCapture.cs"));
+        Assert.Contains("mapInstance.IsOpen", capture);
+    }
+
+    [Fact]
+    public void MapVoting_RestrictsToTravelableMapPoints()
+    {
+        string capture = File.ReadAllText(ModFile("SpireNetMod", "Capture", "LiveFrameCapture.cs"));
+        string coop = File.ReadAllText(ModFile("SpireNetMod", "Capture", "LiveFrameCapture.Coop.cs"));
+        string rooms = File.ReadAllText(ModFile("SpireNetMod", "Execution", "SpireActionExecutor.Rooms.cs"));
+        string seat = File.ReadAllText(ModFile("SpireNetMod", "Multiplayer", "VirtualBotSeat.cs"));
+        Assert.Contains("GetTravelableMapPoints", capture);
+        Assert.Contains("node.IsTravelable", capture);
+        Assert.Contains("GetTravelableMapPoints", coop);
+        Assert.Contains("node.IsTravelable", coop);
+        Assert.Contains("n.IsTravelable", rooms);
+        Assert.Contains("GetTravelableMapPoints", seat);
+    }
+
+    [Fact]
+    public void CardRewards_DoNotReopenSkippedCardRewards()
+    {
+        string screens = File.ReadAllText(ModFile("SpireNetMod", "Capture", "LiveFrameCapture.Screens.cs"));
+        string rooms = File.ReadAllText(ModFile("SpireNetMod", "Execution", "SpireActionExecutor.Rooms.cs"));
+        Assert.Contains("IsCardRewardSkipped", screens);
+        Assert.Contains("OwnerReward = cardReward", screens);
+        Assert.Contains("MarkCardRewardSkipped", rooms);
+    }
+
+    [Fact]
+    public void CaptureFrame_AllowsMapVoteOverLingeringRewardsOverlay()
+    {
+        string capture = File.ReadAllText(ModFile("SpireNetMod", "Capture", "LiveFrameCapture.cs"));
+        Assert.Contains("mapBlockingRewards", capture);
+        Assert.Contains("NRewardsScreen", capture);
+    }
+
+    [Fact]
+    public void CaptureFrame_PrioritizesUnchosenRestSiteOverMap()
+    {
+        string capture = File.ReadAllText(ModFile("SpireNetMod", "Capture", "LiveFrameCapture.cs"));
+        int restIdx = capture.IndexOf("if (run.CurrentRoom is RestSiteRoom)", StringComparison.Ordinal);
+        int mapIdx = capture.IndexOf("var mapScreen = screen as NMapScreen;", StringComparison.Ordinal);
+        Assert.True(restIdx >= 0);
+        Assert.True(mapIdx > restIdx);
+        Assert.Contains("GetChosenOptionIndex(player.NetId)", capture);
+        Assert.Contains("NRestSiteRoom.Instance", capture);
+    }
 }

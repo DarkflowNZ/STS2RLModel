@@ -128,7 +128,7 @@ internal sealed class VirtualBotSeat
             }
 
             case SpireActionKind.ChooseMapNode:
-                if (binding.MapPoint == null)
+                if (binding.MapPoint == null || !LiveFrameCapture.GetTravelableMapPoints(run).Contains(binding.MapPoint))
                 {
                     return false;
                 }

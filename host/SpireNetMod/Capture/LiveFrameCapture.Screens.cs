@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Godot;
 using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Context;
@@ -97,6 +98,23 @@ internal static partial class LiveFrameCapture
         };
     }
 
+    private static readonly ConditionalWeakTable<CardReward, object> SkippedCardRewards = new();
+    private static readonly object SkippedMarker = new();
+
+    internal static void MarkCardRewardSkipped(object? reward)
+    {
+        if (reward is CardReward cardReward)
+        {
+            SkippedCardRewards.Remove(cardReward);
+            SkippedCardRewards.Add(cardReward, SkippedMarker);
+        }
+    }
+
+    private static bool IsCardRewardSkipped(CardReward reward)
+    {
+        return SkippedCardRewards.TryGetValue(reward, out _);
+    }
+
     private static LiveFrameSnapshot? CaptureRewards(
         ObsEncoder encoder,
         RunContext ctx,
@@ -149,6 +167,10 @@ internal static partial class LiveFrameCapture
 
             var btn = uiButtons[uiIdx];
             if (!btn.IsEnabled || (rw is PotionReward && !player.HasOpenPotionSlots))
+            {
+                continue;
+            }
+            if (rw is CardReward skippedCr && IsCardRewardSkipped(skippedCr))
             {
                 continue;
             }
@@ -297,6 +319,7 @@ internal static partial class LiveFrameCapture
                     Kind = SpireActionKind.SkipRewardCards,
                     Seat = seat,
                     Label = "Skip Cards",
+                    OwnerReward = cardReward,
                     UiNode = altButtons[0],
                 };
             }
@@ -1011,8 +1034,9 @@ internal static partial class LiveFrameCapture
             Episode = ctx,
         };
 
+        var confirmBtn = FindGridConfirmButton(screen, out var isPreviewConfirm);
         var bindingByKey = new Dictionary<(Verb, int), LiveActionBinding>();
-        if (selectedSet.Count < maxSelect)
+        if (!isPreviewConfirm && selectedSet.Count < maxSelect)
         {
             for (var i = 0; i < cards.Count; i++)
             {
@@ -1049,8 +1073,7 @@ internal static partial class LiveFrameCapture
             }
         }
 
-        var confirmBtn = GetPrivateField<NConfirmButton>(screen, "_confirmButton");
-        if (confirmBtn != null && GodotObject.IsInstanceValid(confirmBtn) && confirmBtn.IsVisibleInTree() && confirmBtn.IsEnabled)
+        if (confirmBtn != null)
         {
             decision.Add(Verb.ConfirmSelection, seat);
             bindingByKey[(Verb.ConfirmSelection, -1)] = new LiveActionBinding
@@ -1062,7 +1085,7 @@ internal static partial class LiveFrameCapture
             };
         }
 
-        if (cancelable)
+        if (!isPreviewConfirm && cancelable)
         {
             var skipBtn = GetPrivateField<Control>(screen, "_cancelButton");
             if (skipBtn != null && GodotObject.IsInstanceValid(skipBtn) && skipBtn.IsVisibleInTree())
@@ -1268,6 +1291,36 @@ internal static partial class LiveFrameCapture
             ordered.Add(binding);
         }
         return ordered;
+    }
+
+    private static readonly string[] PreviewConfirmButtonFields =
+    {
+        "_singlePreviewConfirmButton",
+        "_multiPreviewConfirmButton",
+        "_previewConfirmButton",
+    };
+
+    internal static NConfirmButton? FindGridConfirmButton(NCardGridSelectionScreen screen, out bool isPreviewConfirm)
+    {
+        foreach (var fieldName in PreviewConfirmButtonFields)
+        {
+            var previewBtn = GetPrivateField<NConfirmButton>(screen, fieldName);
+            if (previewBtn != null && GodotObject.IsInstanceValid(previewBtn) && previewBtn.IsVisibleInTree() && previewBtn.IsEnabled)
+            {
+                isPreviewConfirm = true;
+                return previewBtn;
+            }
+        }
+
+        var confirmBtn = GetPrivateField<NConfirmButton>(screen, "_confirmButton");
+        if (confirmBtn != null && GodotObject.IsInstanceValid(confirmBtn) && confirmBtn.IsVisibleInTree() && confirmBtn.IsEnabled)
+        {
+            isPreviewConfirm = false;
+            return confirmBtn;
+        }
+
+        isPreviewConfirm = false;
+        return null;
     }
 
     private static T? GetPrivateField<T>(object instance, string fieldName) where T : class

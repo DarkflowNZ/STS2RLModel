@@ -631,45 +631,55 @@ internal sealed class VirtualBotHost
         CancellationToken ct)
     {
         (LiveFrameSnapshot? Snapshot, int HostVoteActionIndex, bool HostHasVoted) captured;
+        long tCap = PerfMonitor.Start();
         try
         {
             captured = await GameThread.InvokeAsync<(LiveFrameSnapshot?, int, bool)>(() =>
             {
-                var rm = RunManager.Instance;
-                var run = rm?.DebugOnlyGetState();
-                if (rm == null || run == null)
+                long tInner = PerfMonitor.Start();
+                try
                 {
-                    return (null, -1, false);
-                }
-
-                bool openedChest = seat.HasOpenedChestThisFloor(run);
-                var snap = LiveFrameCapture.CaptureRemoteSeatFrame(seat.SeatIndex, openedChest);
-                if (snap == null || snap.Bindings.Count == 0)
-                {
-                    return (null, -1, false);
-                }
-
-                int hostVoteIdx = -1;
-                bool hostHasVoted = false;
-                if (snap.Kind == DecisionKind.Map && run.Players.Count > 0)
-                {
-                    var hostVote = rm.MapSelectionSynchronizer?.GetVote(run.Players[0]);
-                    if (hostVote.HasValue)
+                    var rm = RunManager.Instance;
+                    var run = rm?.DebugOnlyGetState();
+                    if (rm == null || run == null)
                     {
-                        hostHasVoted = true;
-                        for (int i = 0; i < snap.Bindings.Count; i++)
+                        return (null, -1, false);
+                    }
+
+                    bool openedChest = seat.HasOpenedChestThisFloor(run);
+                    var snap = LiveFrameCapture.CaptureRemoteSeatFrame(seat.SeatIndex, openedChest);
+                    if (snap == null || snap.Bindings.Count == 0)
+                    {
+                        return (null, -1, false);
+                    }
+
+                    int hostVoteIdx = -1;
+                    bool hostHasVoted = false;
+                    if (snap.Kind == DecisionKind.Map && run.Players.Count > 0)
+                    {
+                        var hostVote = rm.MapSelectionSynchronizer?.GetVote(run.Players[0]);
+                        if (hostVote.HasValue)
                         {
-                            if (snap.Bindings[i].MapPoint?.coord == hostVote.Value.coord)
+                            hostHasVoted = true;
+                            for (int i = 0; i < snap.Bindings.Count; i++)
                             {
-                                hostVoteIdx = i;
-                                break;
+                                if (snap.Bindings[i].MapPoint?.coord == hostVote.Value.coord)
+                                {
+                                    hostVoteIdx = i;
+                                    break;
+                                }
                             }
                         }
                     }
-                }
 
-                return (snap, hostVoteIdx, hostHasVoted);
+                    return (snap, hostVoteIdx, hostHasVoted);
+                }
+                finally
+                {
+                    PerfMonitor.Record("bot.cap.gt", PerfMonitor.ElapsedMs(tInner), 20.0);
+                }
             });
+            PerfMonitor.Record("bot.cap.wait", PerfMonitor.ElapsedMs(tCap), 80.0);
         }
         catch (Exception ex)
         {
@@ -725,6 +735,10 @@ internal sealed class VirtualBotHost
                 var batch = tokenizer.Collate(sample);
                 long gen = Interlocked.Increment(ref _inferenceGeneration);
                 result = await InferAsync(worker, gen, batch, sample.NActions, banned, ct);
+                if (result != null)
+                {
+                    PerfMonitor.Record("bot.infer", result.LatencyMs, 150.0);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -769,18 +783,26 @@ internal sealed class VirtualBotHost
         {
             bool ok = await GameThread.InvokeAsync(() =>
             {
-                var rm = RunManager.Instance;
-                var run = rm?.DebugOnlyGetState();
-                if (rm?.NetService is not NetHostGameService host || run == null)
+                long tExec = PerfMonitor.Start();
+                try
                 {
-                    return false;
+                    var rm = RunManager.Instance;
+                    var run = rm?.DebugOnlyGetState();
+                    if (rm?.NetService is not NetHostGameService host || run == null)
+                    {
+                        return false;
+                    }
+                    if (seat.SeatIndex < 0 || seat.SeatIndex >= run.Players.Count)
+                    {
+                        return false;
+                    }
+                    var player = run.Players[seat.SeatIndex];
+                    return seat.ExecuteBotAction(host, rm, run, player, binding);
                 }
-                if (seat.SeatIndex < 0 || seat.SeatIndex >= run.Players.Count)
+                finally
                 {
-                    return false;
+                    PerfMonitor.Record("bot.exec.gt", PerfMonitor.ElapsedMs(tExec), 20.0);
                 }
-                var player = run.Players[seat.SeatIndex];
-                return seat.ExecuteBotAction(host, rm, run, player, binding);
             });
             seat.Status = ok ? $"Done: {binding.Label}" : $"Skipped: {binding.Label}";
         }

@@ -92,7 +92,7 @@ internal static partial class SpireActionExecutor
             var overlay = NOverlayStack.Instance?.Peek();
             if (overlay is NCardGridSelectionScreen gridScreen)
             {
-                btn = GetPrivateField<NConfirmButton>(gridScreen, "_confirmButton");
+                btn = LiveFrameCapture.FindGridConfirmButton(gridScreen, out _);
             }
             else
             {

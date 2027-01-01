@@ -35,7 +35,7 @@ internal static partial class SpireActionExecutor
         if (node == null || !GodotObject.IsInstanceValid(node))
         {
             node = FindDescendants<NMapPoint>(mapScreen)
-                .FirstOrDefault(n => GodotObject.IsInstanceValid(n) && n.IsEnabled && ReferenceEquals(n.Point, binding.MapPoint));
+                .FirstOrDefault(n => GodotObject.IsInstanceValid(n) && n.IsEnabled && n.IsTravelable && ReferenceEquals(n.Point, binding.MapPoint));
         }
         if (node == null || !GodotObject.IsInstanceValid(node))
         {
@@ -163,6 +163,7 @@ internal static partial class SpireActionExecutor
     private static async Task<ActionExecutionResult> ExecuteSkipRewardCardsAsync(LiveActionBinding binding)
     {
         var prevScreen = ActiveScreenContext.Instance?.GetCurrentScreen();
+        var prevOverlay = NOverlayStack.Instance?.Peek();
         var btn = binding.UiNode as NCardRewardAlternativeButton;
         if (btn == null || !GodotObject.IsInstanceValid(btn) || !btn.IsEnabled)
         {
@@ -183,8 +184,10 @@ internal static partial class SpireActionExecutor
         while (DateTime.UtcNow < deadline)
         {
             await GameThread.WaitForNextFrameAsync();
-            if (!ReferenceEquals(ActiveScreenContext.Instance?.GetCurrentScreen(), prevScreen))
+            if (!ReferenceEquals(ActiveScreenContext.Instance?.GetCurrentScreen(), prevScreen)
+                || !ReferenceEquals(NOverlayStack.Instance?.Peek(), prevOverlay))
             {
+                LiveFrameCapture.MarkCardRewardSkipped(binding.OwnerReward);
                 return ActionExecutionResult.Ok(true);
             }
         }

@@ -441,6 +441,12 @@ internal static partial class LiveFrameCapture
             return null;
         }
 
+        var allowedPoints = GetTravelableMapPoints(run);
+        if (allowedPoints.Count == 0)
+        {
+            return null;
+        }
+
         var travelable = new List<MapPoint>(8);
         var seen = new HashSet<MapPoint>();
 
@@ -452,7 +458,12 @@ internal static partial class LiveFrameCapture
             while (stack.Count > 0)
             {
                 var cur = stack.Pop();
-                if (cur is NMapPoint node && GodotObject.IsInstanceValid(node) && node.IsEnabled && node.Point != null)
+                if (cur is NMapPoint node
+                    && GodotObject.IsInstanceValid(node)
+                    && node.IsEnabled
+                    && node.IsTravelable
+                    && node.Point != null
+                    && allowedPoints.Contains(node.Point))
                 {
                     if (seen.Add(node.Point))
                     {
@@ -470,13 +481,13 @@ internal static partial class LiveFrameCapture
                 }
             }
         }
-        else if (run.CurrentMapPoint?.Children != null)
+        else
         {
-            foreach (var child in run.CurrentMapPoint.Children)
+            foreach (var pt in allowedPoints)
             {
-                if (child != null && seen.Add(child))
+                if (seen.Add(pt))
                 {
-                    travelable.Add(child);
+                    travelable.Add(pt);
                 }
             }
         }

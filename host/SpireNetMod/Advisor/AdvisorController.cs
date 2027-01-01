@@ -99,9 +99,22 @@ internal sealed class AdvisorController
             }
 
             LiveFrameSnapshot? snapshot;
+            long tCap = PerfMonitor.Start();
             try
             {
-                snapshot = await GameThread.InvokeAsync(() => LiveFrameCapture.CaptureFrame());
+                snapshot = await GameThread.InvokeAsync(() =>
+                {
+                    long tInner = PerfMonitor.Start();
+                    try
+                    {
+                        return LiveFrameCapture.CaptureFrame();
+                    }
+                    finally
+                    {
+                        PerfMonitor.Record("adv.cap.gt", PerfMonitor.ElapsedMs(tInner), 20.0);
+                    }
+                });
+                PerfMonitor.Record("adv.cap.wait", PerfMonitor.ElapsedMs(tCap), 80.0);
             }
             catch (Exception ex)
             {
@@ -125,6 +138,7 @@ internal sealed class AdvisorController
             int[] banned;
             string fingerprint;
             CollatedBatch batch;
+            long tTok = PerfMonitor.Start();
             try
             {
                 var frame = ObsFrame.Parse(snapshot.FrameBytes);
@@ -135,9 +149,11 @@ internal sealed class AdvisorController
                 fingerprint = $"{modelPath}|{snapshot.Kind}|{snapshot.Seat}|{snapshot.Bindings.Count}|{stateKey}";
                 if (!_debounce.ShouldDispatch(fingerprint))
                 {
+                    PerfMonitor.Record("adv.tok", PerfMonitor.ElapsedMs(tTok), 25.0);
                     continue;
                 }
                 batch = tokenizer.Collate(sample);
+                PerfMonitor.Record("adv.tok", PerfMonitor.ElapsedMs(tTok), 25.0);
             }
             catch (Exception ex)
             {
@@ -167,6 +183,7 @@ internal sealed class AdvisorController
                     {
                         return;
                     }
+                    PerfMonitor.Record("adv.infer", result.LatencyMs, 150.0);
                     if (!_debounce.TryAccept(resultGen) || !_runtime.ShouldRunAdvisorLoop)
                     {
                         return;

@@ -9,6 +9,7 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
@@ -90,11 +91,34 @@ internal static partial class LiveFrameCapture
         var cm = CombatManager.Instance;
         var inCombat = cm != null && cm.IsInProgress && run.CurrentRoom is CombatRoom;
 
+        var screen = ActiveScreenContext.Instance?.GetCurrentScreen();
         var overlayTop = NOverlayStack.Instance?.Peek();
         if (overlayTop != null)
         {
-            SyncRunContextState(ctx, run, seat, mapOpen: false, inCombat: inCombat);
-            return CaptureOverlay(encoder, ctx, overlayTop, run, player, seat, inCombat);
+            var mapBehindOverlay = screen as NMapScreen;
+            var mapBlockingRewards = overlayTop is MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen
+                && mapBehindOverlay != null
+                && GodotObject.IsInstanceValid(mapBehindOverlay)
+                && mapBehindOverlay.IsOpen
+                && mapBehindOverlay.IsTravelEnabled
+                && !mapBehindOverlay.IsTraveling;
+            if (!mapBlockingRewards)
+            {
+                SyncRunContextState(ctx, run, seat, mapOpen: false, inCombat: inCombat);
+                var overlaySnap = CaptureOverlay(encoder, ctx, overlayTop, run, player, seat, inCombat);
+                if (overlaySnap != null)
+                {
+                    return overlaySnap;
+                }
+                if (mapBehindOverlay == null
+                    || !GodotObject.IsInstanceValid(mapBehindOverlay)
+                    || !mapBehindOverlay.IsOpen
+                    || !mapBehindOverlay.IsTravelEnabled
+                    || mapBehindOverlay.IsTraveling)
+                {
+                    return null;
+                }
+            }
         }
 
         if (inCombat && cm != null)
@@ -111,8 +135,39 @@ internal static partial class LiveFrameCapture
             return CaptureCombat(encoder, ctx, cm, rm, run, player, seat);
         }
 
-        var screen = ActiveScreenContext.Instance?.GetCurrentScreen();
-        if (screen is NMapScreen mapScreen && mapScreen.IsTravelEnabled && !mapScreen.IsTraveling)
+        if (run.CurrentRoom is RestSiteRoom)
+        {
+            var restSync = rm.RestSiteSynchronizer;
+            if (restSync != null && !restSync.GetChosenOptionIndex(player.NetId).HasValue)
+            {
+                var restRoomBeforeMap = screen as NRestSiteRoom ?? NRestSiteRoom.Instance;
+                if (restRoomBeforeMap != null && GodotObject.IsInstanceValid(restRoomBeforeMap))
+                {
+                    SyncRunContextState(ctx, run, seat, mapOpen: false, inCombat: false);
+                    var restSnap = CaptureRestSite(encoder, ctx, run, restRoomBeforeMap, player, seat);
+                    if (restSnap != null)
+                    {
+                        return restSnap;
+                    }
+                }
+                var remainingOpts = restSync.GetLocalOptions();
+                if (remainingOpts != null && remainingOpts.Count > 0)
+                {
+                    return null;
+                }
+            }
+        }
+
+        var mapScreen = screen as NMapScreen;
+        if (mapScreen == null)
+        {
+            var mapInstance = NMapScreen.Instance;
+            if (mapInstance != null && GodotObject.IsInstanceValid(mapInstance) && mapInstance.IsOpen)
+            {
+                mapScreen = mapInstance;
+            }
+        }
+        if (mapScreen != null && mapScreen.IsTravelEnabled && !mapScreen.IsTraveling)
         {
             if (run.Players.Count > 1 && rm.MapSelectionSynchronizer?.GetVote(player) != null)
             {
@@ -195,6 +250,61 @@ internal static partial class LiveFrameCapture
         return EncodeAndValidate(encoder, decision, bindings, player, seat);
     }
 
+    internal static HashSet<MapPoint> GetTravelableMapPoints(RunState run)
+    {
+        var result = new HashSet<MapPoint>();
+        var map = run.Map;
+        if (map == null || !Hook.ShouldProceedToNextMapPoint(run))
+        {
+            return result;
+        }
+
+        IReadOnlyList<MapCoord> visited = run.VisitedMapCoords;
+        if (visited.Count == 0)
+        {
+            if (map.StartingMapPoint != null)
+            {
+                result.Add(map.StartingMapPoint);
+            }
+            return result;
+        }
+
+        MapCoord last = visited[visited.Count - 1];
+        if (map.SecondBossMapPoint != null && last == map.BossMapPoint.coord)
+        {
+            result.Add(map.SecondBossMapPoint);
+            return result;
+        }
+
+        if (last.row == map.GetRowCount() - 1)
+        {
+            if (map.BossMapPoint != null)
+            {
+                result.Add(map.BossMapPoint);
+            }
+            return result;
+        }
+
+        MapPoint? point = map.GetPoint(last);
+        if (point == null)
+        {
+            if (map.StartingMapPoint != null)
+            {
+                result.Add(map.StartingMapPoint);
+            }
+            return result;
+        }
+
+        foreach (MapPoint next in MapTravel.GetTravelablePointsFrom(run, point))
+        {
+            if (next != null)
+            {
+                result.Add(next);
+            }
+        }
+        return result;
+    }
+
     private static LiveFrameSnapshot? CaptureMap(
         ObsEncoder encoder,
         RunContext ctx,
@@ -209,6 +319,12 @@ internal static partial class LiveFrameCapture
             return null;
         }
 
+        var allowedPoints = GetTravelableMapPoints(run);
+        if (allowedPoints.Count == 0)
+        {
+            return null;
+        }
+
         var nodes = new List<NMapPoint>(8);
         var seenPoints = new HashSet<MapPoint>();
         var stack = new Stack<Node>();
@@ -216,7 +332,12 @@ internal static partial class LiveFrameCapture
         while (stack.Count > 0)
         {
             var cur = stack.Pop();
-            if (cur is NMapPoint node && GodotObject.IsInstanceValid(node) && node.IsEnabled && node.Point != null)
+            if (cur is NMapPoint node
+                && GodotObject.IsInstanceValid(node)
+                && node.IsEnabled
+                && node.IsTravelable
+                && node.Point != null
+                && allowedPoints.Contains(node.Point))
             {
                 if (seenPoints.Add(node.Point))
                 {
