@@ -698,7 +698,7 @@ class TorchPolicy:
             return
         got = self._source.poll(max(self._adopted, -1 if staged is None else staged[0]))
         if got is not None:
-            if self.cuda:  # pinned staging here, off the hot loop: refresh() then queues the copies only
+            if self.cuda and not all(v.device == self.device for v in got[1].values()):
                 from ._gpu_lock import gpu_guard
                 with gpu_guard(sync_cuda=False):
                     self._staged = (got[0], PinnedState(got[1]))
@@ -853,6 +853,33 @@ class TorchPolicy:
         return _Launched(lv, None, None, None, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
                          greedy_rows, pot_eps, pot_mask, partner_mask)
 
+    def _eager_async(self, batch: Mapping[str, torch.Tensor]) -> tuple[torch.Tensor, torch.cuda.Event]:
+        cpu_batch = prepare_batch_for_device(batch, self._fwd, "cpu", non_blocking=False)
+        meta_keys = ("_ent_mask", "_char_group")
+        meta = {k: cpu_batch[k] for k in meta_keys if k in cpu_batch}
+        tensors = {k: v for k, v in cpu_batch.items() if k not in meta_keys}
+        with torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.cuda):
+            b: dict[str, Any] = {k: v.to(self.device, non_blocking=True) for k, v in tensors.items()}
+            if "_ent_mask" in meta:
+                b["_ent_mask"] = meta["_ent_mask"]
+            if "_char_group" in meta:
+                order_t, inv_t, slices = meta["_char_group"]
+                b["_char_group"] = (
+                    order_t.to(self.device, non_blocking=True) if order_t is not None else None,
+                    inv_t.to(self.device, non_blocking=True) if inv_t is not None else None,
+                    slices,
+                )
+            o = self._fwd(b)
+            cols = [o["logits"].float(), o["value"].float()[:, None]]
+            if self.include_pwin:
+                cols.append(o["pwin_logit"].float()[:, None])
+            cat = torch.cat(cols, 1)
+            host = torch.empty(cat.shape, dtype=torch.float32, pin_memory=True)
+            host.copy_(cat, non_blocking=True)
+            ev = torch.cuda.Event()
+            ev.record()
+            return host, ev
+
     def _eager(self, batch: Mapping[str, torch.Tensor], crit: np.ndarray | None) -> np.ndarray:
         from ._gpu_lock import gpu_guard
         cpu_batch = prepare_batch_for_device(batch, self._fwd, "cpu", non_blocking=False)
@@ -918,10 +945,17 @@ class TorchPolicy:
             elig = potion_eligible_mask(kinds_row, in_combat_row, room_row, self._potion_room_ids)
             pot_eps = np.where(elig, np.float32(self.potion_exploration), np.float32(0.0)).astype(np.float32)
         if self.runner is None:
+            from ._gpu_lock import ENABLED as _gpu_lock_enabled
             batch = self.tok.collate_encoded(enc, lo, hi)
             t1 = time.perf_counter_ns()
-            lv = self._eager(batch, self._crit_rows(crit, n, n))
-            na_out = lv.shape[1] - self._n_out
+            ev_async: torch.cuda.Event | None = None
+            if self.cuda and not _gpu_lock_enabled and crit is None:
+                lv_t, ev_async = self._eager_async(batch)
+                na_out = int(lv_t.shape[1]) - self._n_out
+                lv_out: Any = lv_t
+            else:
+                lv_out = self._eager(batch, self._crit_rows(crit, n, n))
+                na_out = lv_out.shape[1] - self._n_out
             choices = None
             if self._choice_uniform and exploration is not None and (exploration > 0).any():
                 choices = encoded_choice_keys(
@@ -931,7 +965,7 @@ class TorchPolicy:
                 )
             pot_mask = (encoded_potion_mask(enc, lo, hi, self._verb_slot, na_out)
                         if pot_eps is not None else None)
-            return _Launched(lv, None, None, None, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
+            return _Launched(lv_out, ev_async, None, None, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
                              greedy_rows, pot_eps, pot_mask, partner_mask)
         nat = self.tok.shape_encoded(enc, lo, hi)
         shape = self._grow_shape(self.runner.pad_shape(nat))
@@ -1160,26 +1194,36 @@ class _Env:
     hc_source: str = ""  # "normal" | "hard_seed" | "hard_fork" | "rare_fork" ("" when hard_case is off)
     hc_capture: "_HcForkOp | None" = None  # in-flight depth-1 snapshot capture CmdFork on a normal parent
     hc_pending_snaps: list[int] = field(default_factory=list)  # slot indices of uncommitted snapshots of this ep
-    hc_last_snap_floor: int = -1  # TOTAL_FLOOR of last snapshot capture attempt in this episode
-    hc_snaps_attempted: int = 0  # number of snapshot captures attempted in this episode
+    hc_last_snap_floor: int = -1
+    hc_prev_snap_floor: int = -1
+    hc_snaps_attempted: int = 0
+    hc_refused_keys: set[tuple[int, int]] = field(default_factory=set)
     hc_paused_by: int = -1  # on root env: slot index of active hard_fork child replacing it (-1 = none)
     hc_slot: "_HcSlot | None" = None  # non-None iff this env is an active hard-case fork child slot
     _hc_wake_owner: int = -1  # owner root env index to wake in _start_episode after reaping a hard_fork child
 
     def observe_seats(self, frame: Frame) -> None:
-        """Keep exact public seat rows and count observable deaths, including repeated deaths after revive.
-
-        WIN/ABORTED terminal rows may zero HP during teardown, so they cannot establish a death.
-        A death followed by an automatic revive without an intermediate frame is unobservable.
-        """
-        seats = frame.table(Table.SEATS)
-        if not len(seats):
-            # Protocol P-5 explicitly allows a bare ABORTED terminal when game state
-            # cannot be encoded. Keep the last observed rows, rather than inventing deaths.
-            assert frame.is_terminal and frame.result == Result.ABORTED, "only aborted terminals may omit SEATS"
-            return
-        hp = tuple(int(value) for value in seats[:, SeatCol.HP])
-        alive = tuple(bool(value) for value in seats[:, SeatCol.ALIVE])
+        if frame._tables is None and frame.rows[Table.SEATS] >= 0:
+            import struct
+            from .proto import N_COLS
+            n_rows = frame.rows[Table.SEATS]
+            if not n_rows:
+                assert frame.is_terminal and frame.result == Result.ABORTED, "only aborted terminals may omit SEATS"
+                return
+            stride = N_COLS[Table.SEATS]
+            base_off = frame.offsets[Table.SEATS]
+            hp_col = int(SeatCol.HP)
+            alive_col = int(SeatCol.ALIVE)
+            payload = frame.payload
+            hp = tuple(struct.unpack_from("<i", payload, (base_off + r * stride + hp_col) * 4)[0] for r in range(n_rows))
+            alive = tuple(bool(struct.unpack_from("<i", payload, (base_off + r * stride + alive_col) * 4)[0]) for r in range(n_rows))
+        else:
+            seats = frame.table(Table.SEATS)
+            if not len(seats):
+                assert frame.is_terminal and frame.result == Result.ABORTED, "only aborted terminals may omit SEATS"
+                return
+            hp = tuple(int(value) for value in seats[:, SeatCol.HP])
+            alive = tuple(bool(value) for value in seats[:, SeatCol.ALIVE])
         assert self.job is not None and len(alive) == len(self.job.characters)
         previous = self.final_alive or (True,) * len(alive)
         if not frame.is_terminal or (frame.result == Result.LOSS and
@@ -2562,7 +2606,9 @@ class Actor:
             env.hc_capture = None
             env.hc_pending_snaps.clear()
             env.hc_last_snap_floor = -1
+            env.hc_prev_snap_floor = -1
             env.hc_snaps_attempted = 0
+            env.hc_refused_keys.clear()
             env.hc_paused_by = -1
             if self._hc is not None:
                 job, hc_src, launched_fork = self._hc_next_episode(env)
@@ -3591,6 +3637,9 @@ class Actor:
         if not is_midrun_fork_candidate(f, cfg):
             return False
         floor = int(f.gvals[G.TOTAL_FLOOR])
+        acting_seat = int(f.gvals[G.ACTING_SEAT])
+        if (floor, acting_seat) in env.hc_refused_keys:
+            return False
         if env.hc_last_snap_floor >= 0 and floor < env.hc_last_snap_floor + cfg.fork_min_floor_gap:
             return False
         rarity_score = 0.0
@@ -3658,6 +3707,7 @@ class Actor:
         hc.pending_count += 1
         env.hc_pending_snaps.append(slot_env.idx)
         env.hc_capture = _HcForkOp(tag=tag, slot_idx=slot_env.idx, frame=f, snap_seed=snap_seed, forker=root_pid)
+        env.hc_prev_snap_floor = env.hc_last_snap_floor
         env.hc_snaps_attempted += 1
         env.hc_last_snap_floor = floor
         try:
@@ -3722,6 +3772,9 @@ class Actor:
             self._hc_reap_slot(slot_env)
         if count:
             hc.stats.fork_failures += 1
+            env.hc_snaps_attempted = max(0, env.hc_snaps_attempted - 1)
+            env.hc_last_snap_floor = env.hc_prev_snap_floor
+            env.hc_refused_keys.add((int(op.frame.gvals[G.TOTAL_FLOOR]), int(op.frame.gvals[G.ACTING_SEAT])))
 
     def _hc_commit_pending(self, env: _Env) -> None:
         """Commit ready pending snapshots of a lost normal parent into ``fork_bank``; drop still-capturing ones."""

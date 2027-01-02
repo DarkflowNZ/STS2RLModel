@@ -234,7 +234,10 @@
       "pi_coef": 0.08,
       "v_coef": 0.0,
       "solo_only": true
-    }
+    },
+    "char_experts_lr_mult": 4.0,
+    "char_experts_adam_eps": 1e-06,
+    "mend_target_lr_mult": 5.0
   },
   "rewards": {
     "floor": 0.01,
@@ -249,8 +252,8 @@
   },
   "rollout": {
     "segment_len": 256,
-    "max_pending_steps": 4096,
-    "keep_bootstrap_sample": true
+    "max_pending_steps": 8192,
+    "keep_bootstrap_sample": false
   },
   "episodes": {
     "lineups": [
@@ -684,8 +687,10 @@
     "acting_weights": "online",
     "confident_keep": 0.2,
     "confident_tau": 0.9,
+    "confident_unbiased_mode": "state_only",
     "confident_exempt_kinds": [
       1,
+      4,
       5,
       6,
       7,
@@ -703,7 +708,7 @@
   },
   "sampling_file": "sampling.json",
   "sampling_poll_s": 30.0,
-  "dashboard_interval_s": 300.0,
+  "dashboard_interval_s": 0.0,
   "run_start": 1,
   "resume_from": "",
   "migrate_public_history": false,
@@ -718,15 +723,15 @@
   "hard_case": {
     "mode": "midrun_fork",
     "p_hard": 0.25,
-    "fork_bank_size": 4,
-    "max_pending_forks": 4,
+    "fork_bank_size": 8,
+    "max_pending_forks": 6,
     "max_replays": 3,
     "max_age_updates": 3000,
     "fork_floor_min": 24,
     "fork_floor_max": 48,
-    "fork_on_card_reward": true,
+    "fork_on_card_reward": false,
     "max_snapshots_per_ep": 2,
-    "fork_min_floor_gap": 1,
+    "fork_min_floor_gap": 6,
     "failure_stratified": true,
     "failure_window": 500,
     "failure_stratum_width": 6,

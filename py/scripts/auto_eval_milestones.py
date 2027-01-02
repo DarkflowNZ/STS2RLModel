@@ -96,6 +96,77 @@ def build_milestones(*, milestones_spec: str | None, every: int | None, start: i
     raise ValueError("specify --milestones or --every")
 
 
+def _extract_overall_wr(report_data: dict) -> float | None:
+    if not isinstance(report_data, dict):
+        return None
+    summary = report_data.get("summary")
+    if isinstance(summary, dict) and summary.get("games"):
+        g = int(summary["games"])
+        if g > 0 and "wins" in summary:
+            return float(summary["wins"]) / g
+    results = report_data.get("results")
+    if isinstance(results, dict):
+        tot_g = 0
+        tot_w = 0
+        for v in results.values():
+            if isinstance(v, dict) and int(v.get("games", 0) or 0) > 0:
+                tot_g += int(v["games"])
+                tot_w += int(v.get("wins", 0) or 0)
+        if tot_g > 0:
+            return tot_w / tot_g
+    games = report_data.get("games")
+    if isinstance(games, list) and games:
+        w = sum(1 for g in games if isinstance(g, dict) and g.get("win") is True)
+        return w / len(games)
+    return None
+
+
+def _update_best_and_alert(run_dir: Path, ckpt: Path, milestone: int, ckpt_ver: int | str, report_data: dict) -> None:
+    import shutil
+    wr = _extract_overall_wr(report_data)
+    if wr is None:
+        return
+    ckpt_dir = run_dir / "ckpt"
+    best_json = ckpt_dir / "best.json"
+    best_pt = ckpt_dir / "best.pt"
+    prev_wr = -1.0
+    prev_ver: int | str | None = None
+    if best_json.exists():
+        try:
+            prev = json.loads(best_json.read_text(encoding="utf-8"))
+            prev_wr = float(prev.get("win_rate", -1.0))
+            prev_ver = prev.get("version")
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            prev_wr = -1.0
+    if wr > prev_wr:
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        tmp_pt = ckpt_dir / "best.pt.tmp"
+        shutil.copy2(ckpt, tmp_pt)
+        os.replace(tmp_pt, best_pt)
+        tmp_j = ckpt_dir / "best.json.tmp"
+        tmp_j.write_text(json.dumps({
+            "milestone": int(milestone),
+            "version": ckpt_ver,
+            "win_rate": round(float(wr), 6),
+            "ckpt": str(ckpt),
+            "t": time.time(),
+        }, indent=2), encoding="utf-8")
+        os.replace(tmp_j, best_json)
+    elif prev_wr >= 0.0 and (prev_wr - wr) > 0.05:
+        alert_path = run_dir / "REGRESSION_ALERT.json"
+        tmp_a = run_dir / "REGRESSION_ALERT.json.tmp"
+        tmp_a.write_text(json.dumps({
+            "milestone": int(milestone),
+            "version": ckpt_ver,
+            "win_rate": round(float(wr), 6),
+            "best_win_rate": round(float(prev_wr), 6),
+            "best_version": prev_ver,
+            "drop": round(float(prev_wr - wr), 6),
+            "t": time.time(),
+        }, indent=2), encoding="utf-8")
+        os.replace(tmp_a, alert_path)
+
+
 def run_milestone_eval(
     *,
     run_name: str,
@@ -112,7 +183,8 @@ def run_milestone_eval(
     dry_run: bool = False,
     stream: bool = False,
 ) -> tuple[bool, str]:
-    ckpt = run_dir / "ckpt" / "latest.pt"
+    milestone_ckpt = run_dir / "ckpt" / f"u{milestone:06d}.pt"
+    ckpt = milestone_ckpt if milestone_ckpt.exists() else (run_dir / "ckpt" / "latest.pt")
     out_json = out_dir / f"eval_{run_name}_v{milestone}.json"
     eval_cmd = [
         sys.executable,
@@ -149,11 +221,17 @@ def run_milestone_eval(
             return False, f"eval_coop_suite failed (rc={proc.returncode}): {proc.stderr[-1000:]}"
 
     ckpt_ver: int | str = "?"
+    report_data: dict = {}
     try:
         report_data = json.loads(out_json.read_text(encoding="utf-8"))
         ckpt_ver = report_data.get("version", "?")
     except Exception:
         pass
+    if report_data:
+        try:
+            _update_best_and_alert(run_dir, ckpt, milestone, ckpt_ver, report_data)
+        except Exception:
+            pass
 
     aproc = subprocess.run(analyze_cmd, capture_output=True, text=True, cwd=str(PY_DIR))
     report_md = aproc.stdout.strip() if aproc.returncode == 0 else f"(analyze failed rc={aproc.returncode})"

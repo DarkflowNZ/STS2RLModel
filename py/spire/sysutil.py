@@ -239,8 +239,14 @@ def gc_policy() -> GcPolicy:
     return _GC_POLICY
 
 
-def trim_process_memory() -> bool:
-    """Run a full Python GC cycle and (on Linux/glibc) call ``malloc_trim(0)`` to release fragmented pages."""
+def trim_process_memory(*, empty_cuda_cache: bool = False) -> bool:
+    if empty_cuda_cache:
+        try:
+            import torch
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
     gc.collect()
     if sys.platform.startswith("linux"):
         try:

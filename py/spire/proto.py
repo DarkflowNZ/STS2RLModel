@@ -396,10 +396,17 @@ class Frame:
         return tuple(t for t, a in enumerate(self.tables) if a is None)
 
     def table(self, t: int) -> I32:
-        a = self.tables[t]
-        if a is None:
+        if self._tables is not None:
+            a = self._tables[t]
+            if a is None:
+                raise ValueError(f"table {Table(t).name} is elided; call resolve_elided(prev) first")
+            return a
+        n = self.rows[t]
+        if n < 0:
             raise ValueError(f"table {Table(t).name} is elided; call resolve_elided(prev) first")
-        return a
+        o = self.offsets[t]
+        c = N_COLS[t]
+        return self.words[o : o + n * c].reshape(n, c)
 
     @property
     def actions(self) -> I32:

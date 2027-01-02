@@ -16,7 +16,7 @@ import time
 
 REPO = pathlib.Path("/mnt/c/Users/ashlin/OneDrive/Documents/STS2RLModel")
 RUNS_DIR = REPO / "runs"
-DEFAULT_RUN_NAME = "coop-multichar-v2"
+DEFAULT_RUN_NAME = "coop-multichar-v3-moe8"
 RUN_NAME = DEFAULT_RUN_NAME
 RUN_DIR = RUNS_DIR / RUN_NAME
 METRICS = RUN_DIR / "metrics.jsonl"
@@ -71,18 +71,51 @@ def _tail_jsonl(path: pathlib.Path, max_bytes: int = 2_500_000):
 
 def _proc_status():
     try:
-        out = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
+        out = subprocess.check_output(["ps", "-eo", "pid,ppid,args"], text=True, stderr=subprocess.DEVNULL)
     except Exception:
-        return [], [], 0
-    wd, tr, hosts = [], [], 0
+        return [], [], 0, 0, 0
+    wd, tr = [], []
+    host_rows = []
     for line in out.splitlines():
-        if "run_phase2_watchdog.sh" in line and "grep" not in line:
-            wd.append(line.strip().split()[0])
-        elif "spire.train" in line and "grep" not in line:
-            tr.append(line.strip().split()[0])
-        elif "SpireHost.dll" in line and "grep" not in line:
-            hosts += 1
-    return wd, tr, hosts
+        if "grep" in line:
+            continue
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        pid, ppid, cmd = parts
+        if "run_phase2_watchdog.sh" in cmd:
+            wd.append(pid)
+        elif "spire.train" in cmd:
+            tr.append(pid)
+        elif "SpireHost.dll" in cmd:
+            host_rows.append((pid, ppid))
+    tr_set = set(tr)
+    host_pids = {pid for pid, _ in host_rows}
+    parent_by_pid = dict(host_rows)
+    direct = 0
+    forks = 0
+    orphans = 0
+    for pid, ppid in host_rows:
+        if ppid in tr_set:
+            direct += 1
+        elif ppid in host_pids:
+            cur = ppid
+            seen = {pid}
+            is_fork = False
+            while cur in parent_by_pid and cur not in seen:
+                seen.add(cur)
+                nxt = parent_by_pid[cur]
+                if nxt in tr_set:
+                    is_fork = True
+                    break
+                cur = nxt
+            if is_fork:
+                forks += 1
+            else:
+                orphans += 1
+        else:
+            orphans += 1
+    return wd, tr, direct, forks, orphans
 
 
 def _mem_disk():
@@ -129,8 +162,14 @@ def _expected_hosts() -> int:
 
 
 def render(clear: bool = True):
-    wd, tr, hosts = _proc_status()
+    wd, tr, hosts_direct, hosts_fork, hosts_orphan = _proc_status()
     expected_hosts = _expected_hosts()
+    host_extras = []
+    if hosts_fork:
+        host_extras.append(f"+{hosts_fork} fork")
+    if hosts_orphan:
+        host_extras.append(f"{hosts_orphan} orphan")
+    host_str = f"{hosts_direct}/{expected_hosts}" + (f" ({', '.join(host_extras)})" if host_extras else "")
     mem_str, disk_str = _mem_disk()
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -162,7 +201,7 @@ def render(clear: bool = True):
     lines.append(f"  SpireNet Co-op PPO Live Monitor ({RUN_NAME}, read-only)   {now}")
     lines.append("=" * 88)
     state = "RUNNING" if tr else ("WATCHDOG WAITING" if wd else "STOPPED")
-    lines.append(f"  State:     {state} | watchdog PID: {','.join(wd) or '-'} | train PID: {','.join(tr) or '-'} | SpireHost: {hosts}/{expected_hosts}")
+    lines.append(f"  State:     {state} | watchdog PID: {','.join(wd) or '-'} | train PID: {','.join(tr) or '-'} | SpireHost: {host_str}")
     lines.append(f"  Resources: RAM {mem_str} | {disk_str}")
     lines.append(f"  Checkpoint: {ckpt_str} | errors.jsonl: {err_n} entries")
     lines.append(f"  STOP file:  {'PRESENT' if (RUN_DIR / 'STOP').exists() else 'absent'}")

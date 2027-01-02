@@ -345,6 +345,8 @@ def test_confident_policy_only_gradients_exact_scalar_and_hlgauss(
             def masked_tensors(*args: Any, **kwargs: Any) -> Any:
                 tens = orig_tensors(*args, **kwargs)
                 tens.pol_mask = tens.pol_mask & torch.as_tensor(manual_pol_keep, device=lr.device, dtype=torch.bool)
+                if tens.pol_mask_np is not None:
+                    tens.pol_mask_np = tens.pol_mask_np & manual_pol_keep
                 return tens
 
             lr._tensors = masked_tensors  # type: ignore[method-assign]

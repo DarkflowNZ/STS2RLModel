@@ -18,7 +18,7 @@ BACKOFF_S=15
 RAM_MIN_AVAIL_MB=2500
 RAM_CHECK_INTERVAL_S=60
 RAM_GRACE_S=300
-KEEP_MILESTONES=6
+KEEP_MILESTONES=2
 RECYCLE_FLAG="/tmp/spirenet_ram_recycle"
 EVAL_FLAG="/tmp/spirenet_eval_pause"
 ENABLE_AUTO_EVAL="${ENABLE_AUTO_EVAL:-1}"
@@ -70,6 +70,7 @@ check_due_eval() {
         --out-dir "$EVAL_OUT_DIR" \
         --every "$EVAL_EVERY" \
         --start "$EVAL_START" \
+        --require-checkpoint \
         --check-only 2>/dev/null) || return 1
     if [ -n "$LAST_FAILED_EVAL_VER" ] && [ "$due_ver" = "$LAST_FAILED_EVAL_VER" ]; then
         return 1
@@ -92,6 +93,7 @@ run_gpu_eval() {
         --baseline "$EVAL_BASELINE" \
         --every "$EVAL_EVERY" \
         --start "$EVAL_START" \
+        --require-checkpoint \
         --device cuda \
         --parallel "$EVAL_PARALLEL" \
         --solo-games "$EVAL_SOLO_GAMES" \
@@ -128,6 +130,8 @@ if [ -f "$STOP_FILE" ]; then
 fi
 
 restarts=0
+gpu_faults=0
+MAX_GPU_FAULTS=3
 while true; do
     if [ -f "$STOP_FILE" ]; then
         echo "=== [$(date -Is)] STOP file detected; exiting cleanly. ===" | tee -a "$WD_LOG"
@@ -261,6 +265,27 @@ while true; do
         echo "=== [$(date -Is)] Training exited cleanly (code 0); watchdog done. ===" | tee -a "$WD_LOG"
         exit 0
     fi
+
+    if [ "$RC" -eq 134 ] || [ "$RC" -eq 139 ] || grep -q "HSA_STATUS_ERROR" "$RUN_LOG" 2>/dev/null; then
+        gpu_faults=$((gpu_faults + 1))
+        echo "=== [$(date -Is)] GPU fault detected (rc=$RC, consecutive=$gpu_faults/$MAX_GPU_FAULTS); tailing log: ===" | tee -a "$WD_LOG"
+        tail -n 20 "$RUN_LOG" 2>/dev/null | tee -a "$WD_LOG" || true
+        pkill -9 -f 'spire\.train' 2>/dev/null || true
+        pkill -9 -f 'SpireHost\.dll' 2>/dev/null || true
+        if ! "$PY" -B -c "import torch; assert torch.cuda.is_available(); x=torch.ones(64,64,device='cuda'); (x@x).sum().item(); torch.cuda.synchronize()" >/dev/null 2>&1; then
+            echo "=== [$(date -Is)] HIP health check FAILED after GPU fault; stopping watchdog. ===" | tee -a "$WD_LOG"
+            exit "$RC"
+        fi
+        if [ "$gpu_faults" -ge "$MAX_GPU_FAULTS" ]; then
+            echo "=== [$(date -Is)] Circuit breaker tripped after $gpu_faults consecutive GPU faults; stopping. ===" | tee -a "$WD_LOG"
+            exit "$RC"
+        fi
+        fault_backoff=$((30 * (1 << (gpu_faults - 1))))
+        echo "=== [$(date -Is)] HIP health check passed; backing off ${fault_backoff}s before resume... ===" | tee -a "$WD_LOG"
+        sleep "$fault_backoff"
+        continue
+    fi
+    gpu_faults=0
 
     restarts=$((restarts + 1))
     if [ "$restarts" -gt "$MAX_RESTARTS" ]; then

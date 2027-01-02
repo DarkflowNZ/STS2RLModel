@@ -36,6 +36,7 @@ import multiprocessing as mp
 import os
 import queue
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -359,9 +360,10 @@ def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, dev
             net = load_teacher(ks.teacher, tok, catalog, cfg.model.config())[0].to(device)
         else:
             net = build_net(cfg, tok, catalog).to(device)
+    base_seed = cfg.seed if cfg.run_start <= 1 else (cfg.seed ^ ((cfg.run_start - 1) * 0x9E3779B1)) & 0xFFFFFFFF
     return TorchPolicy(net, tok, mode="sample", temperature=a.temperature, use_graphs=a.use_graphs,
                        weights=weight_source if weight_source is not None else FileWeightSource(cfg.run_dir / "weights"), poll_interval=a.weight_poll_interval,
-                       seed=(cfg.seed << 16) + (slot << 8) + incarnation,
+                       seed=(base_seed << 16) + (slot << 8) + incarnation,
                        high_priority=(cfg.topology == "threads" and os.environ.get("SPIRE_GPU_LOCK") != "1"), exploration_by_kind=cfg.ppo.exploration_by_kind,
                        exploration_choice_uniform=cfg.ppo.exploration_choice_uniform,
                        exclude_discard_potion_uniform=cfg.ppo.exclude_discard_potion_uniform, compile_model=a.compile,
@@ -606,7 +608,7 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
     check_acting(cfg)
     check_confident(cfg)
     ls = cfg.learner
-    gcp = gc_policy() if cfg.topology == "processes" else None  # settled after the first completed update
+    gcp = gc_policy()
     placed = apply_placement(ls.priority, ls.cpus) if cfg.topology == "processes" else {}
     if cfg.topology == "processes" and ls.gpu_priority:
         placed["gpu_priority"] = set_gpu_priority(ls.gpu_priority)
@@ -745,10 +747,11 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
 
     def save(reason: str, **more: Any) -> None:
         lock_save = cfg.topology == "threads"
-        learner.save(ckpt, extra=extra, use_gpu_lock=lock_save)
+        also_path = None
         if milestone_index(learner.updates, ls.milestone_every_updates) > milestone[0]:
             milestone[0] = milestone_index(learner.updates, ls.milestone_every_updates)
-            learner.save(ckpt.with_name(f"u{learner.updates:06d}.pt"), extra=extra, use_gpu_lock=lock_save)
+            also_path = ckpt.with_name(f"u{learner.updates:06d}.pt")
+        learner.save(ckpt, extra=extra, use_gpu_lock=lock_save, also_path=also_path)
         msg_q.put(("checkpoint", 0, {"path": str(ckpt), "version": learner.version, "updates": learner.updates,
                                      "samples_seen": learner.samples_seen, "reason": reason, **more}))
 
@@ -790,12 +793,20 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                     m = learner.update_prepared(prepared, publish=False, trim=False, return_batch_metrics=False)
                     pub_sd = learner.acting_state_dict() if learner.publisher is not None else None
                     pub_ver = learner.version
+                    if (
+                        learner.publisher is not None
+                        and pub_sd is not None
+                        and getattr(learner.publisher, "device", None) is not None
+                    ):
+                        learner.publisher.publish(pub_sd, pub_ver)
+                        pub_sd = None
                 if learner.publisher is not None and pub_sd is not None:
                     learner.publisher.publish(pub_sd, pub_ver)
                 m.update(learner._batch_metrics(prepared.rb))
                 if learner._trim_every > 0 and (learner.updates % learner._trim_every == 0):
                     from .sysutil import trim_process_memory
-                    trim_process_memory()
+                    with gpu_guard():
+                        trim_process_memory(empty_cuda_cache=device.type == "cuda")
             else:
                 got = pipe.get(timeout=0.5)
                 t_wait += time.perf_counter() - t0
@@ -818,7 +829,28 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
             if rings:
                 m["transfer"] = take_ring_stats(rings)
             if device.type == "cuda":
-                m["cuda_mem_mb"] = torch.cuda.max_memory_allocated(device) / 2**20
+                m["cuda_alloc_mb"] = torch.cuda.memory_allocated(device) / 2**20
+                m["cuda_reserved_mb"] = torch.cuda.memory_reserved(device) / 2**20
+                peak_mb = torch.cuda.max_memory_allocated(device) / 2**20
+                m["cuda_peak_mb"] = peak_mb
+                m["cuda_mem_mb"] = peak_mb
+                torch.cuda.reset_peak_memory_stats(device)
+            if sys.platform.startswith("linux"):
+                try:
+                    with open("/proc/self/status", encoding="utf-8") as sf:
+                        for sline in sf:
+                            if sline.startswith("VmRSS:"):
+                                m["py_rss_mb"] = int(sline.split()[1]) / 1024.0
+                                break
+                    with open("/proc/meminfo", encoding="utf-8") as mf:
+                        for mline in mf:
+                            if mline.startswith("MemAvailable:"):
+                                m["wsl_mem_avail_mb"] = int(mline.split()[1]) / 1024.0
+                                break
+                except OSError:
+                    pass
+            if m.get("nonfinite_details"):
+                msg_q.put(("event", 0, {"what": "nonfinite_grad", "updates": learner.updates, "details": m["nonfinite_details"]}))
             if rdevs:
                 mems = [torch.cuda.max_memory_allocated(torch.device(rd)) / 2**20 for rd in rdevs]
                 m["cuda_mem_mb_replica"] = max(mems)
@@ -1497,6 +1529,8 @@ def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
             "segment_staleness_hist", "return_mean", "value_mean", "reward_mean", "adv_std", "frac_single_action",
             "sample_counts_by_kind", "sample_share_by_kind",
             "time_prep", "time_train", "samples_per_s", "wait_s", "ring", "ring_samples", "transfer", "cuda_mem_mb",
+            "cuda_alloc_mb", "cuda_reserved_mb", "cuda_peak_mb", "py_rss_mb", "wsl_mem_avail_mb",
+            "char_experts_lr", "mend_target_lr",
             "early_stop", "epochs_done", "lag_s", "fast_path", "stepper", "advice", "taste", "calc_gate", "ahead_gate",
             "kickstart",
             "beh_temp_mean", "entropy_beh_combat", "entropy_base_combat", "combat_policy_samples", "rules", "critic",
@@ -1664,9 +1698,14 @@ class Supervisor:
     def _dashboard(self) -> None:
         self._t_dash = time.monotonic()
         try:
-            from .dashboard import write_dashboard
-            write_dashboard(self.run_dir)
-        except Exception as e:  # noqa: BLE001 - a broken dashboard never stops training
+            subprocess.run(
+                [sys.executable, "-B", "-m", "spire.dashboard", "--run", str(self.run_dir)],
+                check=True,
+                timeout=120,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        except Exception as e:  # noqa: BLE001
             self.metrics.emit("event", what="dashboard_error", error=f"{type(e).__name__}: {e}"[:300])
 
     def _should_stop(self, t_start: float) -> bool:
@@ -1816,7 +1855,15 @@ class Supervisor:
         lbeat = Beat()
         abeats = [Beat() for _ in range(cfg.actor.actors)]
         errors: list[BaseException] = []
-        wchan = MemoryWeightChannel() if cfg.ppo.exit_coef <= 0.0 else None
+        wchan = None
+        if cfg.ppo.exit_coef <= 0.0:
+            same_cuda = False
+            if cfg.actor.actors == 1:
+                ldev = select_device(cfg.learner.device)
+                adev_s = cfg.actor.devices[0] if cfg.actor.devices else cfg.actor.device
+                adev = select_device(adev_s)
+                same_cuda = ldev.type == "cuda" and adev == ldev
+            wchan = MemoryWeightChannel(device=select_device(cfg.learner.device)) if same_cuda else MemoryWeightChannel()
 
         def guarded(fn: Any, *args: Any) -> None:
             try:

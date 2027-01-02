@@ -201,6 +201,9 @@ class PPOConfig:
     crystal_mech_lr_mult: float = 1.0
     # Dedicated LR multiplier for zero-init ClassDeckMechModule parameters (1.0 = default, omitted from config dicts)
     class_deck_mech_lr_mult: float = 1.0
+    char_experts_lr_mult: float = 1.0
+    char_experts_adam_eps: float | None = None
+    mend_target_lr_mult: float = 1.0
 
     def __post_init__(self) -> None:
         assert self.kl_lr_target is None or (math.isfinite(self.kl_lr_target) and self.kl_lr_target > 0), \
@@ -291,6 +294,12 @@ class PPOConfig:
             f"crystal_mech_lr_mult {self.crystal_mech_lr_mult}: must be finite > 0"
         assert math.isfinite(self.class_deck_mech_lr_mult) and self.class_deck_mech_lr_mult > 0.0, \
             f"class_deck_mech_lr_mult {self.class_deck_mech_lr_mult}: must be finite > 0"
+        assert math.isfinite(self.char_experts_lr_mult) and self.char_experts_lr_mult > 0.0, \
+            f"char_experts_lr_mult {self.char_experts_lr_mult}: must be finite > 0"
+        assert self.char_experts_adam_eps is None or (math.isfinite(self.char_experts_adam_eps) and self.char_experts_adam_eps > 0.0), \
+            f"char_experts_adam_eps {self.char_experts_adam_eps}: must be None or finite > 0"
+        assert math.isfinite(self.mend_target_lr_mult) and self.mend_target_lr_mult > 0.0, \
+            f"mend_target_lr_mult {self.mend_target_lr_mult}: must be finite > 0"
         assert math.isfinite(self.aux_fight_win) and self.aux_fight_win >= 0.0, \
             f"aux_fight_win {self.aux_fight_win}: must be finite >= 0"
 
@@ -326,6 +335,12 @@ class PPOConfig:
             del d["crystal_mech_lr_mult"]
         if self.class_deck_mech_lr_mult == 1.0:
             del d["class_deck_mech_lr_mult"]
+        if self.char_experts_lr_mult == 1.0:
+            del d["char_experts_lr_mult"]
+        if self.char_experts_adam_eps is None:
+            del d["char_experts_adam_eps"]
+        if self.mend_target_lr_mult == 1.0:
+            del d["mend_target_lr_mult"]
         for k, v in _EXIT_CONFIG_DEFAULTS:
             if d[k] == v:
                 del d[k]
@@ -396,13 +411,36 @@ def _retry(fn: Callable[[], Any], attempts: int = 50, delay: float = 0.01) -> An
 
 
 class MemoryWeightChannel(WeightPublisher, WeightSource):
-    def __init__(self, *, dtype: torch.dtype | None = None) -> None:
+    def __init__(self, *, dtype: torch.dtype | None = None, device: torch.device | str | None = None) -> None:
         self._lock = threading.Lock()
         self._version = -1
         self._state: dict[str, Tensor] | None = None
         self.dtype = dtype
+        self.device = torch.device(device) if device is not None else None
 
     def publish(self, state_dict: Mapping[str, Tensor], version: int) -> None:
+        if self.device is not None:
+            with torch.no_grad():
+                with self._lock:
+                    dst = self._state
+                    if dst is None or set(dst) != set(state_dict):
+                        dst = {
+                            k: (
+                                v.detach().to(self.device, self.dtype).clone()
+                                if self.dtype is not None and v.is_floating_point()
+                                else v.detach().to(self.device).clone()
+                            )
+                            for k, v in state_dict.items()
+                        }
+                        self._state = dst
+                    else:
+                        for k, v in state_dict.items():
+                            src = v.detach()
+                            if self.dtype is not None and src.is_floating_point() and src.dtype != self.dtype:
+                                src = src.to(self.dtype)
+                            dst[k].copy_(src)
+                    self._version = int(version)
+            return
         sd = {
             k: (v.detach().to("cpu", self.dtype) if self.dtype is not None and v.is_floating_point()
                 else v.detach().cpu())
@@ -590,6 +628,9 @@ def _param_groups(
     fool_mech_lr_mult: float = 1.0,
     crystal_mech_lr_mult: float = 1.0,
     class_deck_mech_lr_mult: float = 1.0,
+    char_experts_lr_mult: float = 1.0,
+    char_experts_adam_eps: float | None = None,
+    mend_target_lr_mult: float = 1.0,
     *,
     split_plan: bool | None = None,
 ) -> list[dict[str, Any]]:
@@ -601,6 +642,8 @@ def _param_groups(
             no_decay.add(id(mod.exp_b1))
             no_decay.add(id(mod.exp_b2))
     do_split_plan = (plan_lr_mult != 1.0) if split_plan is None else bool(split_plan)
+    split_ce = char_experts_lr_mult != 1.0 or char_experts_adam_eps is not None
+    split_mt = mend_target_lr_mult != 1.0
     plan_set = set(PLAN_PARAM_KEYS) if do_split_plan else ()
     decay: list[nn.Parameter] = []
     other: list[nn.Parameter] = []
@@ -613,6 +656,9 @@ def _param_groups(
     cm_other: list[nn.Parameter] = []
     cdm_decay: list[nn.Parameter] = []
     cdm_other: list[nn.Parameter] = []
+    ce_decay: list[nn.Parameter] = []
+    ce_other: list[nn.Parameter] = []
+    mt_other: list[nn.Parameter] = []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
@@ -636,6 +682,12 @@ def _param_groups(
                 cdm_other.append(p)
             else:
                 cdm_decay.append(p)
+        elif split_ce and name.endswith((".exp_w1", ".exp_w2")):
+            ce_decay.append(p)
+        elif split_ce and name.endswith((".exp_b1", ".exp_b2")):
+            ce_other.append(p)
+        elif split_mt and name == "mend_target_gate":
+            mt_other.append(p)
         elif do_split_plan and name in plan_set:
             plan_p.append(p)
         elif p.ndim < 2 or id(p) in no_decay:
@@ -652,6 +704,10 @@ def _param_groups(
         f"ppo.crystal_mech_lr_mult={crystal_mech_lr_mult} requires model.crystal_mech = True"
     assert class_deck_mech_lr_mult == 1.0 or bool(cdm_decay or cdm_other), \
         f"ppo.class_deck_mech_lr_mult={class_deck_mech_lr_mult} requires model.class_deck_mech = True"
+    assert not split_ce or bool(ce_decay or ce_other), \
+        "char_experts_lr_mult / char_experts_adam_eps requires model.char_experts > 0"
+    assert not split_mt or bool(mt_other), \
+        "mend_target_lr_mult requires tokenizer.mend_target = True"
     groups: list[dict[str, Any]] = [
         {"params": decay, "weight_decay": weight_decay},
         {"params": other, "weight_decay": 0.0},
@@ -697,6 +753,27 @@ def _param_groups(
         groups.append({
             "params": cdm_other, "weight_decay": 0.0,
             "lr_mult": float(class_deck_mech_lr_mult), "class_deck_mech": True,
+        })
+    if ce_decay:
+        g_ce_d: dict[str, Any] = {
+            "params": ce_decay, "weight_decay": weight_decay,
+            "lr_mult": float(char_experts_lr_mult), "char_experts": True,
+        }
+        if char_experts_adam_eps is not None:
+            g_ce_d["eps"] = float(char_experts_adam_eps)
+        groups.append(g_ce_d)
+    if ce_other:
+        g_ce_o: dict[str, Any] = {
+            "params": ce_other, "weight_decay": 0.0,
+            "lr_mult": float(char_experts_lr_mult), "char_experts": True,
+        }
+        if char_experts_adam_eps is not None:
+            g_ce_o["eps"] = float(char_experts_adam_eps)
+        groups.append(g_ce_o)
+    if mt_other:
+        groups.append({
+            "params": mt_other, "weight_decay": 0.0,
+            "lr_mult": float(mend_target_lr_mult), "mend_target": True,
         })
     return [g for g in groups if g["params"]]
 
@@ -940,8 +1017,12 @@ class Learner:
                 fool_mech_lr_mult=cfg.fool_mech_lr_mult,
                 crystal_mech_lr_mult=cfg.crystal_mech_lr_mult,
                 class_deck_mech_lr_mult=cfg.class_deck_mech_lr_mult,
+                char_experts_lr_mult=cfg.char_experts_lr_mult,
+                char_experts_adam_eps=cfg.char_experts_adam_eps,
+                mend_target_lr_mult=cfg.mend_target_lr_mult,
             )
         self.opt = torch.optim.AdamW(groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=cuda)
+        self._nonfinite_events: list[dict[str, Any]] = []
         for g in self.opt.param_groups:
             if not g.get("critic"):
                 g["lr"] = float(cfg.lr * g.get("lr_mult", 1.0))
@@ -1251,6 +1332,7 @@ class Learner:
         epochs_done = 0.0
         if cfg.kickstart.on:
             self._kick_begin()
+        self._nonfinite_events = []
         if self._anchor_acc is not None:
             self._anchor_acc.zero_()
         if self._fw_acc is not None:
@@ -1365,20 +1447,54 @@ class Learner:
             metrics.update(exit_metrics)
         if cfg.kickstart.on:
             metrics["kickstart"] = self._kick_end()
+        d2h_parts: list[Tensor] = []
+        d2h_spans: dict[str, tuple[int, int]] = {}
+        d2h_off = 0
         if self._anchor_acc is not None:
-            a = self._anchor_acc.tolist()
-            akl, av2, aagree, an_pol, an_valid = a
+            n_t = self._anchor_acc.numel()
+            d2h_parts.append(self._anchor_acc.detach().float().reshape(-1))
+            d2h_spans["anchor"] = (d2h_off, d2h_off + n_t)
+            d2h_off += n_t
+        if self._fw_acc is not None:
+            n_t = self._fw_acc.numel()
+            d2h_parts.append(self._fw_acc.detach().float().reshape(-1))
+            d2h_spans["fw"] = (d2h_off, d2h_off + n_t)
+            d2h_off += n_t
+        if self.rules_mode != "mask" and self._rules_acc is not None:
+            n_t = self._rules_acc.numel()
+            d2h_parts.append(self._rules_acc.detach().float().reshape(-1))
+            d2h_spans["rules"] = (d2h_off, d2h_off + n_t)
+            d2h_off += n_t
+        calc_gate = getattr(self.model, "calc_gate", None)
+        if calc_gate is not None:
+            t_cg = calc_gate.detach().float().reshape(-1)
+            n_t = t_cg.numel()
+            d2h_parts.append(t_cg)
+            d2h_spans["calc_gate"] = (d2h_off, d2h_off + n_t)
+            d2h_off += n_t
+        ahead_gate = getattr(self.model, "ahead_gate", None)
+        if ahead_gate is not None:
+            t_ag = ahead_gate.detach().float().reshape(-1)
+            n_t = t_ag.numel()
+            d2h_parts.append(t_ag)
+            d2h_spans["ahead_gate"] = (d2h_off, d2h_off + n_t)
+            d2h_off += n_t
+        d2h_vals = torch.cat(d2h_parts).cpu().tolist() if d2h_parts else []
+        if "anchor" in d2h_spans:
+            lo, hi = d2h_spans["anchor"]
+            akl, av2, aagree, an_pol, an_valid = d2h_vals[lo:hi]
             metrics["anchor_kl"] = akl / max(1.0, an_pol)
             metrics["anchor_v_mse"] = av2 / max(1.0, an_valid)
             metrics["anchor_agree"] = aagree / max(1.0, an_pol)
             metrics["anchor_steps"] = int(round(an_valid))
-        if self._fw_acc is not None:
-            fw_loss_sum, fw_correct_sum, fw_count_sum = self._fw_acc.tolist()
+        if "fw" in d2h_spans:
+            lo, hi = d2h_spans["fw"]
+            fw_loss_sum, fw_correct_sum, fw_count_sum = d2h_vals[lo:hi]
             metrics["loss_fight_win"] = fw_loss_sum / max(1.0, fw_count_sum)
             metrics["fight_win_acc"] = fw_correct_sum / max(1.0, fw_count_sum)
-        if self.rules_mode != "mask":
-            assert self._rules_acc is not None
-            metrics["rules"] = rules_mod.row_metrics(self.rules_mode, self._rules_coef, self._rules_acc.tolist())
+        if "rules" in d2h_spans:
+            lo, hi = d2h_spans["rules"]
+            metrics["rules"] = rules_mod.row_metrics(self.rules_mode, self._rules_coef, d2h_vals[lo:hi])
         if crit_stats is not None:
             metrics["critic"] = self._critic_end(crit_stats, stats)
         if return_batch_metrics:
@@ -1437,12 +1553,12 @@ class Learner:
         metrics["gae_cut_segments"] = sum(1 for s in segments if s.end == SegmentEnd.CUT)
         metrics["gae_joined_cuts"] = int(stitch_joins(segments).sum()) if cfg.gae.stitch_segments else 0
         metrics["lag_s"] = policy_lag_seconds(segments, wall)
-        calc_gate = getattr(self.model, "calc_gate", None)
-        if calc_gate is not None:  # the three calc gates (TURN, FOE, ROUTE): 0 at migration, opened by training
-            metrics["calc_gate"] = [float(g) for g in calc_gate.detach().float().cpu()]
-        ahead_gate = getattr(self.model, "ahead_gate", None)
-        if ahead_gate is not None:  # the route summary's gate (notes/inputs2/contract.md 2.4): 0 at birth / migration
-            metrics["ahead_gate"] = float(ahead_gate.detach().float().cpu())
+        if "calc_gate" in d2h_spans:
+            lo, hi = d2h_spans["calc_gate"]
+            metrics["calc_gate"] = [float(g) for g in d2h_vals[lo:hi]]
+        if "ahead_gate" in d2h_spans:
+            lo, hi = d2h_spans["ahead_gate"]
+            metrics["ahead_gate"] = float(d2h_vals[lo])
         metrics["fast_path"] = blk is not None
         if blk is not None and self.stepper is not None:
             metrics["stepper"] = self.stepper.stats()
@@ -1463,6 +1579,12 @@ class Learner:
             metrics["crystal_mech_lr"] = float(lr * cfg.crystal_mech_lr_mult)
         if cfg.class_deck_mech_lr_mult != 1.0:
             metrics["class_deck_mech_lr"] = float(lr * cfg.class_deck_mech_lr_mult)
+        if cfg.char_experts_lr_mult != 1.0:
+            metrics["char_experts_lr"] = float(lr * cfg.char_experts_lr_mult)
+        if cfg.mend_target_lr_mult != 1.0:
+            metrics["mend_target_lr"] = float(lr * cfg.mend_target_lr_mult)
+        if self._nonfinite_events:
+            metrics["nonfinite_details"] = list(self._nonfinite_events)
         if trim and self._trim_every > 0 and (self.updates % self._trim_every == 0):
             trim_process_memory()
         return metrics
@@ -1814,6 +1936,8 @@ class Learner:
         saved_a = None
         saved_reps: list[tuple[int, int]] | None = None
         old_micro, old_samples = acc.micro, acc.samples
+        pipeline = bool(self.stepper is not None and self.stepper.allow_lookahead and ahead is not None)
+        acc_snap = acc.snapshot() if not pipeline else None
         if getattr(st, "stop_pending", False):
             st.stop_pending = False
             if st.kl_ready.query():
@@ -1916,6 +2040,10 @@ class Learner:
             acc.gn_sum += torch.where(found > 0, torch.zeros_like(gn), gn).reshape(())
             acc.gn_n += 1.0 - found
             acc.skipped_dev += found
+        if acc_snap is not None and float(found.item()) > 0.0:
+            acc.restore(acc_snap)
+            acc.micro, acc.samples = old_micro, old_samples
+            acc.skipped += 1
         self.opt.zero_grad(set_to_none=False)
         if rep is not None:  # replicas' parameters = A's, replicas' gradients zeroed in place
             rep.sync()
@@ -2420,6 +2548,7 @@ class Learner:
             if self.device.type != "cuda" and not torch.isfinite(loss):
                 ok = False
                 break
+            yield_if_contended()
             loss.backward()
             with torch.no_grad():
                 base_logp = legal_uniform_log_probs(logits) if self._exploration is not None else logp_all
@@ -2473,6 +2602,23 @@ class Learner:
             self.opt.step()
             self._ema_step()
         else:
+            if len(self._nonfinite_events) < 8:
+                offenders: list[tuple[float, str, bool]] = []
+                for nm, p in self.model.named_parameters():
+                    if p.grad is None:
+                        continue
+                    g_norm = float(p.grad.detach().float().norm().item())
+                    nonfin = not math.isfinite(g_norm)
+                    offenders.append((float("inf") if nonfin else g_norm, nm, nonfin))
+                offenders.sort(key=lambda x: (x[2], x[0]), reverse=True)
+                self._nonfinite_events.append({
+                    "gn": float(gn_f) if math.isfinite(gn_f) else str(gn_f),
+                    "lr": float(self.opt.param_groups[0]["lr"]),
+                    "top": [
+                        {"name": nm, "norm": (None if nonfin else round(val, 4)), "nonfinite": nonfin}
+                        for val, nm, nonfin in offenders[:5]
+                    ],
+                })
             acc.restore(acc_snap)
             acc.micro = acc_micro0
             acc.samples = acc_samples0
@@ -2846,10 +2992,17 @@ class Learner:
         return obj
 
     def state_cpu(self) -> dict[str, Any]:
-        return self._cpu_clone_obj(self.state())
+        from ._gpu_lock import yield_if_contended
+        st = self.state()
+        out: dict[str, Any] = {}
+        for k, v in st.items():
+            out[k] = self._cpu_clone_obj(v)
+            if k in ("model", "ema", "optimizer"):
+                yield_if_contended()
+        return out
 
     def save(self, path: str | Path, *, extra: Mapping[str, Any] | None = None,
-             use_gpu_lock: bool = False) -> None:
+             use_gpu_lock: bool = False, also_path: str | Path | None = None) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
@@ -2863,6 +3016,16 @@ class Learner:
             st["extra"] = dict(extra)
         torch.save(st, tmp)
         _retry(lambda: os.replace(tmp, path))
+        if also_path is not None:
+            dst = Path(also_path)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists():
+                dst.unlink()
+            try:
+                os.link(path, dst)
+            except OSError:
+                import shutil
+                shutil.copy2(path, dst)
 
     def load(self, path: str | Path, *, allow_config_change: bool = False,
              migrate_public_history: bool = False, migrate_seat_symmetry: bool = False,
@@ -3097,14 +3260,20 @@ class Learner:
             len(optimizer_state["param_groups"]) != len(self.opt.param_groups)
             or [bool(g.get("plan")) for g in optimizer_state["param_groups"]]
             != [bool(g.get("plan")) for g in self.opt.param_groups]
+            or [bool(g.get("char_experts")) for g in optimizer_state["param_groups"]]
+            != [bool(g.get("char_experts")) for g in self.opt.param_groups]
+            or [bool(g.get("mend_target")) for g in optimizer_state["param_groups"]]
+            != [bool(g.get("mend_target")) for g in self.opt.param_groups]
         ):
             if (
                 any(
-                    g.get("public_inputs_v2") or g.get("fool_mech") or g.get("crystal_mech") or g.get("class_deck_mech")
+                    g.get("public_inputs_v2") or g.get("fool_mech") or g.get("crystal_mech")
+                    or g.get("class_deck_mech") or g.get("char_experts") or g.get("mend_target")
                     for g in self.opt.param_groups
                 )
                 or any(
-                    g.get("public_inputs_v2") or g.get("fool_mech") or g.get("crystal_mech") or g.get("class_deck_mech")
+                    g.get("public_inputs_v2") or g.get("fool_mech") or g.get("crystal_mech")
+                    or g.get("class_deck_mech") or g.get("char_experts") or g.get("mend_target")
                     for g in optimizer_state["param_groups"]
                 )
             ):
@@ -3136,6 +3305,14 @@ class Learner:
                 g["lr_mult"] = float(self.cfg.crystal_mech_lr_mult)
             if g.get("class_deck_mech"):
                 g["lr_mult"] = float(self.cfg.class_deck_mech_lr_mult)
+            if g.get("char_experts"):
+                g["lr_mult"] = float(self.cfg.char_experts_lr_mult)
+                if self.cfg.char_experts_adam_eps is not None:
+                    g["eps"] = float(self.cfg.char_experts_adam_eps)
+                else:
+                    g["eps"] = float(self.cfg.adam_eps)
+            if g.get("mend_target"):
+                g["lr_mult"] = float(self.cfg.mend_target_lr_mult)
             if not g.get("critic"):
                 g["lr"] = float(resumed_lr * g.get("lr_mult", 1.0))
         if self.cfg.plans.hold_on:

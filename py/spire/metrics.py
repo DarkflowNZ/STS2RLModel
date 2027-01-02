@@ -414,25 +414,62 @@ class OutcomeTracker:
 
 
 def query_gpu(timeout: float = 5.0) -> list[dict[str, float]] | None:
-    """One nvidia-smi sample per GPU, or ``None`` if nvidia-smi is unavailable."""
     fields = ("utilization.gpu", "memory.used", "memory.total", "temperature.gpu", "power.draw")
     try:
         out = subprocess.run(["nvidia-smi", f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, timeout=timeout, check=True,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        rows = []
+        for i, line in enumerate(out.strip().splitlines()):
+            vals = [v.strip() for v in line.split(",")]
+            row: dict[str, float] = {"index": i}
+            for k, v in zip(("util", "mem_used_mb", "mem_total_mb", "temp_c", "power_w"), vals):
+                try:
+                    row[k] = float(v)
+                except ValueError:
+                    row[k] = float("nan")
+            rows.append(row)
+        return rows
     except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        out = subprocess.run(
+            ["rocm-smi", "--showuse", "--showmeminfo", "vram", "--showtemp", "--showpower", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=True,
+        ).stdout
+        data = json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
         return None
     rows = []
-    for i, line in enumerate(out.strip().splitlines()):
-        vals = [v.strip() for v in line.split(",")]
-        row: dict[str, float] = {"index": i}
-        for k, v in zip(("util", "mem_used_mb", "mem_total_mb", "temp_c", "power_w"), vals):
-            try:
-                row[k] = float(v)
-            except ValueError:
-                row[k] = float("nan")
-        rows.append(row)
-    return rows
+    for i, (_card, info) in enumerate(sorted(data.items())):
+        if not isinstance(info, dict):
+            continue
+
+        def _f(src: dict[str, Any], keys: tuple[str, ...]) -> float:
+            for k in keys:
+                if k in src:
+                    try:
+                        return float(src[k])
+                    except (ValueError, TypeError):
+                        continue
+            return float("nan")
+
+        mem_used_b = _f(info, ("VRAM Total Used Memory (B)",))
+        mem_total_b = _f(info, ("VRAM Total Memory (B)",))
+        rows.append({
+            "index": i,
+            "util": _f(info, ("GPU use (%)",)),
+            "mem_used_mb": mem_used_b / (1024.0 * 1024.0) if math.isfinite(mem_used_b) else float("nan"),
+            "mem_total_mb": mem_total_b / (1024.0 * 1024.0) if math.isfinite(mem_total_b) else float("nan"),
+            "temp_c": _f(info, ("Temperature (Sensor edge) (C)", "Temperature (Sensor junction) (C)", "Temperature (Sensor memory) (C)")),
+            "power_w": _f(info, ("Average Graphics Package Power (W)", "Current Socket Graphics Package Power (W)")),
+        })
+    return rows or None
 
 
 class GpuSampler:

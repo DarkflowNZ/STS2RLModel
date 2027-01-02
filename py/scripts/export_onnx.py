@@ -319,6 +319,50 @@ def _build_dynamic_shapes(input_names: tuple[str, ...]) -> tuple[Any, ...]:
     return tuple(spec[name] for name in input_names)
 
 
+def _prune_dead_char_experts(net: spire_model.SpireNet) -> tuple[int, list[int]]:
+    blocks = getattr(net, "blocks", ())
+    if not blocks or getattr(net.config, "char_experts", 0) <= 0:
+        return 0, []
+    n_exp = int(net.config.char_experts)
+    active: list[int] = []
+    for e in range(n_exp):
+        alive = False
+        for b in blocks:
+            for nm in ("exp_w2", "exp_b2"):
+                t = getattr(b, nm, None)
+                if t is not None and bool(t[e].detach().abs().max().item() > 0.0):
+                    alive = True
+                    break
+            if alive:
+                break
+        if alive:
+            active.append(e)
+    pruned = [e for e in range(n_exp) if e not in active]
+    if not pruned or not active:
+        return 0, []
+    idx = torch.as_tensor(active, dtype=torch.long)
+    with torch.no_grad():
+        for b in blocks:
+            b.exp_w1 = nn.Parameter(b.exp_w1.detach()[idx].contiguous())
+            b.exp_b1 = nn.Parameter(b.exp_b1.detach()[idx].contiguous())
+            b.exp_w2 = nn.Parameter(b.exp_w2.detach()[idx].contiguous())
+            b.exp_b2 = nn.Parameter(b.exp_b2.detach()[idx].contiguous())
+            b.char_experts = len(active)
+        remap = torch.zeros(n_exp, dtype=torch.long)
+        active_mask = torch.zeros(n_exp, dtype=torch.float32)
+        for new_i, old_i in enumerate(active):
+            remap[old_i] = new_i
+            active_mask[old_i] = 1.0
+        old_c2e = net._char_to_expert.detach().cpu().clamp(0, n_exp - 1)
+        new_c2e = remap[old_c2e]
+        valid_char = active_mask[old_c2e]
+        net.register_buffer("_char_to_expert", new_c2e, persistent=False)
+        net._char_to_expert_np = new_c2e.numpy().copy()
+        if bool((valid_char < 1.0).any().item()):
+            net.register_buffer("_char_expert_valid", valid_char, persistent=False)
+    return len(pruned), pruned
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoint", type=Path, required=True)
@@ -328,17 +372,27 @@ def main() -> int:
     ap.add_argument("--opset", type=int, default=17)
     ap.add_argument("--verify-frames", type=Path, default=None)
     ap.add_argument("--max-verify", type=int, default=32)
+    ap.add_argument("--prune-dead-experts", dest="prune_dead_experts", action="store_true", default=True)
+    ap.add_argument("--no-prune-dead-experts", dest="prune_dead_experts", action="store_false")
+    ap.add_argument("--int8", action="store_true", default=False)
     args = ap.parse_args()
 
     torch.set_num_threads(1)
-    net, tok, ver, extra = load_policy_net(
+    ref_net, tok, ver, extra = load_policy_net(
         args.checkpoint,
         device="cpu",
         weights="ema",
         vocab_path=args.vocab,
         catalog_path=args.catalog,
     )
-    net.eval()
+    ref_net.eval()
+
+    import copy
+    net = copy.deepcopy(ref_net).eval()
+    pruned_count = 0
+    pruned_slots: list[int] = []
+    if args.prune_dead_experts:
+        pruned_count, pruned_slots = _prune_dead_char_experts(net)
 
     include_ban = net.ban_cond_proj is not None
     input_names = BASE_INPUT_NAMES + (("ban_card_ids",) if include_ban else ())
@@ -361,6 +415,8 @@ def main() -> int:
             _make_synthetic_batch(tok, 24, 16, 4, 3, 0, 2, [2, 5, 0, 0], include_ban, rng),
             _make_synthetic_batch(tok, 64, 60, 32, 24, 24, 4, [1, 3, 4, 5], include_ban, rng),
             _make_synthetic_batch(tok, 14, 1, 0, 0, 2, 1, [1, 0, 0, 0], include_ban, rng),
+            _make_synthetic_batch(tok, 40, 32, 16, 14, 12, 4, [2, 5, 6, 8], include_ban, rng),
+            _make_synthetic_batch(tok, 20, 14, 6, 5, 4, 1, [10, 0, 0, 0], include_ban, rng),
         ]
 
     orig_bag_sum = spire_model.embedding_bag_sum
@@ -372,6 +428,22 @@ def main() -> int:
 
     F.embedding_bag = _patched_f_bag
     wrapper = OnnxExportWrapper(net, include_ban=include_ban).eval()
+    ref_wrapper = OnnxExportWrapper(ref_net, include_ban=include_ban).eval()
+
+    with torch.no_grad():
+        folded_table = torch.cat([net.ids.weight.detach(), net.static(net.ids.weight.detach())], dim=0).contiguous()
+    net.register_buffer("_onnx_folded_table", folded_table, persistent=False)
+    orig_static = net.static
+    orig_eval_table = getattr(net, "_eval_table_cache", None)
+    orig_eval_ver = getattr(net, "_eval_table_ver", None)
+    net._eval_table_cache = folded_table
+    net._eval_table_ver = int(net.ids.weight._version)
+
+    class _FoldedStatic(nn.Module):
+        def forward(self, ids_w: torch.Tensor) -> torch.Tensor:
+            return folded_table[ids_w.shape[0]:]
+
+    net.static = _FoldedStatic()  # type: ignore[assignment]
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     export_inputs = _batch_to_tuple(sample_batches[1 if len(sample_batches) > 1 else 0], input_names)
@@ -393,6 +465,11 @@ def main() -> int:
             if onnx_prog is not None:
                 onnx_prog.save(str(args.out), external_data=False)
     finally:
+        net.static = orig_static
+        net._eval_table_cache = orig_eval_table
+        net._eval_table_ver = orig_eval_ver
+        if hasattr(net, "_onnx_folded_table"):
+            delattr(net, "_onnx_folded_table")
         spire_model.embedding_bag_sum = orig_bag_sum
         F.embedding_bag = orig_f_bag
 
@@ -411,7 +488,7 @@ def main() -> int:
 
     for batch in sample_batches:
         with torch.no_grad():
-            pt_out = wrapper(*_batch_to_tuple(batch, input_names))
+            pt_out = ref_wrapper(*_batch_to_tuple(batch, input_names))
         ort_in = _batch_to_numpy(batch, input_names)
         t0 = time.perf_counter()
         ort_out = sess.run(list(output_names), ort_in)
@@ -429,6 +506,46 @@ def main() -> int:
         if int(np.argmax(pt_out[0].detach().cpu().numpy()[0])) == int(np.argmax(ort_out[0][0])):
             argmax_matches += 1
 
+    int8_info: dict[str, Any] | None = None
+    if args.int8:
+        from onnxruntime.quantization import QuantType, quantize_dynamic
+        int8_path = args.out.with_name(args.out.stem + ".int8.onnx")
+        quantize_dynamic(
+            str(args.out),
+            str(int8_path),
+            op_types_to_quantize=["MatMul", "Gemm"],
+            weight_type=QuantType.QUInt8,
+        )
+        sess_i8 = ort.InferenceSession(str(int8_path), sess_options=so, providers=["CPUExecutionProvider"])
+        i8_diffs = {k: 0.0 for k in output_names}
+        i8_top1 = 0
+        i8_lat: list[float] = []
+        for batch in sample_batches:
+            with torch.no_grad():
+                pt_out = ref_wrapper(*_batch_to_tuple(batch, input_names))
+            ort_in = _batch_to_numpy(batch, input_names)
+            t0 = time.perf_counter()
+            ort_out = sess_i8.run(list(output_names), ort_in)
+            i8_lat.append((time.perf_counter() - t0) * 1000.0)
+            for idx, name in enumerate(output_names):
+                a = pt_out[idx].detach().cpu().numpy()
+                b = ort_out[idx]
+                finite = np.isfinite(a) | np.isfinite(b)
+                if np.any(finite):
+                    diff = float(np.max(np.abs(a[finite] - b[finite]))) if np.all(np.isfinite(a[finite]) == np.isfinite(b[finite])) else float("inf")
+                    if diff > i8_diffs[name]:
+                        i8_diffs[name] = diff
+            if int(np.argmax(pt_out[0].detach().cpu().numpy()[0])) == int(np.argmax(ort_out[0][0])):
+                i8_top1 += 1
+        int8_info = {
+            "onnx_file": int8_path.name,
+            "bytes": int8_path.stat().st_size,
+            "max_abs_diff": i8_diffs,
+            "argmax_matches": i8_top1,
+            "p50_ms": float(np.percentile(i8_lat, 50)),
+            "p95_ms": float(np.percentile(i8_lat, 95)),
+        }
+
     manifest = {
         "checkpoint": str(args.checkpoint.resolve()),
         "onnx_file": args.out.name,
@@ -443,6 +560,8 @@ def main() -> int:
         "output_names": list(output_names),
         "width": int(tok.width),
         "history_width": int(history_width(tok.width)),
+        "pruned_dead_experts": pruned_count,
+        "pruned_expert_slots": pruned_slots,
         "verify": {
             "frames": len(sample_batches),
             "source": str(args.verify_frames) if (args.verify_frames and args.verify_frames.exists()) else "synthetic_variable_shapes",
@@ -451,6 +570,7 @@ def main() -> int:
             "p50_ms": float(np.percentile(latencies_ms, 50)),
             "p95_ms": float(np.percentile(latencies_ms, 95)),
         },
+        **({"int8": int8_info} if int8_info is not None else {}),
     }
     manifest_path = args.out.with_suffix(".manifest.json")
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")

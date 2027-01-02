@@ -496,6 +496,9 @@ class TokenLayout:
         self.second_boss_table = second_boss_table
         self.structured_obs = structured_obs
         self.public_inputs_v2 = public_inputs_v2
+        self.char_entries: tuple[str, ...] = (
+            tuple(vocab["character"].entries) if "character" in vocab.categories else ()
+        )
         assert not route_summary or calc, "the route summary needs calc"
         # type_emb rows (with calc: 24, row 20 unused without the forecast; with the route summary: 25)
         # structured_obs / public_inputs_v2 do NOT resize type_emb (handled directly by their zero-init modules).

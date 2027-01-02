@@ -169,14 +169,16 @@ def repartition_public_inputs_v2_optimizer(
     has_fm = any(bool(g.get("fool_mech")) for g in old_groups)
     has_cm = any(bool(g.get("crystal_mech")) for g in old_groups)
     has_cdm = any(bool(g.get("class_deck_mech")) for g in old_groups)
+    has_ce = any(bool(g.get("char_experts")) for g in old_groups)
+    has_mt = any(bool(g.get("mend_target")) for g in old_groups)
     plan_set = set(PLAN_PARAM_KEYS)
     req_params = [(n, p) for n, p in net.named_parameters() if p.requires_grad]
 
     if len(old_groups) == 1:
         derived_groups = [[n for n, _ in req_params]]
     elif has_critic:
-        t_dec, t_oth, c_dec, c_oth, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth = (
-            [], [], [], [], [], [], [], [], [], [], [], []
+        t_dec, t_oth, c_dec, c_oth, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth, ce_dec, ce_oth, mt_oth = (
+            [], [], [], [], [], [], [], [], [], [], [], [], [], [], []
         )
         for n, p in req_params:
             nd = p.ndim < 2 or id(p) in no_decay_critic
@@ -190,14 +192,20 @@ def repartition_public_inputs_v2_optimizer(
                 (m_oth if nd else m_dec).append(n)
             elif has_cdm and n.startswith("class_deck_mech."):
                 (d_oth if nd else d_dec).append(n)
+            elif has_ce and n.endswith((".exp_w1", ".exp_w2")):
+                ce_dec.append(n)
+            elif has_ce and n.endswith((".exp_b1", ".exp_b2")):
+                ce_oth.append(n)
+            elif has_mt and n == "mend_target_gate":
+                mt_oth.append(n)
             else:
                 (t_oth if nd else t_dec).append(n)
         derived_groups = [
-            g for g in (t_dec, t_oth, c_dec, c_oth, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth) if g
+            g for g in (t_dec, t_oth, c_dec, c_oth, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth, ce_dec, ce_oth, mt_oth) if g
         ]
     else:
-        dec, oth, pln, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth = (
-            [], [], [], [], [], [], [], [], [], [], []
+        dec, oth, pln, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth, ce_dec, ce_oth, mt_oth = (
+            [], [], [], [], [], [], [], [], [], [], [], [], [], []
         )
         for n, p in req_params:
             nd = p.ndim < 2 or id(p) in no_decay
@@ -209,12 +217,18 @@ def repartition_public_inputs_v2_optimizer(
                 (m_oth if nd else m_dec).append(n)
             elif has_cdm and n.startswith("class_deck_mech."):
                 (d_oth if nd else d_dec).append(n)
+            elif has_ce and n.endswith((".exp_w1", ".exp_w2")):
+                ce_dec.append(n)
+            elif has_ce and n.endswith((".exp_b1", ".exp_b2")):
+                ce_oth.append(n)
+            elif has_mt and n == "mend_target_gate":
+                mt_oth.append(n)
             elif has_plan and n in plan_set:
                 pln.append(n)
             else:
                 (oth if nd else dec).append(n)
         derived_groups = [
-            g for g in (dec, oth, pln, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth) if g
+            g for g in (dec, oth, pln, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth, ce_dec, ce_oth, mt_oth) if g
         ]
 
     assert len(derived_groups) == len(old_groups), (

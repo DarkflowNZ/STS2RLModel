@@ -879,6 +879,12 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["ppo"]["crystal_mech_lr_mult"]
     if cfg.ppo.class_deck_mech_lr_mult == 1.0:
         del d["ppo"]["class_deck_mech_lr_mult"]
+    if cfg.ppo.char_experts_lr_mult == 1.0 and "char_experts_lr_mult" in d["ppo"]:
+        del d["ppo"]["char_experts_lr_mult"]
+    if cfg.ppo.char_experts_adam_eps is None and "char_experts_adam_eps" in d["ppo"]:
+        del d["ppo"]["char_experts_adam_eps"]
+    if cfg.ppo.mend_target_lr_mult == 1.0 and "mend_target_lr_mult" in d["ppo"]:
+        del d["ppo"]["mend_target_lr_mult"]
     if cfg.ppo.aux_fight_win == 0.0 and "aux_fight_win" in d["ppo"]:
         del d["ppo"]["aux_fight_win"]
     if cfg.ppo.partner_temp_max == 0.0 and "partner_temp_max" in d["ppo"]:

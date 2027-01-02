@@ -12,7 +12,7 @@ import json
 import math
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -87,6 +87,122 @@ class AnchorCache:
     t_value: Tensor
 
 
+def _dominated_potion_discard_mask(
+    collated: Mapping[str, Tensor],
+    tok: "Tokenizer",
+    a_width: int,
+    exempt_combat: frozenset[int],
+    exempt_non_combat: frozenset[int],
+    exempt_non_combat_full: frozenset[int],
+    entropic_id: int,
+) -> Tensor:
+    from .cycle import _POTION_GAIN_ALWAYS_KINDS, _POTION_GAIN_IF_OFFER_KINDS
+    from .schema import ActionCol, G, ItemZone, Kind, OptionCol, PotionCol, RelicCol, SeatCol, Table, Verb
+    from .tokenize import Ent
+
+    types = collated["types"].detach().cpu().numpy()
+    raw = collated["raw"].detach().cpu().numpy()
+    act_mask = collated["act_mask"].detach().cpu().numpy()
+    B = int(act_mask.shape[0])
+    A = min(int(act_mask.shape[1]), int(a_width))
+    out = np.zeros((B, a_width), dtype=bool)
+    if B == 0 or A == 0:
+        return torch.from_numpy(out)
+
+    lay = tok.layout
+    g_kind_s = lay.slot(Ent.GLOBAL, G.KIND)
+    d_seat_s = lay.slot(Ent.DECISION, G.ACTING_SEAT)
+    s_slots_s = lay.slot(Ent.SEAT, SeatCol.POTION_SLOTS)
+    r_zone_s = lay.slot(Ent.RELIC, RelicCol.ZONE)
+    r_id_s = lay.slot(Ent.RELIC, RelicCol.RELIC_ID)
+    p_zone_s = lay.slot(Ent.POTION, PotionCol.ZONE)
+    p_id_s = lay.slot(Ent.POTION, PotionCol.POTION_ID)
+    o_reft_s = lay.slot(Ent.OPTION, OptionCol.REF_TABLE)
+    a_verb_s = lay.slot(Ent.ACTION, ActionCol.VERB)
+
+    g_pos = np.flatnonzero(types == int(Ent.GLOBAL))
+    if g_pos.size != B:
+        return torch.from_numpy(out)
+    ends = np.append(g_pos[1:], len(types))
+
+    z_owned = int(ItemZone.OWNED)
+    z_offer = int(ItemZone.OFFER)
+    v_discard = int(Verb.DISCARD_POTION)
+    t_potions = int(Table.POTIONS)
+    k_combat = int(Kind.COMBAT)
+    has_exempt = bool(exempt_combat or exempt_non_combat or exempt_non_combat_full)
+
+    for b in range(B):
+        lo = int(g_pos[b])
+        hi = int(ends[b])
+        bt = types[lo:hi]
+        br = raw[lo:hi]
+        act_local = np.flatnonzero(bt == int(Ent.ACTION))
+        n_act = min(A, int(act_local.size))
+        if n_act == 0:
+            continue
+        act_local = act_local[:n_act]
+        verbs = br[act_local, a_verb_s]
+        disc_idx = np.flatnonzero(verbs == v_discard)
+        if disc_idx.size == 0:
+            continue
+        legal_row = act_mask[b, :n_act]
+        legal_cnt = int(legal_row.sum())
+        if disc_idx.size >= legal_cnt or legal_cnt <= 1:
+            continue
+
+        kind = int(br[0, g_kind_s])
+        in_combat = kind == k_combat
+        dec_local = np.flatnonzero(bt == int(Ent.DECISION))
+        seat_idx = int(br[dec_local[0], d_seat_s]) if dec_local.size else 0
+
+        owned_relics: set[int] = set()
+        if has_exempt:
+            rel_local = np.flatnonzero(bt == int(Ent.RELIC))
+            if rel_local.size:
+                rz = br[rel_local, r_zone_s]
+                owned_relics = {int(br[i, r_id_s]) for i in rel_local[rz == z_owned]}
+            if owned_relics:
+                if in_combat and (owned_relics & exempt_combat):
+                    continue
+                if not in_combat and (owned_relics & exempt_non_combat):
+                    continue
+
+        seat_local = np.flatnonzero(bt == int(Ent.SEAT))
+        if seat_local.size == 0:
+            continue
+        slots = int(br[seat_local[min(max(seat_idx, 0), seat_local.size - 1)], s_slots_s])
+        pot_local = np.flatnonzero(bt == int(Ent.POTION))
+        owned = 0
+        has_offer = False
+        if pot_local.size:
+            pz = br[pot_local, p_zone_s]
+            owned = int((pz == z_owned).sum())
+            has_offer = bool((pz == z_offer).any())
+
+        if owned >= slots:
+            if not in_combat and (owned_relics & exempt_non_combat_full):
+                continue
+            if kind in _POTION_GAIN_ALWAYS_KINDS:
+                continue
+            if kind in _POTION_GAIN_IF_OFFER_KINDS:
+                if has_offer:
+                    continue
+                opt_local = np.flatnonzero(bt == int(Ent.OPTION))
+                if opt_local.size and bool((br[opt_local, o_reft_s] == t_potions).any()):
+                    continue
+
+        if entropic_id > 0 and pot_local.size:
+            has_entropic = bool((br[pot_local, p_id_s] == entropic_id).any())
+            if has_entropic:
+                continue
+        disc_dom = [int(a) for a in disc_idx]
+        if disc_dom and len(disc_dom) < legal_cnt:
+            for a in disc_dom:
+                out[b, a] = True
+    return torch.from_numpy(out)
+
+
 class SoloAnchorBank:
     """Collection of frozen per-character solo teacher networks on one device."""
 
@@ -100,6 +216,9 @@ class SoloAnchorBank:
         autocast: bool = True,
         smooth: Tensor | None = None,
         clear_draw_pos: dict[int, bool] | None = None,
+        mask_dom_potion: dict[int, bool] | None = None,
+        potion_exempt: tuple[frozenset[int], frozenset[int], frozenset[int]] | None = None,
+        entropic_brew_id: int = -1,
     ) -> None:
         self.teachers = teachers
         self.names = names
@@ -108,6 +227,9 @@ class SoloAnchorBank:
         self.autocast = autocast
         self.smooth = smooth
         self.clear_draw_pos: dict[int, bool] = dict(clear_draw_pos or {})
+        self.mask_dom_potion: dict[int, bool] = dict(mask_dom_potion or {})
+        self.potion_exempt = potion_exempt or (frozenset(), frozenset(), frozenset())
+        self.entropic_brew_id = int(entropic_brew_id)
 
     @classmethod
     def load(
@@ -133,6 +255,7 @@ class SoloAnchorBank:
         names: dict[int, str] = {}
         sha256s: dict[str, str] = {}
         clear_draw_pos: dict[int, bool] = {}
+        mask_dom_potion: dict[int, bool] = {}
         for char_name, raw_path in cfg.teachers:
             path = Path(raw_path)
             if not path.is_file():
@@ -200,6 +323,12 @@ class SoloAnchorBank:
                 net.load_state_dict(sd, strict=True)
                 if "known_draw_positions" in diffs:
                     clear_draw_pos[cid] = True
+                if (
+                    "mask_dominated_potion_discard" in diffs
+                    and t_tcfg.mask_dominated_potion_discard
+                    and not tok.config.mask_dominated_potion_discard
+                ):
+                    mask_dom_potion[cid] = True
             else:
                 assert not diffs, (
                     f"solo_anchor teacher {char_name} ({path}) tokenizer mismatch on {sorted(diffs)}: "
@@ -210,13 +339,21 @@ class SoloAnchorBank:
                     net = SpireNet(tok.layout, t_mcfg, catalog)
                 net.load_state_dict(ck["ema"], strict=True)
 
+            net._compile_mechs = False
             net = net.to(dev).eval().requires_grad_(False)
             teachers[cid] = net
             names[cid] = char_name
             sha256s[char_name] = file_sha256(path)
 
         smooth = torch.as_tensor(kind_coefficients(cfg.smooth), device=dev) if cfg.smooth else None
-        return cls(teachers, names, sha256s, dev, autocast=autocast, smooth=smooth, clear_draw_pos=clear_draw_pos)
+        from .cycle import entropic_brew_potion_id, potion_discard_exempt_relic_groups
+        pot_exempt = potion_discard_exempt_relic_groups(tok.vocab) if mask_dom_potion else (frozenset(), frozenset(), frozenset())
+        entropic_id = entropic_brew_potion_id(tok.vocab) if mask_dom_potion else -1
+        return cls(
+            teachers, names, sha256s, dev, autocast=autocast, smooth=smooth,
+            clear_draw_pos=clear_draw_pos, mask_dom_potion=mask_dom_potion,
+            potion_exempt=pot_exempt, entropic_brew_id=entropic_id,
+        )
 
     def precompute(
         self,
@@ -271,7 +408,7 @@ class SoloAnchorBank:
         chunks: list[tuple[list[int], Tensor, Tensor]] = []
         max_a = 0
         total_m = 0
-        with torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+        with torch.inference_mode():
             for cid, items in groups.items():
                 items.sort(key=lambda x: x[0])
                 batches: list[list[int]] = []
@@ -285,31 +422,39 @@ class SoloAnchorBank:
                 if cur_batch:
                     batches.append(cur_batch)
                 clear_pos = self.clear_draw_pos.get(cid, False)
+                mask_dom = self.mask_dom_potion.get(cid, False)
                 if clear_pos:
                     from .schema import CardCol, Zone
                     from .tokenize import Ent
                     z_slot = tok.layout.slot(Ent.CARD, CardCol.ZONE)
                     p_slot = tok.layout.slot(Ent.CARD, CardCol.POS)
                 t_net = self.teachers[cid]
-                for b_rows in batches:
-                    yield_if_contended()
-                    collated = (
-                        tok.collate_block(samples, np.asarray(b_rows, dtype=np.int64))
-                        if is_block and hasattr(tok, "collate_block")
-                        else tok.collate([samples[r] for r in b_rows])
-                    )
-                    sub_batch = prepare_batch_for_device(collated, t_net, self.device, non_blocking=True)
-                    if clear_pos:
-                        raw = sub_batch["raw"].clone()
-                        is_draw_card = (sub_batch["types"] == int(Ent.CARD)) & (raw[:, z_slot] == int(Zone.DRAW))
-                        raw[:, p_slot] = torch.where(is_draw_card, raw.new_full((), -1), raw[:, p_slot])
-                        sub_batch["raw"] = raw
-                    t_out = t_net(sub_batch)
-                    tl = t_out["logits"].float()
-                    tv = t_out["value"].float()
-                    chunks.append((b_rows, tl, tv))
-                    max_a = max(max_a, int(tl.shape[1]))
-                    total_m += len(b_rows)
+                with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp, cache_enabled=False):
+                    for b_rows in batches:
+                        yield_if_contended()
+                        collated = (
+                            tok.collate_block(samples, np.asarray(b_rows, dtype=np.int64))
+                            if is_block and hasattr(tok, "collate_block")
+                            else tok.collate([samples[r] for r in b_rows])
+                        )
+                        sub_batch = prepare_batch_for_device(collated, t_net, self.device, non_blocking=True)
+                        if clear_pos:
+                            raw = sub_batch["raw"].clone()
+                            is_draw_card = (sub_batch["types"] == int(Ent.CARD)) & (raw[:, z_slot] == int(Zone.DRAW))
+                            raw[:, p_slot] = torch.where(is_draw_card, raw.new_full((), -1), raw[:, p_slot])
+                            sub_batch["raw"] = raw
+                        t_out = t_net(sub_batch)
+                        tl = t_out["logits"].float()
+                        if mask_dom:
+                            dom = _dominated_potion_discard_mask(
+                                collated, tok, int(tl.shape[1]),
+                                *self.potion_exempt, self.entropic_brew_id,
+                            )
+                            tl = tl.masked_fill(dom.to(tl.device), float("-inf"))
+                        tv = t_out["value"].float()
+                        chunks.append((b_rows, tl, tv))
+                        max_a = max(max_a, int(tl.shape[1]))
+                        total_m += len(b_rows)
         all_logits = torch.full((total_m, max_a), float("-inf"), dtype=torch.float32, device=self.device)
         all_value = torch.empty((total_m,), dtype=torch.float32, device=self.device)
         cur = 0
@@ -426,7 +571,8 @@ class SoloAnchorBank:
         a_full = int(s_logits.shape[1])
         use_amp = self.autocast and self.device.type == "cuda"
         for cid, idxs in groups.items():
-            sub_batch = {k: v.to(self.device) for k, v in tok.collate([micro_samples[j] for j in idxs]).items()}
+            collated = tok.collate([micro_samples[j] for j in idxs])
+            sub_batch = {k: v.to(self.device) for k, v in collated.items()}
             if self.clear_draw_pos.get(cid, False):
                 from .schema import CardCol, Zone
                 from .tokenize import Ent
@@ -436,9 +582,15 @@ class SoloAnchorBank:
                 is_draw_card = (sub_batch["types"] == int(Ent.CARD)) & (raw[:, z_slot] == int(Zone.DRAW))
                 raw[:, p_slot] = torch.where(is_draw_card, raw.new_full((), -1), raw[:, p_slot])
                 sub_batch["raw"] = raw
-            with torch.no_grad(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+            with torch.no_grad(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp, cache_enabled=False):
                 t_out = self.teachers[cid](sub_batch)
             t_logits = t_out["logits"].float()
+            if self.mask_dom_potion.get(cid, False):
+                dom = _dominated_potion_discard_mask(
+                    collated, tok, int(t_logits.shape[1]),
+                    *self.potion_exempt, self.entropic_brew_id,
+                )
+                t_logits = t_logits.masked_fill(dom.to(t_logits.device), float("-inf"))
             t_value = t_out["value"].float()
             if t_logits.shape[1] < a_full:
                 pad = torch.full(

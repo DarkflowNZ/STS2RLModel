@@ -563,6 +563,7 @@ class Block(nn.Module):
         char_id: Tensor | None = None,
         char_group: tuple[Tensor | None, Tensor | None, list[tuple[int, int, int]]] | None = None,
         pre_sorted: bool = False,
+        char_valid: Tensor | None = None,
     ) -> Tensor:
         B, T, d = x.shape
         s1, b1, s2, b2 = self.film(cond).unsqueeze(1).chunk(4, dim=-1)
@@ -584,7 +585,10 @@ class Block(nn.Module):
                 eh = torch.bmm(h, w1)
                 e = F.gelu(eh + eb1.to(eh.dtype), approximate="tanh")
                 eo = torch.bmm(e, w2)
-                out = out + eo + eb2.to(eo.dtype)
+                delta = eo + eb2.to(eo.dtype)
+                if char_valid is not None:
+                    delta = delta * char_valid.to(delta.dtype)
+                out = out + delta
             else:
                 if char_group is None:
                     assert char_id is not None
@@ -595,7 +599,10 @@ class Block(nn.Module):
                     eh = torch.matmul(h, self.exp_w1[e])
                     act = F.gelu(eh + self.exp_b1[e].to(eh.dtype), approximate="tanh")
                     eo = torch.matmul(act, self.exp_w2[e])
-                    out = out + eo + self.exp_b2[e].to(eo.dtype)
+                    delta = eo + self.exp_b2[e].to(eo.dtype)
+                    if char_valid is not None:
+                        delta = delta * char_valid.to(delta.dtype)
+                    out = out + delta
                 elif pre_sorted:
                     outs = []
                     for e, lo, hi in slices:
@@ -603,7 +610,10 @@ class Block(nn.Module):
                         act = F.gelu(eh + self.exp_b1[e].to(eh.dtype), approximate="tanh")
                         eo = torch.matmul(act, self.exp_w2[e])
                         outs.append(eo + self.exp_b2[e].to(eo.dtype))
-                    out = out + torch.cat(outs, dim=0)
+                    delta = torch.cat(outs, dim=0)
+                    if char_valid is not None:
+                        delta = delta * char_valid.to(delta.dtype)
+                    out = out + delta
                 else:
                     assert order is not None and inv_order is not None
                     h_sorted = h.index_select(0, order)
@@ -613,7 +623,10 @@ class Block(nn.Module):
                         act = F.gelu(eh + self.exp_b1[e].to(eh.dtype), approximate="tanh")
                         eo = torch.matmul(act, self.exp_w2[e])
                         outs.append(eo + self.exp_b2[e].to(eo.dtype))
-                    out = out + torch.cat(outs, dim=0).index_select(0, inv_order)
+                    delta = torch.cat(outs, dim=0).index_select(0, inv_order)
+                    if char_valid is not None:
+                        delta = delta * char_valid.to(delta.dtype)
+                    out = out + delta
         return out
 
 
@@ -850,9 +863,14 @@ class SpireNet(nn.Module):
         # Dense character-vocab-id -> expert-slot mapping so REGENT (8) and SILENT (10) never collide on expert 7.
         n_char_rows = max(layout.regions["character"][1], max(1, config.char_experts))
         c2e = torch.arange(n_char_rows, dtype=torch.long).clamp(0, max(0, config.char_experts - 1))
-        if config.char_experts > 0 and catalog is not None and "character" in catalog.vocab.categories:
+        char_entries = (
+            catalog.vocab["character"].entries
+            if (catalog is not None and "character" in catalog.vocab.categories)
+            else getattr(layout, "char_entries", ())
+        )
+        if config.char_experts > 0 and char_entries:
             real_slot = 0
-            for vid, nm in enumerate(catalog.vocab["character"].entries):
+            for vid, nm in enumerate(char_entries):
                 if vid >= n_char_rows:
                     break
                 u = nm.upper()
@@ -947,7 +965,7 @@ class SpireNet(nn.Module):
             if self.forecast_in is not None:
                 intent_like = intent_like | (types == int(Ent.FORECAST))
             mask = intent_like & multi
-            if not base.is_cuda:
+            if not base.is_cuda and not torch.onnx.is_in_onnx_export():
                 w_alt = weight.index_copy(1, self._intent_missing_columns, self.multiseat_intent_missing)
                 projected = F.linear(base, w_alt, self.in_proj.bias)
                 result = torch.where(mask.unsqueeze(-1), projected, legacy)
@@ -1340,6 +1358,7 @@ class SpireNet(nn.Module):
         attn_mask = tok_mask[:, None, None, :]
         char_group: tuple[Tensor | None, Tensor | None, list[tuple[int, int, int]]] | None = None
         char_id: Tensor | None = None
+        char_valid: Tensor | None = None
         if self.config.char_experts > 0:
             if pre_char_group is not None:
                 char_group = pre_char_group
@@ -1350,6 +1369,9 @@ class SpireNet(nn.Module):
                 acting_char = cond[torch.arange(B, device=cond.device), 2 + slot]
                 raw_char = torch.where(acting_char > 0, acting_char, cond[:, 2])
                 char_id = self._char_to_expert[raw_char.clamp(0, self._char_to_expert.shape[0] - 1)]
+                cv_buf = getattr(self, "_char_expert_valid", None)
+                if cv_buf is not None:
+                    char_valid = cv_buf[raw_char.clamp(0, cv_buf.shape[0] - 1)].view(B, 1, 1)
                 if B > 0 and is_eager_cuda:
                     char_group = _group_char_ids(char_id, self.config.char_experts)
         if char_group is not None and len(char_group[2]) > 1 and B > 0:
@@ -1358,12 +1380,13 @@ class SpireNet(nn.Module):
             h_s = h.index_select(0, order_c)
             m_s = attn_mask.index_select(0, order_c)
             c_s = c.index_select(0, order_c)
+            cv_s = char_valid.index_select(0, order_c) if char_valid is not None else None
             for blk in self.blocks:
-                h_s = blk(h_s, m_s, c_s, char_id, char_group, pre_sorted=True)
+                h_s = blk(h_s, m_s, c_s, char_id, char_group, pre_sorted=True, char_valid=cv_s)
             h = h_s.index_select(0, inv_c)
         else:
             for blk in self.blocks:
-                h = blk(h, attn_mask, c, char_id, char_group) if (char_id is not None or char_group is not None) else blk(h, attn_mask, c)
+                h = blk(h, attn_mask, c, char_id, char_group, char_valid=char_valid) if (char_id is not None or char_group is not None) else blk(h, attn_mask, c)
         h = self.out_norm(h)
         if plan_idx is not None:
             assert self.plan_post_emb is not None and glob_tok_idx is not None and plan_is_free is not None
@@ -1433,8 +1456,9 @@ class SpireNet(nn.Module):
         score = self.act_score(a).view(B, A).float()
         aux = self.aux_head(g).float()
         out_d = {"logits": score.masked_fill(~legal, float("-inf")), **self._value_outputs(g),
-                 "pwin_logit": aux[:, 0], "floors_pred": aux[:, 1], "hp_pred": aux[:, 2],
-                 **removal_terms(score, keep, rule)}
+                 "pwin_logit": aux[:, 0], "floors_pred": aux[:, 1], "hp_pred": aux[:, 2]}
+        if self.training or not torch.onnx.is_in_onnx_export():
+            out_d.update(removal_terms(score, keep, rule))
         if self.fight_win_head is not None:
             out_d["fight_win_logit"] = self.fight_win_head(g).squeeze(-1).float()
         return out_d

@@ -380,6 +380,17 @@ class _Open:
                                          else np.asarray(boot_c, np.float32).copy()))
         else:
             crit_seg = {}
+        if boot_sample is not None and type(boot_sample) is Sample:
+            boot_sample = Sample(
+                boot_sample.types.copy(),
+                boot_sample.raw.copy(),
+                boot_sample.rel.copy(),
+                boot_sample.edges.copy(),
+                boot_sample.cond.copy(),
+                boot_sample.counts,
+                boot_sample.history.copy(),
+                None if boot_sample.ban_cards is None else boot_sample.ban_cards.copy(),
+            )
         return Segment(**crit_seg,
             meta=meta, start=self.start, samples=samples,
             actions=np.asarray(self.actions, np.int64), logp=np.asarray(self.logp, np.float32),
